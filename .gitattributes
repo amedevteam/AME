@@ -1,0 +1,2 @@
+# Vendored upstream trees are kept byte for byte (no line-ending conversion).
+third_party/** -text

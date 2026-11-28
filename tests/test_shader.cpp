@@ -1,0 +1,2249 @@
+// Shader compiler tests: DXBC parsing, RDNA2 decode, SPIR-V lowering and validation for the compute and
+// graphics instruction cases below.
+
+#include "shader/compiler.hpp"
+#include "shader/dxbc.hpp"
+#include "shader/graphics.hpp"
+#include "shader/gfx10_isa.hpp"
+#include "shader/ir.hpp"
+#include "shader/resource_tracker.hpp"
+#include "shader/spirv_emit.hpp"
+#include "shader/spirv_optimize.hpp"
+#include "shader/spirv_ssa.hpp"
+#include "shader/spirv_validate.hpp"
+#include "shader/structurize.hpp"
+#include "shader/xbox_container.hpp"
+
+#include <spirv/unified1/spirv.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace
+{
+    using ame::shader::compileGfx10Compute;
+    using ame::shader::CompileOptions;
+    using ame::shader::DxbcContainer;
+    using ame::shader::makeFourcc;
+
+    bool validateSpirvWithTool(const std::vector<uint32_t>& words, std::string_view test_name,
+                                  std::string_view target_env = "vulkan1.2")
+    {
+        if (words.size() < 5 || words[0] != 0x07230203u)
+        {
+            std::cerr << "[FAIL] " << test_name << ": invalid SPIR-V magic/size\n";
+            return false;
+        }
+        if (const auto log = ame::shader::validateSpirv(words, target_env))
+        {
+            std::cerr << "[FAIL] " << test_name << ": SPIR-V validation (" << target_env << ") failed:\n" << *log;
+            return false;
+        }
+        return true;
+    }
+
+    bool testDxbcParse()
+    {
+        // Build a minimal valid DXBC container with 2 parts: STAT (8 bytes) and HASH (16 bytes).
+        const uint32_t header_size = 0x20 + 2 * 4; // 0x28
+        const uint32_t part0_off = header_size;
+        const uint32_t part0_size = 8;
+        const uint32_t part1_off = part0_off + 8 + part0_size;
+        const uint32_t part1_size = 16;
+        const uint32_t total_size = part1_off + 8 + part1_size;
+
+        std::vector<uint8_t> blob(total_size, 0);
+        std::memcpy(blob.data(), "DXBC", 4);
+        auto put_u16 = [&](size_t off, uint16_t v) { std::memcpy(blob.data() + off, &v, 2); };
+        auto put_u32 = [&](size_t off, uint32_t v) { std::memcpy(blob.data() + off, &v, 4); };
+
+        put_u16(0x14, 1);
+        put_u16(0x16, 0);
+        put_u32(0x18, total_size);
+        put_u32(0x1C, 2);
+        put_u32(0x20, part0_off);
+        put_u32(0x24, part1_off);
+
+        std::memcpy(blob.data() + part0_off, "STAT", 4);
+        put_u32(part0_off + 4, part0_size);
+        put_u32(part0_off + 8, 0x11223344u);
+
+        std::memcpy(blob.data() + part1_off, "HASH", 4);
+        put_u32(part1_off + 4, part1_size);
+        put_u32(part1_off + 8, 0xAABBCCDDu);
+
+        std::string err;
+        const auto parsed = DxbcContainer::parse(blob, &err);
+        if (!parsed.has_value())
+        {
+            std::cerr << "[FAIL] dxbc_parse: " << err << "\n";
+            return false;
+        }
+        const auto* p_stat = parsed->findPart(makeFourcc("STAT"));
+        const auto* p_hash = parsed->findPart(makeFourcc("HASH"));
+        if (!p_stat || !p_hash || p_stat->data.size() != part0_size || p_hash->data.size() != part1_size)
+        {
+            std::cerr << "[FAIL] dxbc_parse: unexpected part lookup/size\n";
+            return false;
+        }
+        std::cout << "[PASS] dxbc_parse\n";
+        return true;
+    }
+
+    bool compileAndValidateCase(std::string_view name,
+                                   const std::vector<uint32_t>& code,
+                                   const CompileOptions& opts = {})
+    {
+        std::string err;
+        auto decoded = ame::shader::gfx10::decodeProgram(code, &err);
+        if (!decoded.has_value())
+        {
+            std::cerr << "[FAIL] " << name << " (decode): " << err << "\n";
+            return false;
+        }
+        const std::string disasm = ame::shader::gfx10::disassembleProgram(*decoded);
+        if (disasm.empty())
+        {
+            std::cerr << "[FAIL] " << name << ": empty disassembly\n";
+            return false;
+        }
+
+        auto compiled = compileGfx10Compute(code, opts, &err);
+        if (!compiled.has_value())
+        {
+            std::cerr << "[FAIL] " << name << " (compile): " << err << "\n";
+            return false;
+        }
+        if (!validateSpirvWithTool(compiled->words, name))
+        {
+            return false;
+        }
+        std::cout << "[PASS] " << name << " (" << compiled->words.size() << " SPIR-V words, spirv-val clean)\n";
+        return true;
+    }
+
+    bool testAllShaders()
+    {
+        bool ok = true;
+
+        // Raw 64-bit global addresses through the address table (with sub-dword, dwordx3 and atomic forms), and
+        // 64-bit / float atomics on a binding, with and without the native float min/max atomics.
+        {
+            const std::vector<uint32_t> raw_code = {
+                0xD5760A01u, 0x00010900u,  // v_mad_u64_u32 v[1:2], s10, v0, 4, s[0:1]
+                0xD5760A03u, 0x00090900u,  // v_mad_u64_u32 v[3:4], s10, v0, 4, s[2:3]
+                0xDC308000u, 0x057D0001u,  // global_load_dword v5, v[1:2], off
+                0xDC308080u, 0x067D0001u,  // global_load_dword v6, v[1:2], off offset:128
+                0xDC208100u, 0x077D0001u,  // global_load_ubyte v7, v[1:2], off offset:256
+                0xDC2C8102u, 0x087D0001u,  // global_load_sshort v8, v[1:2], off offset:258
+                0xDC3C8000u, 0x107D0001u,  // global_load_dwordx3 v[16:18], v[1:2], off
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0x4A120D05u,                   // v_add_nc_u32 v9, v5, v6
+                0xDC708000u, 0x007D0903u,  // global_store_dword v[3:4], v9, off
+                0xDC708080u, 0x007D0703u,  // global_store_dword v[3:4], v7, off offset:128
+                0xDC708100u, 0x007D0803u,  // global_store_dword v[3:4], v8, off offset:256
+                0x34140082u,                   // v_lshlrev_b32 v10, 2, v0
+                0xDC708180u, 0x0002050Au,  // global_store_dword v10, v5, s[2:3] offset:384
+                0xDC608200u, 0x007D0603u,  // global_store_byte v[3:4], v6, off offset:512
+                0xD76D0013u, 0x044A2310u,  // v_add3_u32 v19, v16, v17, v18
+                0xDC708400u, 0x007D1303u,  // global_store_dword v[3:4], v19, off offset:1024
+                0x7E180281u,                   // v_mov_b32 v12, 1
+                0x7E1A0202u,                   // v_mov_b32 v13, s2
+                0x7E1C0203u,                   // v_mov_b32 v14, s3
+                0xBBFD0000u,                   // s_waitcnt_vscnt null, 0x0
+                0xDCC88300u, 0x007D0C0Du,  // global_atomic_add v[13:14], v12, off offset:768
+                0xDD018280u, 0x0F7D0603u,  // global_atomic_fmax v15, v[3:4], v6, off offset:640 glc
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0xDC708380u, 0x007D0F03u,  // global_store_dword v[3:4], v15, off offset:896
+                0xBF810000u,                   // s_endpgm
+            };
+            ok &= compileAndValidateCase("global_raw_address_bda", raw_code);
+            const std::vector<uint32_t> wide_code = {
+                0x34020083u,                   // v_lshlrev_b32 v1, 3, v0
+                0xDC348000u, 0x02000001u,  // global_load_dwordx2 v[2:3], v1, s[0:1]
+                0xDC348100u, 0x04000001u,  // global_load_dwordx2 v[4:5], v1, s[0:1] offset:256
+                0xDC348200u, 0x06000001u,  // global_load_dwordx2 v[6:7], v1, s[0:1] offset:512
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0x7E100304u,                   // v_mov_b32 v8, v4
+                0x7E120305u,                   // v_mov_b32 v9, v5
+                0x7E140306u,                   // v_mov_b32 v10, v6
+                0x7E160307u,                   // v_mov_b32 v11, v7
+                0x7E1C0301u,                   // v_mov_b32 v14, v1
+                0xDC748000u, 0x0002020Eu,  // global_store_dwordx2 v14, v[2:3], s[2:3]
+                0xBBFD0000u,                   // s_waitcnt_vscnt null, 0x0
+                0xDD498000u, 0x0C02040Eu,  // global_atomic_add_x2 v[12:13], v14, v[4:5], s[2:3] glc
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0xDC748100u, 0x00020C0Eu,  // global_store_dwordx2 v14, v[12:13], s[2:3] offset:256
+                0x4A1C02FFu, 0x00000200u,  // v_add_nc_u32 v14, 0x200, v1
+                0xDC748000u, 0x0002020Eu,  // global_store_dwordx2 v14, v[2:3], s[2:3]
+                0xBBFD0000u,                   // s_waitcnt_vscnt null, 0x0
+                0xDD4D8000u, 0x0C02040Eu,  // global_atomic_sub_x2 v[12:13], v14, v[4:5], s[2:3] glc
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0xDC748100u, 0x00020C0Eu,  // global_store_dwordx2 v14, v[12:13], s[2:3] offset:256
+                0x4A1C02FFu, 0x00000400u,  // v_add_nc_u32 v14, 0x400, v1
+                0xDC748000u, 0x0002020Eu,  // global_store_dwordx2 v14, v[2:3], s[2:3]
+                0xBBFD0000u,                   // s_waitcnt_vscnt null, 0x0
+                0xDD598000u, 0x0C02040Eu,  // global_atomic_umin_x2 v[12:13], v14, v[4:5], s[2:3] glc
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0xDC748100u, 0x00020C0Eu,  // global_store_dwordx2 v14, v[12:13], s[2:3] offset:256
+                0x4A1C02FFu, 0x00000600u,  // v_add_nc_u32 v14, 0x600, v1
+                0xDC748000u, 0x0002020Eu,  // global_store_dwordx2 v14, v[2:3], s[2:3]
+                0xBBFD0000u,                   // s_waitcnt_vscnt null, 0x0
+                0xDD5D8000u, 0x0C02040Eu,  // global_atomic_smax_x2 v[12:13], v14, v[4:5], s[2:3] glc
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0xDC748100u, 0x00020C0Eu,  // global_store_dwordx2 v14, v[12:13], s[2:3] offset:256
+                0x4A1C02FFu, 0x00000800u,  // v_add_nc_u32 v14, 0x800, v1
+                0xDC748000u, 0x0002020Eu,  // global_store_dwordx2 v14, v[2:3], s[2:3]
+                0xBBFD0000u,                   // s_waitcnt_vscnt null, 0x0
+                0xDD6D8000u, 0x0C02040Eu,  // global_atomic_xor_x2 v[12:13], v14, v[4:5], s[2:3] glc
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0xDC748100u, 0x00020C0Eu,  // global_store_dwordx2 v14, v[12:13], s[2:3] offset:256
+                0x4A1C02FFu, 0x00000A00u,  // v_add_nc_u32 v14, 0xa00, v1
+                0xDC748000u, 0x0002020Eu,  // global_store_dwordx2 v14, v[2:3], s[2:3]
+                0xBBFD0000u,                   // s_waitcnt_vscnt null, 0x0
+                0xDD418000u, 0x0C02040Eu,  // global_atomic_swap_x2 v[12:13], v14, v[4:5], s[2:3] glc
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0xDC748100u, 0x00020C0Eu,  // global_store_dwordx2 v14, v[12:13], s[2:3] offset:256
+                0x4A1C02FFu, 0x00000C00u,  // v_add_nc_u32 v14, 0xc00, v1
+                0xDC748000u, 0x0002020Eu,  // global_store_dwordx2 v14, v[2:3], s[2:3]
+                0xBBFD0000u,                   // s_waitcnt_vscnt null, 0x0
+                0xDD458000u, 0x0C02080Eu,  // global_atomic_cmpswap_x2 v[12:13], v14, v[8:11], s[2:3] glc
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0xDC748100u, 0x00020C0Eu,  // global_store_dwordx2 v14, v[12:13], s[2:3] offset:256
+                0x4A1C02FFu, 0x00000E00u,  // v_add_nc_u32 v14, 0xe00, v1
+                0xDC748000u, 0x0002020Eu,  // global_store_dwordx2 v14, v[2:3], s[2:3]
+                0xBBFD0000u,                   // s_waitcnt_vscnt null, 0x0
+                0xDD718000u, 0x0C02040Eu,  // global_atomic_inc_x2 v[12:13], v14, v[4:5], s[2:3] glc
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0xDC748100u, 0x00020C0Eu,  // global_store_dwordx2 v14, v[12:13], s[2:3] offset:256
+                0x4A1C02FFu, 0x00001000u,  // v_add_nc_u32 v14, 0x1000, v1
+                0xDC748000u, 0x0002020Eu,  // global_store_dwordx2 v14, v[2:3], s[2:3]
+                0xBBFD0000u,                   // s_waitcnt_vscnt null, 0x0
+                0xDD758000u, 0x0C02040Eu,  // global_atomic_dec_x2 v[12:13], v14, v[4:5], s[2:3] glc
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0xDC748100u, 0x00020C0Eu,  // global_store_dwordx2 v14, v[12:13], s[2:3] offset:256
+                0x4A1C02FFu, 0x00001200u,  // v_add_nc_u32 v14, 0x1200, v1
+                0xDC748000u, 0x0002020Eu,  // global_store_dwordx2 v14, v[2:3], s[2:3]
+                0xBBFD0000u,                   // s_waitcnt_vscnt null, 0x0
+                0xDD7D8000u, 0x0C02040Eu,  // global_atomic_fmin_x2 v[12:13], v14, v[4:5], s[2:3] glc
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0xDC748100u, 0x00020C0Eu,  // global_store_dwordx2 v14, v[12:13], s[2:3] offset:256
+                0x4A1C02FFu, 0x00001400u,  // v_add_nc_u32 v14, 0x1400, v1
+                0xDC748000u, 0x0002020Eu,  // global_store_dwordx2 v14, v[2:3], s[2:3]
+                0xBBFD0000u,                   // s_waitcnt_vscnt null, 0x0
+                0xDD818000u, 0x0C02040Eu,  // global_atomic_fmax_x2 v[12:13], v14, v[4:5], s[2:3] glc
+                0xBF8C3F70u,                   // s_waitcnt vmcnt(0)
+                0xDC748100u, 0x00020C0Eu,  // global_store_dwordx2 v14, v[12:13], s[2:3] offset:256
+                0xBF810000u,                   // s_endpgm
+            };
+            ok &= compileAndValidateCase("global_atomic_x2", wide_code);
+            CompileOptions native{};
+            native.features.atomic_float32_min_max = true;
+            native.features.atomic_float64_min_max = true;
+            ok &= compileAndValidateCase("global_atomic_x2_native", wide_code, native);
+            ok &= compileAndValidateCase("global_raw_address_bda_native", raw_code, native);
+        }
+
+        // 1. global_store_tid_param
+        ok &= compileAndValidateCase("global_store_tid_param", {
+            0x34020082u,             // v_lshlrev_b32_e32 v1, 2, v0
+            0x4A040004u,             // v_add_nc_u32_e32  v2, s4, v0
+            0xDC708000u, 0x00020201u, // global_store_dword v1, v2, s[2:3]
+            0xBF810000u,             // s_endpgm
+        });
+
+        // 2. global_load_int_alu
+        ok &= compileAndValidateCase("global_load_int_alu", {
+            0x34020082u,             // v_lshlrev_b32_e32 v1, 2, v0
+            0xDC308000u, 0x02000001u, // global_load_dword v2, v1, s[0:1]
+            0xDC308080u, 0x03000001u, // global_load_dword v3, v1, s[0:1] offset:128
+            0xBF8C3F70u,             // s_waitcnt vmcnt(0)
+            0x3A080702u,             // v_xor_b32_e32     v4, v2, v3
+            0x4A080804u,             // v_add_nc_u32_e32  v4, s4, v4
+            0xD5690005u, 0x00000B04u, // v_mul_lo_u32      v5, v4, s5
+            0xDC708000u, 0x00020501u, // global_store_dword v1, v5, s[2:3]
+            0xBF810000u,             // s_endpgm
+        });
+
+        // 3. fp32_fma_med3
+        ok &= compileAndValidateCase("fp32_fma_med3", {
+            0x34020082u,             // v_lshlrev_b32_e32 v1, 2, v0
+            0xDC308000u, 0x02000001u, // global_load_dword v2, v1, s[0:1]
+            0xDC308080u, 0x03000001u, // global_load_dword v3, v1, s[0:1] offset:128
+            0xBF8C3F70u,             // s_waitcnt vmcnt(0)
+            0xD54B0004u, 0x840C0902u, // v_fma_f32         v4, v2, s4, -v3
+            0xD5080105u, 0x00000B04u, // v_mul_f32_e64     v5, |v4|, s5
+            0x060A0A06u,             // v_add_f32_e32     v5, s6, v5
+            0xD5570006u, 0x001D0105u, // v_med3_f32        v6, v5, 0, s7
+            0xDC708000u, 0x00020601u, // global_store_dword v1, v6, s[2:3]
+            0xBF810000u,             // s_endpgm
+        });
+
+        // 4. cmp_cndmask
+        ok &= compileAndValidateCase("cmp_cndmask", {
+            0x34020082u,             // v_lshlrev_b32_e32 v1, 2, v0
+            0xDC308000u, 0x02000001u, // global_load_dword v2, v1, s[0:1]
+            0xBF8C3F70u,             // s_waitcnt vmcnt(0)
+            0x7D820404u,             // v_cmp_lt_u32_e32  vcc_lo, s4, v2
+            0x4A060405u,             // v_add_nc_u32_e32  v3, s5, v2
+            0x3A080406u,             // v_xor_b32_e32     v4, s6, v2
+            0x020A0704u,             // v_cndmask_b32_e32 v5, v4, v3, vcc_lo
+            0xDC708000u, 0x00020501u, // global_store_dword v1, v5, s[2:3]
+            0xBF810000u,             // s_endpgm
+        });
+
+        // 5. exec_mask_diverge
+        ok &= compileAndValidateCase("exec_mask_diverge", {
+            0x34020082u,             // v_lshlrev_b32_e32  v1, 2, v0
+            0xDC308000u, 0x02000001u, // global_load_dword  v2, v1, s[0:1]
+            0xBF8C3F70u,             // s_waitcnt vmcnt(0)
+            0x7D880090u,             // v_cmp_gt_u32_e32   vcc_lo, 16, v0
+            0xBE893C6Au,             // s_and_saveexec_b32 s9, vcc_lo
+            0x4A060404u,             // v_add_nc_u32_e32   v3, s4, v2
+            0x897E097Eu,             // s_xor_b32          exec_lo, exec_lo, s9
+            0x3A060405u,             // v_xor_b32_e32      v3, s5, v2
+            0xBEFE0309u,             // s_mov_b32          exec_lo, s9
+            0xDC708000u, 0x00020301u, // global_store_dword v1, v3, s[2:3]
+            0xBF810000u,             // s_endpgm
+        });
+
+        // 6. multi_workgroup_tgid
+        ok &= compileAndValidateCase("multi_workgroup_tgid", {
+            0x8F098508u,             // s_lshl_b32         s9, s8, 5
+            0x4A020009u,             // v_add_nc_u32_e32   v1, s9, v0
+            0x34040282u,             // v_lshlrev_b32_e32  v2, 2, v1
+            0xDC308000u, 0x03000002u, // global_load_dword  v3, v2, s[0:1]
+            0xBF8C3F70u,             // s_waitcnt vmcnt(0)
+            0x4A080303u,             // v_add_nc_u32_e32   v4, v3, v1
+            0x4A080804u,             // v_add_nc_u32_e32   v4, s4, v4
+            0xDC708000u, 0x00020402u, // global_store_dword v2, v4, s[2:3]
+            0xBF810000u,             // s_endpgm
+        });
+
+        // 7. Branching CFG + barrier (verifies structured OpLoopMerge + OpSwitch + OpControlBarrier)
+        ok &= compileAndValidateCase("branch_cfg_barrier", {
+            0x34020082u,             // v_lshlrev_b32_e32  v1, 2, v0
+            0xBF068004u,             // s_cmp_eq_u32       s4, 0
+            0xBF850002u,             // s_cbranch_scc1     +2 dwords (skip next 2 dwords)
+            0x4A040005u,             // v_add_nc_u32_e32   v2, s5, v0
+            0xBF820001u,             // s_branch           +1 dword (skip else)
+            0x3A040006u,             // v_xor_b32_e32      v2, s6, v0
+            0xBF8A0000u,             // s_barrier
+            0xDC708000u, 0x00020201u, // global_store_dword v1, v2, s[2:3]
+            0xBF810000u,             // s_endpgm
+        });
+
+        // 8. v_mul_legacy_f32 + v_mac_legacy_f32 + metadata no-ops (s_inst_prefetch, s_setreg_imm32_b32)
+        ok &= compileAndValidateCase("mul_legacy_f32", {
+            0xBFA00000u,             // s_inst_prefetch    0x0000
+            0xBA800001u, 0x00000000u, // s_setreg_imm32_b32 hwreg(HW_REG_MODE), 0
+            0x34020082u,             // v_lshlrev_b32_e32  v1, 2, v0
+            0xDC308000u, 0x02000001u, // global_load_dword  v2, v1, s[0:1]
+            0xDC308080u, 0x03000001u, // global_load_dword  v3, v1, s[0:1] offset:128
+            0xBF8C3F70u,             // s_waitcnt          vmcnt(0)
+            0x0E080702u,             // v_mul_legacy_f32   v4, v2, v3
+            0x0C080604u,             // v_mac_legacy_f32   v4, s4, v3
+            0xDC708000u, 0x00020401u, // global_store_dword v1, v4, s[2:3]
+            0xBF810000u,             // s_endpgm
+        });
+
+        // 9. SDWA on VOP1, VOP2 (int & float), and VOPC + verify decoded fields
+        {
+            const std::vector<uint32_t> sdwa_code = {
+                0x34020082u,             // v_lshlrev_b32_e32  v1, 2, v0
+                0xDC308000u, 0x02000001u, // global_load_dword  v2, v1, s[0:1]
+                0xBF8C3F70u,             // s_waitcnt          vmcnt(0)
+                0x7E0602F9u, 0x00001102u, // v_mov_b32_sdwa     v3, v2 dst_sel:BYTE_1 dst_unused:PRESERVE src0_sel:BYTE_0
+                0x4A0808F9u, 0x860A0C02u, // v_add_nc_u32_sdwa  v4, sext(v2), s4 dst_sel:WORD_0 dst_unused:SEXT src0_sel:BYTE_2 src1_sel:DWORD
+                0x060A06F9u, 0x06366602u, // v_add_f32_sdwa     v5, -|v2|, v3 clamp mul:2 dst_sel:DWORD src0_sel:DWORD src1_sel:DWORD
+                0x7D8208F9u, 0x04008902u, // v_cmp_lt_u32_sdwa  s9, v2, v4 src0_sel:BYTE_0 src1_sel:WORD_0
+                0xDC708000u, 0x00020501u, // global_store_dword v1, v5, s[2:3]
+                0xBF810000u,             // s_endpgm
+            };
+            std::string err;
+            auto dec = ame::shader::gfx10::decodeProgram(sdwa_code, &err);
+            if (!dec.has_value() || dec->size() < 7 ||
+                !(*dec)[3].has_sdwa || (*dec)[3].sdwa_dst_sel != 1 || (*dec)[3].sdwa_dst_unused != 2 || (*dec)[3].sdwa_src0_sel != 0 ||
+                !(*dec)[4].has_sdwa || (*dec)[4].sdwa_dst_sel != 4 || (*dec)[4].sdwa_dst_unused != 1 ||
+                (*dec)[4].sdwa_src0_sel != 2 || !(*dec)[4].sdwa_src0_sext || (*dec)[4].sdwa_src1_sel != 6 ||
+                (*dec)[4].src[1].type != ame::shader::gfx10::Operand::Kind::sgpr || (*dec)[4].src[1].reg != 4 ||
+                !(*dec)[5].has_sdwa || !(*dec)[5].sdwa_src0_abs || !(*dec)[5].sdwa_src0_neg ||
+                !(*dec)[5].sdwa_clamp || (*dec)[5].sdwa_omod != 1)
+            {
+                std::cerr << "[FAIL] sdwa_ops: SDWA decoded field mismatch\n";
+                ok = false;
+            }
+            ok &= compileAndValidateCase("sdwa_ops", sdwa_code);
+        }
+
+        // 10. VOP3P packed 16-bit (FP16 & int16) + FP16/ubyte conversions + verify decoded fields
+        {
+            const std::vector<uint32_t> vop3p_code = {
+                0x34020082u,             // v_lshlrev_b32_e32  v1, 2, v0
+                0x7E042300u,             // v_cvt_f32_ubyte0   v2, v0
+                0x7E062500u,             // v_cvt_f32_ubyte1   v3, v0
+                0x5E080702u,             // v_cvt_pkrtz_f16_f32 v4, v2, v3
+                0x7E0A1502u,             // v_cvt_f16_f32      v5, v2
+                0x7E0C1705u,             // v_cvt_f32_f16      v6, v5
+                0xD7110807u, 0x00020B04u, // v_pack_b32_f16     v7, v4, v5 op_sel:[1,0]
+                0xCC0F8A08u, 0x30020F04u, // v_pk_add_f16       v8, v4, v7 op_sel:[1,0] op_sel_hi:[0,1] neg_lo:[1,0] neg_hi:[0,1] clamp
+                0xCC0E4008u, 0x1C220F04u, // v_pk_fma_f16       v8, v4, v7, v8 op_sel_hi:[1,1,1]
+                0xCC100009u, 0x0801E504u, // v_pk_mul_f16       v9, v4, 1.0 op_sel_hi:[1,0]
+                0xCC110009u, 0x18021308u, // v_pk_min_f16       v9, v8, v9
+                0xCC120009u, 0x18021308u, // v_pk_max_f16       v9, v8, v9
+                0xCC0A000Au, 0x18020F04u, // v_pk_add_u16       v10, v4, v7
+                0xCC03000Au, 0x18020F0Au, // v_pk_sub_i16       v10, v10, v7
+                0xCC01000Au, 0x18020F0Au, // v_pk_mul_lo_u16    v10, v10, v7
+                0xCC04000Au, 0x10021481u, // v_pk_lshlrev_b16   v10, 1, v10
+                0xCC06000Au, 0x10021481u, // v_pk_ashrrev_i16   v10, 1, v10
+                0x4A121509u,             // v_add_nc_u32_e32   v9, v9, v10
+                0xDC708000u, 0x00020901u, // global_store_dword v1, v9, s[2:3]
+                0xBF810000u,             // s_endpgm
+            };
+            std::string err;
+            auto dec = ame::shader::gfx10::decodeProgram(vop3p_code, &err);
+            if (!dec.has_value() || dec->size() < 10 ||
+                (*dec)[7].vop3p_opsel != 1 || (*dec)[7].vop3p_opsel_hi != 2 ||
+                (*dec)[7].vop3p_neg_lo != 1 || (*dec)[7].vop3p_neg_hi != 2 || !(*dec)[7].clamp ||
+                (*dec)[8].vop3p_opsel != 0 || (*dec)[8].vop3p_opsel_hi != 7)
+            {
+                std::cerr << "[FAIL] vop3p_fp16: VOP3P decoded field mismatch\n";
+                ok = false;
+            }
+            ok &= compileAndValidateCase("vop3p_fp16", vop3p_code);
+        }
+
+        // 11. DS (LDS) read/write/read2/write2/b64/atomic + s_barrier + verify decoded fields
+        {
+            const std::vector<uint32_t> ds_code = {
+                0x34020082u,             // v_lshlrev_b32_e32  v1, 2, v0
+                0xDC308000u, 0x02000001u, // global_load_dword  v2, v1, s[0:1]
+                0xDC308080u, 0x03000001u, // global_load_dword  v3, v1, s[0:1] offset:128
+                0xBF8C3F70u,             // s_waitcnt          vmcnt(0)
+                0xD8340010u, 0x00000201u, // ds_write_b32       v1, v2 offset:16
+                0xD8380804u, 0x00030201u, // ds_write2_b32      v1, v2, v3 offset0:4 offset1:8
+                0xD9340040u, 0x00000201u, // ds_write_b64       v1, v[2:3] offset:64
+                0xD8000000u, 0x00000201u, // ds_add_u32         v1, v2
+                0xBF8A0000u,             // s_barrier
+                0xD8D80010u, 0x04000001u, // ds_read_b32        v4, v1 offset:16
+                0xD8DC0804u, 0x05000001u, // ds_read2_b32       v[5:6], v1 offset0:4 offset1:8
+                0xD9D80040u, 0x07000001u, // ds_read_b64        v[7:8], v1 offset:64
+                0xD8800000u, 0x09000401u, // ds_add_rtn_u32     v9, v1, v4
+                0xBF8C007Fu,             // s_waitcnt          lgkmcnt(0)
+                0x4A121305u,             // v_add_nc_u32_e32   v9, v5, v9
+                0x4A121307u,             // v_add_nc_u32_e32   v9, v7, v9
+                0xDC708000u, 0x00020901u, // global_store_dword v1, v9, s[2:3]
+                0xBF810000u,             // s_endpgm
+            };
+            std::string err;
+            auto dec = ame::shader::gfx10::decodeProgram(ds_code, &err);
+            if (!dec.has_value() || dec->size() < 12 ||
+                (*dec)[5].ds_offset0 != 4 || (*dec)[5].ds_offset1 != 8 || (*dec)[5].ds_gds ||
+                (*dec)[5].vaddr != 1 || (*dec)[5].vdata != 2 || (*dec)[5].vdata1 != 3 ||
+                (*dec)[10].vdst != 5)
+            {
+                std::cerr << "[FAIL] ds_lds_barrier: DS decoded field mismatch\n";
+                ok = false;
+            }
+            CompileOptions lds_opts{};
+            lds_opts.lds_bytes = 4096;
+            ok &= compileAndValidateCase("ds_lds_barrier", ds_code, lds_opts);
+        }
+
+        // 12. Wave64 64-bit mask ops + v_mbcnt_lo_u32_b32 / v_mbcnt_hi_u32_b32
+        {
+            CompileOptions w64_opts{};
+            w64_opts.workgroup_size = {64, 1, 1};
+            w64_opts.wave32 = false;
+            ok &= compileAndValidateCase("wave64_mbcnt_exec", {
+                0xD7650002u, 0x000100C1u, // v_mbcnt_lo_u32_b32 v2, -1, 0
+                0xD7660002u, 0x000204C1u, // v_mbcnt_hi_u32_b32 v2, -1, v2
+                0x7D8204A0u,             // v_cmp_lt_u32_e32   vcc, 32, v2
+                0xBE8A246Au,             // s_and_saveexec_b64 s[10:11], vcc
+                0x4A040404u,             // v_add_nc_u32_e32   v2, s4, v2
+                0x89FE0A7Eu,             // s_xor_b64          exec, exec, s[10:11]
+                0x8A8C7E0Au,             // s_andn2_b64        s[12:13], s[10:11], exec
+                0x858E0C0Au,             // s_cselect_b64      s[14:15], s[10:11], s[12:13]
+                0xBEFE040Eu,             // s_mov_b64          exec, s[14:15]
+                0x34020482u,             // v_lshlrev_b32_e32  v1, 2, v2
+                0xDC708000u, 0x00020201u, // global_store_dword v1, v2, s[2:3]
+                0xBF810000u,             // s_endpgm
+            }, w64_opts);
+        }
+
+        // 13. SMEM s_load_dwordx4 + s_buffer_load_dword + verify decoded fields
+        {
+            const std::vector<uint32_t> smem_code = {
+                0xF4080400u, 0xFA000000u, // s_load_dwordx4 s[16:19], s[0:1], 0x0
+                0xBE8C0300u,              // s_mov_b32 s12, s0
+                0x870DFF01u, 0x0000FFFFu, // s_and_b32 s13, s1, 0xffff
+                0xBE8E03FFu, 0x00000100u, // s_mov_b32 s14, 0x100
+                0xBE8F03FFu, 0x31014000u, // s_mov_b32 s15, 0x31014000
+                0xF4200506u, 0x08000000u, // s_buffer_load_dword s20, s[12:15], s4
+                0xF4200546u, 0xFA000040u, // s_buffer_load_dword s21, s[12:15], 0x40
+                0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+                0x80161110u,              // s_add_u32 s22, s16, s17
+                0x80161416u,              // s_add_u32 s22, s22, s20
+                0x89161516u,              // s_xor_b32 s22, s22, s21
+                0x34020082u,              // v_lshlrev_b32_e32 v1, 2, v0
+                0x4A040016u,              // v_add_nc_u32_e32 v2, s22, v0
+                0xDC708000u, 0x00020201u, // global_store_dword v1, v2, s[2:3]
+                0xBF810000u,              // s_endpgm
+            };
+            std::string err;
+            auto dec = ame::shader::gfx10::decodeProgram(smem_code, &err);
+            if (!dec.has_value() || dec->size() < 7 ||
+                (*dec)[0].sbase != 0 || (*dec)[0].sdata != 16 || (*dec)[0].soffset != 125 ||
+                (*dec)[0].simm != 0 || (*dec)[0].data_dwords != 4 || !(*dec)[0].is_load ||
+                (*dec)[5].sbase != 12 || (*dec)[5].sdata != 20 || (*dec)[5].soffset != 4 ||
+                (*dec)[6].sbase != 12 || (*dec)[6].sdata != 21 || (*dec)[6].simm != 0x40)
+            {
+                std::cerr << "[FAIL] smem_loads: SMEM decoded field mismatch\n";
+                ok = false;
+            }
+            ok &= compileAndValidateCase("smem_loads", smem_code);
+        }
+
+        // 14. MUBUF buffer_load_dword + v_readfirstlane_b32 + buffer_atomic_add + buffer_store_dword
+        {
+            const std::vector<uint32_t> mubuf_code = {
+                0xBE8C0300u,              // s_mov_b32 s12, s0
+                0x870DFF01u, 0x0000FFFFu, // s_and_b32 s13, s1, 0xffff
+                0xBE8E03FFu, 0x00000100u, // s_mov_b32 s14, 0x100
+                0xBE8F03FFu, 0x31014000u, // s_mov_b32 s15, 0x31014000
+                0xBE900302u,              // s_mov_b32 s16, s2
+                0x8711FF03u, 0x0000FFFFu, // s_and_b32 s17, s3, 0xffff
+                0xBE9203FFu, 0x00000100u, // s_mov_b32 s18, 0x100
+                0xBE9303FFu, 0x31014000u, // s_mov_b32 s19, 0x31014000
+                0x34020082u,              // v_lshlrev_b32_e32 v1, 2, v0
+                0xE0301000u, 0x80030201u, // buffer_load_dword v2, v1, s[12:15], 0 offen
+                0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+                0x7E280502u,              // v_readfirstlane_b32 s20, v2
+                0x4A060414u,              // v_add_nc_u32_e32 v3, s20, v2
+                0xE0C85000u, 0x80040301u, // buffer_atomic_add v3, v1, s[16:19], 0 offen glc
+                0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+                0xE0701080u, 0x80040301u, // buffer_store_dword v3, v1, s[16:19], 0 offen offset:128
+                0xBF810000u,              // s_endpgm
+            };
+            std::string err;
+            auto dec = ame::shader::gfx10::decodeProgram(mubuf_code, &err);
+            if (!dec.has_value() || dec->size() < 16 ||
+                !(*dec)[9].mubuf_offen || (*dec)[9].mubuf_idxen || (*dec)[9].mubuf_offset != 0 ||
+                (*dec)[9].vaddr != 1 || (*dec)[9].vdata != 2 || (*dec)[9].srsrc != 12 ||
+                (*dec)[9].soffset != 0x80 || !(*dec)[9].is_load ||
+                !(*dec)[13].is_atomic || !(*dec)[13].glc || (*dec)[13].srsrc != 16 ||
+                !(*dec)[15].is_store || (*dec)[15].mubuf_offset != 128 || (*dec)[15].srsrc != 16)
+            {
+                std::cerr << "[FAIL] mubuf_atomic_readfirstlane: MUBUF decoded field mismatch\n";
+                ok = false;
+            }
+            ok &= compileAndValidateCase("mubuf_atomic_readfirstlane", mubuf_code);
+        }
+
+        // 15. MIMG image_load + image_store (2D storage image) + verify decoded fields
+        {
+            const std::vector<uint32_t> mimg_code = {
+                0x7E080300u,              // v_mov_b32_e32 v4, v0
+                0x7E0A0301u,              // v_mov_b32_e32 v5, v1
+                0xF0001F08u, 0x00020004u, // image_load v[0:3], v[4:5], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+                0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+                0x060000F2u,              // v_add_f32_e32 v0, 1.0, v0
+                0xF0201F08u, 0x00020004u, // image_store v[0:3], v[4:5], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+                0xBF810000u,              // s_endpgm
+            };
+            std::string err;
+            auto dec = ame::shader::gfx10::decodeProgram(mimg_code, &err);
+            if (!dec.has_value() || dec->size() < 6 ||
+                (*dec)[2].mimg_dmask != 0xF || (*dec)[2].mimg_dim != 1 || !(*dec)[2].mimg_unrm ||
+                (*dec)[2].mimg_a16 || (*dec)[2].vaddr != 4 || (*dec)[2].vdata != 0 ||
+                (*dec)[2].srsrc != 8 || !(*dec)[2].is_load ||
+                !(*dec)[5].is_store || (*dec)[5].mimg_dmask != 0xF || (*dec)[5].mimg_dim != 1)
+            {
+                std::cerr << "[FAIL] mimg_image_load_store: MIMG decoded field mismatch\n";
+                ok = false;
+            }
+            CompileOptions img_opts{};
+            img_opts.workgroup_size = {8, 8, 1};
+            ok &= compileAndValidateCase("mimg_image_load_store", mimg_code, img_opts);
+        }
+
+        // 16. Cross-lane: DPP16/DPP8, ds_swizzle/bpermute/permute, v_permlane16/x16, readlane/writelane
+        //     (same programs as the RDNA2 oracle cases; encodings via llvm-mc -mcpu=gfx1030).
+        {
+            const std::vector<uint32_t> dpp_code = {
+                0x34020082u,                 // v_lshlrev_b32_e32 v1, 2, v0
+                0xDC308000u, 0x02000001u,    // global_load_dword v2, v1, s[0:1]
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0x7E0602FFu, 0xDEAD0000u,    // v_mov_b32_e32 v3, 0xdead0000
+                0x7E0802FFu, 0xDEAD0000u,    // v_mov_b32_e32 v4, 0xdead0000
+                0x7E0A02FFu, 0xDEAD0000u,    // v_mov_b32_e32 v5, 0xdead0000
+                0x7E0C02FFu, 0xDEAD0000u,    // v_mov_b32_e32 v6, 0xdead0000
+                0x7E0E02FFu, 0xDEAD0000u,    // v_mov_b32_e32 v7, 0xdead0000
+                0x7E1002FFu, 0xDEAD0000u,    // v_mov_b32_e32 v8, 0xdead0000
+                0x7E1202FFu, 0xDEAD0000u,    // v_mov_b32_e32 v9, 0xdead0000
+                0x7E1402FFu, 0xDEAD0000u,    // v_mov_b32_e32 v10, 0xdead0000
+                0xBEFE03FFu, 0xB5F7EDDFu,    // s_mov_b32 exec_lo, 0xb5f7eddf
+                0x7E0602FAu, 0xFF011102u,    // v_mov_b32_dpp v3, v2 row_shr:1 row_mask:0xf bank_mask:0xf
+                0x7E0802FAu, 0xFF090302u,    // v_mov_b32_dpp v4, v2 row_shl:3 row_mask:0xf bank_mask:0xf bound_ctrl:1
+                0x4A0A04FAu, 0xF5001B02u,    // v_add_nc_u32_dpp v5, v2, v2 quad_perm:[3,2,1,0] row_mask:0xf bank_mask:0x5
+                0x7E0C02FAu, 0xFF052502u,    // v_mov_b32_dpp v6, v2 row_ror:5 row_mask:0xf bank_mask:0xf fi:1
+                0x7E0E02FAu, 0xFF094002u,    // v_mov_b32_dpp v7, v2 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+                0x7E1002FAu, 0xFF0D1202u,    // v_mov_b32_dpp v8, v2 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:1 fi:1
+                0x7E1202FAu, 0xAF015702u,    // v_mov_b32_dpp v9, v2 row_share:7 row_mask:0xa bank_mask:0xf
+                0x7E1402E9u, 0x05397702u,    // v_mov_b32_dpp v10, v2 dpp8:[7,6,5,4,3,2,1,0]
+                0xBEFE03C1u,                 // s_mov_b32 exec_lo, -1
+                0xDC708000u, 0x00020301u,    // global_store_dword v1, v3, s[2:3]
+                0xDC708080u, 0x00020401u,    // global_store_dword v1, v4, s[2:3] offset:128
+                0xDC708100u, 0x00020501u,    // global_store_dword v1, v5, s[2:3] offset:256
+                0xDC708180u, 0x00020601u,    // global_store_dword v1, v6, s[2:3] offset:384
+                0xDC708200u, 0x00020701u,    // global_store_dword v1, v7, s[2:3] offset:512
+                0xDC708280u, 0x00020801u,    // global_store_dword v1, v8, s[2:3] offset:640
+                0xDC708300u, 0x00020901u,    // global_store_dword v1, v9, s[2:3] offset:768
+                0xDC708380u, 0x00020A01u,    // global_store_dword v1, v10, s[2:3] offset:896
+                0xBF810000u,                 // s_endpgm
+            };
+            std::string err;
+            auto dec = ame::shader::gfx10::decodeProgram(dpp_code, &err);
+            // v_mov_b32_dpp v4, v2 row_shl:3 bound_ctrl:1 / v_mov_b32_dpp v10, v2 dpp8:[7,6,5,4,3,2,1,0]
+            if (!dec.has_value() || dec->size() < 22 || !(*dec)[13].has_dpp16 || (*dec)[13].dpp_ctrl != 0x103u ||
+                !(*dec)[13].dpp_bound_ctrl || !(*dec)[19].has_dpp8 || (*dec)[19].dpp8_sel != 0x053977u)
+            {
+                std::cerr << "[FAIL] dpp16_dpp8: DPP decoded field mismatch\n";
+                ok = false;
+            }
+            ok &= compileAndValidateCase("dpp16_dpp8", dpp_code);
+
+            const std::vector<uint32_t> lane_code = {
+                0x34020082u,                 // v_lshlrev_b32_e32 v1, 2, v0
+                0xDC308000u, 0x02000001u,    // global_load_dword v2, v1, s[0:1]
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0x7E0602FFu, 0xDEAD0000u,    // v_mov_b32_e32 v3, 0xdead0000
+                0x7E0802FFu, 0xDEAD0000u,    // v_mov_b32_e32 v4, 0xdead0000
+                0x7E0A02FFu, 0xDEAD0000u,    // v_mov_b32_e32 v5, 0xdead0000
+                0x7E0C02FFu, 0xDEAD0000u,    // v_mov_b32_e32 v6, 0xdead0000
+                0x7E0E02FFu, 0xDEAD0000u,    // v_mov_b32_e32 v7, 0xdead0000
+                0x7E1002FFu, 0xDEAD0000u,    // v_mov_b32_e32 v8, 0xdead0000
+                0x7E1202FFu, 0xDEAD0000u,    // v_mov_b32_e32 v9, 0xdead0000
+                0x7E1402FFu, 0xDEAD0000u,    // v_mov_b32_e32 v10, 0xdead0000
+                0x16160087u,                 // v_mul_u32_u24_e32 v11, 7, v0
+                0x4A161683u,                 // v_add_nc_u32_e32 v11, 3, v11
+                0x34161682u,                 // v_lshlrev_b32_e32 v11, 2, v11
+                0xBE9403FFu, 0x87654321u,    // s_mov_b32 s20, 0x87654321
+                0xBE9503FFu, 0x0FEDCBA9u,    // s_mov_b32 s21, 0xfedcba9
+                0xBEFE03FFu, 0xB5F7EDDCu,    // s_mov_b32 exec_lo, 0xb5f7eddc
+                0xD8D48027u, 0x03000002u,    // ds_swizzle_b32 v3, v2 offset:swizzle(QUAD_PERM,3,1,2,0)
+                0xD8D40906u, 0x04000002u,    // ds_swizzle_b32 v4, v2 offset:swizzle(BITMASK_PERM,"01pi0")
+                0xDACC0000u, 0x0500020Bu,    // ds_bpermute_b32 v5, v11, v2
+                0xDAC80000u, 0x0600020Bu,    // ds_permute_b32 v6, v11, v2
+                0xBF8CC07Fu,                 // s_waitcnt lgkmcnt(0)
+                0xD7770007u, 0x00542902u,    // v_permlane16_b32 v7, v2, s20, s21
+                0xD7780808u, 0x00542902u,    // v_permlanex16_b32 v8, v2, s20, s21 op_sel:[1,0]
+                0x7E2C0502u,                 // v_readfirstlane_b32 s22, v2
+                0xD7600017u, 0x00012302u,    // v_readlane_b32 s23, v2, 17
+                0x7E120216u,                 // v_mov_b32_e32 v9, s22
+                0x4A121217u,                 // v_add_nc_u32_e32 v9, s23, v9
+                0xD761000Au, 0x00010A16u,    // v_writelane_b32 v10, s22, 5
+                0xD761000Au, 0x00010017u,    // v_writelane_b32 v10, s23, 0
+                0xBEFE03C1u,                 // s_mov_b32 exec_lo, -1
+                0xDC708000u, 0x00020301u,    // global_store_dword v1, v3, s[2:3]
+                0xDC708080u, 0x00020401u,    // global_store_dword v1, v4, s[2:3] offset:128
+                0xDC708100u, 0x00020501u,    // global_store_dword v1, v5, s[2:3] offset:256
+                0xDC708180u, 0x00020601u,    // global_store_dword v1, v6, s[2:3] offset:384
+                0xDC708200u, 0x00020701u,    // global_store_dword v1, v7, s[2:3] offset:512
+                0xDC708280u, 0x00020801u,    // global_store_dword v1, v8, s[2:3] offset:640
+                0xDC708300u, 0x00020901u,    // global_store_dword v1, v9, s[2:3] offset:768
+                0xDC708380u, 0x00020A01u,    // global_store_dword v1, v10, s[2:3] offset:896
+                0xBF810000u,                 // s_endpgm
+            };
+            ok &= compileAndValidateCase("lane_permute_wave32", lane_code);
+
+            CompileOptions w64_lane_opts{};
+            w64_lane_opts.wave32 = false;
+            w64_lane_opts.workgroup_size = {64, 1, 1};
+            const std::vector<uint32_t> lane64_code = {
+                0x34020082u,                 // v_lshlrev_b32_e32 v1, 2, v0
+                0xDC308000u, 0x02000001u,    // global_load_dword v2, v1, s[0:1]
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0x7E0602FFu, 0xDEAD0000u,    // v_mov_b32_e32 v3, 0xdead0000
+                0x7E0802FFu, 0xDEAD0000u,    // v_mov_b32_e32 v4, 0xdead0000
+                0x7E0A02FFu, 0xDEAD0000u,    // v_mov_b32_e32 v5, 0xdead0000
+                0x7E0C02FFu, 0xDEAD0000u,    // v_mov_b32_e32 v6, 0xdead0000
+                0x7E0E02FFu, 0xDEAD0000u,    // v_mov_b32_e32 v7, 0xdead0000
+                0x7E1402FFu, 0xDEAD0000u,    // v_mov_b32_e32 v10, 0xdead0000
+                0x161600A5u,                 // v_mul_u32_u24_e32 v11, 37, v0
+                0x4A161685u,                 // v_add_nc_u32_e32 v11, 5, v11
+                0x34161682u,                 // v_lshlrev_b32_e32 v11, 2, v11
+                0xBE9403FFu, 0x87654321u,    // s_mov_b32 s20, 0x87654321
+                0xBE9503FFu, 0x0FEDCBA9u,    // s_mov_b32 s21, 0xfedcba9
+                0xBE9803FFu, 0xB5F7EDDCu,    // s_mov_b32 s24, 0xb5f7eddc
+                0xBE9903FFu, 0x7EDCB5F3u,    // s_mov_b32 s25, 0x7edcb5f3
+                0xBEFE0418u,                 // s_mov_b64 exec, s[24:25]
+                0xDACC0000u, 0x0300020Bu,    // ds_bpermute_b32 v3, v11, v2
+                0xBF8CC07Fu,                 // s_waitcnt lgkmcnt(0)
+                0xD7780004u, 0x00542902u,    // v_permlanex16_b32 v4, v2, s20, s21
+                0x7E0A02FAu, 0x9F011302u,    // v_mov_b32_dpp v5, v2 row_shr:3 row_mask:0x9 bank_mask:0xf
+                0x7E2C0502u,                 // v_readfirstlane_b32 s22, v2
+                0xD7600017u, 0x00015B02u,    // v_readlane_b32 s23, v2, 45
+                0xD5250006u, 0x00002E16u,    // v_add_nc_u32_e64 v6, s22, s23
+                0xBE9A0A18u,                 // s_wqm_b64 s[26:27], s[24:25]
+                0xBE9C101Au,                 // s_bcnt1_i32_b64 s28, s[26:27]
+                0xBE9D141Au,                 // s_ff1_i32_b64 s29, s[26:27]
+                0x8F9E8718u,                 // s_lshl_b64 s[30:31], s[24:25], 7
+                0x90A0A518u,                 // s_lshr_b64 s[32:33], s[24:25], 37
+                0xBEFE04C1u,                 // s_mov_b64 exec, -1
+                0x7E0E021Cu,                 // v_mov_b32_e32 v7, s28
+                0x4A0E0E1Du,                 // v_add_nc_u32_e32 v7, s29, v7
+                0x3A0E0E1Au,                 // v_xor_b32_e32 v7, s26, v7
+                0x3A0E0E1Bu,                 // v_xor_b32_e32 v7, s27, v7
+                0x3A0E0E1Eu,                 // v_xor_b32_e32 v7, s30, v7
+                0x3A0E0E1Fu,                 // v_xor_b32_e32 v7, s31, v7
+                0x3A0E0E20u,                 // v_xor_b32_e32 v7, s32, v7
+                0x3A0E0E21u,                 // v_xor_b32_e32 v7, s33, v7
+                0xD7650008u, 0x00010018u,    // v_mbcnt_lo_u32_b32 v8, s24, 0
+                0xD7660008u, 0x00021019u,    // v_mbcnt_hi_u32_b32 v8, s25, v8
+                0x7D8800A8u,                 // v_cmp_gt_u32_e32 vcc, 40, v0
+                0x7E120215u,                 // v_mov_b32_e32 v9, s21
+                0x02121214u,                 // v_cndmask_b32_e32 v9, s20, v9, vcc
+                0xBEFE0418u,                 // s_mov_b64 exec, s[24:25]
+                0xBEA23A6Au,                 // s_andn2_wrexec_b64 s[34:35], vcc
+                0x7E140222u,                 // v_mov_b32_e32 v10, s34
+                0x4A141423u,                 // v_add_nc_u32_e32 v10, s35, v10
+                0xBEFE04C1u,                 // s_mov_b64 exec, -1
+                0xDC708000u, 0x00020301u,    // global_store_dword v1, v3, s[2:3]
+                0xDC708100u, 0x00020401u,    // global_store_dword v1, v4, s[2:3] offset:256
+                0xDC708200u, 0x00020501u,    // global_store_dword v1, v5, s[2:3] offset:512
+                0xDC708300u, 0x00020601u,    // global_store_dword v1, v6, s[2:3] offset:768
+                0xDC708400u, 0x00020701u,    // global_store_dword v1, v7, s[2:3] offset:1024
+                0xDC708500u, 0x00020801u,    // global_store_dword v1, v8, s[2:3] offset:1280
+                0xDC708600u, 0x00020901u,    // global_store_dword v1, v9, s[2:3] offset:1536
+                0xDC708700u, 0x00020A01u,    // global_store_dword v1, v10, s[2:3] offset:1792
+                0xBF810000u,                 // s_endpgm
+            };
+            ok &= compileAndValidateCase("wave64_lane_and_mask_ops", lane64_code, w64_lane_opts);
+        }
+
+        // 17. MTBUF typed loads, MUBUF typed (inline V# format) + sub-dword loads/stores
+        {
+            const std::vector<uint32_t> mtbuf_code = {
+                0xBE8C0300u,                 // s_mov_b32 s12, s0
+                0x870DFF01u, 0x0000FFFFu,    // s_and_b32 s13, s1, 0xffff
+                0xBE8E03FFu, 0x00000400u,    // s_mov_b32 s14, 0x400
+                0xBE8F03FFu, 0x31014FACu,    // s_mov_b32 s15, 0x31014fac
+                0x34020084u,                 // v_lshlrev_b32_e32 v1, 4, v0
+                0x34280082u,                 // v_lshlrev_b32_e32 v20, 2, v0
+                0x4A2A28FFu, 0x00000800u,    // v_add_nc_u32_e32 v21, 0x800, v20
+                0xE9C31000u, 0x80030201u,    // tbuffer_load_format_xyzw v[2:5], v1, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UNORM] offen
+                0xE9CB1004u, 0x80030601u,    // tbuffer_load_format_xyzw v[6:9], v1, s[12:15], 0 format:[BUF_FMT_8_8_8_8_SNORM] offen offset:4
+                0xEA3B1008u, 0x80030A01u,    // tbuffer_load_format_xyzw v[10:13], v1, s[12:15], 0 format:[BUF_FMT_16_16_16_16_FLOAT] offen offset:8
+                0xE9931000u, 0x80030E01u,    // tbuffer_load_format_xyzw v[14:17], v1, s[12:15], 0 format:[BUF_FMT_2_10_10_10_UNORM] offen
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0xDC708000u, 0x00020214u,    // global_store_dword v20, v2, s[2:3]
+                0xDC708080u, 0x00020314u,    // global_store_dword v20, v3, s[2:3] offset:128
+                0xDC708100u, 0x00020414u,    // global_store_dword v20, v4, s[2:3] offset:256
+                0xDC708180u, 0x00020514u,    // global_store_dword v20, v5, s[2:3] offset:384
+                0xDC708200u, 0x00020614u,    // global_store_dword v20, v6, s[2:3] offset:512
+                0xDC708280u, 0x00020714u,    // global_store_dword v20, v7, s[2:3] offset:640
+                0xDC708300u, 0x00020814u,    // global_store_dword v20, v8, s[2:3] offset:768
+                0xDC708380u, 0x00020914u,    // global_store_dword v20, v9, s[2:3] offset:896
+                0xDC708400u, 0x00020A14u,    // global_store_dword v20, v10, s[2:3] offset:1024
+                0xDC708480u, 0x00020B14u,    // global_store_dword v20, v11, s[2:3] offset:1152
+                0xDC708500u, 0x00020C14u,    // global_store_dword v20, v12, s[2:3] offset:1280
+                0xDC708580u, 0x00020D14u,    // global_store_dword v20, v13, s[2:3] offset:1408
+                0xDC708600u, 0x00020E14u,    // global_store_dword v20, v14, s[2:3] offset:1536
+                0xDC708680u, 0x00020F14u,    // global_store_dword v20, v15, s[2:3] offset:1664
+                0xDC708700u, 0x00021014u,    // global_store_dword v20, v16, s[2:3] offset:1792
+                0xDC708780u, 0x00021114u,    // global_store_dword v20, v17, s[2:3] offset:1920
+                0xE922100Cu, 0x80030201u,    // tbuffer_load_format_xyz v[2:4], v1, s[12:15], 0 format:[BUF_FMT_10_11_11_FLOAT] offen offset:12
+                0xE8B91004u, 0x80030601u,    // tbuffer_load_format_xy v[6:7], v1, s[12:15], 0 format:[BUF_FMT_16_16_UNORM] offen offset:4
+                0xE8911002u, 0x80030801u,    // tbuffer_load_format_xy v[8:9], v1, s[12:15], 0 format:[BUF_FMT_8_8_UINT] offen offset:2
+                0xE8601006u, 0x80030A01u,    // tbuffer_load_format_x v10, v1, s[12:15], 0 format:[BUF_FMT_16_SINT] offen offset:6
+                0xE9D31008u, 0x80030B01u,    // tbuffer_load_format_xyzw v[11:14], v1, s[12:15], 0 format:[BUF_FMT_8_8_8_8_USCALED] offen offset:8
+                0xEA031000u, 0x80030F01u,    // tbuffer_load_format_xyzw v[15:18], v1, s[12:15], 0 format:[BUF_FMT_32_32_FLOAT] offen
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0xDC708000u, 0x00020215u,    // global_store_dword v21, v2, s[2:3]
+                0xDC708080u, 0x00020315u,    // global_store_dword v21, v3, s[2:3] offset:128
+                0xDC708100u, 0x00020415u,    // global_store_dword v21, v4, s[2:3] offset:256
+                0xDC708180u, 0x00020615u,    // global_store_dword v21, v6, s[2:3] offset:384
+                0xDC708200u, 0x00020715u,    // global_store_dword v21, v7, s[2:3] offset:512
+                0xDC708280u, 0x00020815u,    // global_store_dword v21, v8, s[2:3] offset:640
+                0xDC708300u, 0x00020915u,    // global_store_dword v21, v9, s[2:3] offset:768
+                0xDC708380u, 0x00020A15u,    // global_store_dword v21, v10, s[2:3] offset:896
+                0xDC708400u, 0x00020B15u,    // global_store_dword v21, v11, s[2:3] offset:1024
+                0xDC708480u, 0x00020C15u,    // global_store_dword v21, v12, s[2:3] offset:1152
+                0xDC708500u, 0x00020D15u,    // global_store_dword v21, v13, s[2:3] offset:1280
+                0xDC708580u, 0x00020E15u,    // global_store_dword v21, v14, s[2:3] offset:1408
+                0xDC708600u, 0x00020F15u,    // global_store_dword v21, v15, s[2:3] offset:1536
+                0xDC708680u, 0x00021015u,    // global_store_dword v21, v16, s[2:3] offset:1664
+                0xDC708700u, 0x00021115u,    // global_store_dword v21, v17, s[2:3] offset:1792
+                0xDC708780u, 0x00021215u,    // global_store_dword v21, v18, s[2:3] offset:1920
+                0xBF810000u,                 // s_endpgm
+            };
+            std::string err;
+            auto dec = ame::shader::gfx10::decodeProgram(mtbuf_code, &err);
+            if (!dec.has_value() || dec->size() < 9 || (*dec)[7].mtbuf_format != 56u || (*dec)[8].mtbuf_format != 57u)
+            {
+                std::cerr << "[FAIL] mtbuf_formats: MTBUF format field mismatch\n";
+                ok = false;
+            }
+            ok &= compileAndValidateCase("mtbuf_formats", mtbuf_code);
+
+            const std::vector<uint32_t> mubuf_typed_code = {
+                0xBE8C0300u,                 // s_mov_b32 s12, s0
+                0x870DFF01u, 0x0000FFFFu,    // s_and_b32 s13, s1, 0xffff
+                0xBE8E03FFu, 0x00000400u,    // s_mov_b32 s14, 0x400
+                0xBE8F03FFu, 0x3103832Eu,    // s_mov_b32 s15, 0x3103832e
+                0xBE900302u,                 // s_mov_b32 s16, s2
+                0x8711FF03u, 0x0000FFFFu,    // s_and_b32 s17, s3, 0xffff
+                0xBE9203FFu, 0x00001000u,    // s_mov_b32 s18, 0x1000
+                0xBE9303FFu, 0x31014FACu,    // s_mov_b32 s19, 0x31014fac
+                0x34020084u,                 // v_lshlrev_b32_e32 v1, 4, v0
+                0x34280082u,                 // v_lshlrev_b32_e32 v20, 2, v0
+                0xE00C1000u, 0x80030201u,    // buffer_load_format_xyzw v[2:5], v1, s[12:15], 0 offen
+                0xE0241005u, 0x80030601u,    // buffer_load_sbyte v6, v1, s[12:15], 0 offen offset:5
+                0xE0281006u, 0x80030701u,    // buffer_load_ushort v7, v1, s[12:15], 0 offen offset:6
+                0xE0301008u, 0x80030801u,    // buffer_load_dword v8, v1, s[12:15], 0 offen offset:8
+                0xE0841003u, 0x80030801u,    // buffer_load_ubyte_d16_hi v8, v1, s[12:15], 0 offen offset:3
+                0xE030100Cu, 0x80030901u,    // buffer_load_dword v9, v1, s[12:15], 0 offen offset:12
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0x7E142309u,                 // v_cvt_f32_ubyte0_e32 v10, v9
+                0x7E162509u,                 // v_cvt_f32_ubyte1_e32 v11, v9
+                0x7E182709u,                 // v_cvt_f32_ubyte2_e32 v12, v9
+                0x7E1A2909u,                 // v_cvt_f32_ubyte3_e32 v13, v9
+                0x101414FFu, 0x3BA3D70Au,    // v_mul_f32_e32 v10, 0x3ba3d70a, v10
+                0x101616FFu, 0x3BA3D70Au,    // v_mul_f32_e32 v11, 0x3ba3d70a, v11
+                0x101818FFu, 0xBBA3D70Au,    // v_mul_f32_e32 v12, 0xbba3d70a, v12
+                0x101A1AFFu, 0x3C23D70Au,    // v_mul_f32_e32 v13, 0x3c23d70a, v13
+                0xDC708000u, 0x00020214u,    // global_store_dword v20, v2, s[2:3]
+                0xDC708080u, 0x00020314u,    // global_store_dword v20, v3, s[2:3] offset:128
+                0xDC708100u, 0x00020414u,    // global_store_dword v20, v4, s[2:3] offset:256
+                0xDC708180u, 0x00020514u,    // global_store_dword v20, v5, s[2:3] offset:384
+                0xDC708200u, 0x00020614u,    // global_store_dword v20, v6, s[2:3] offset:512
+                0xDC708280u, 0x00020714u,    // global_store_dword v20, v7, s[2:3] offset:640
+                0xDC708300u, 0x00020814u,    // global_store_dword v20, v8, s[2:3] offset:768
+                0x4A2A28FFu, 0x00000380u,    // v_add_nc_u32_e32 v21, 0x380, v20
+                0x342C0084u,                 // v_lshlrev_b32_e32 v22, 4, v0
+                0x4A2C2CFFu, 0x00000400u,    // v_add_nc_u32_e32 v22, 0x400, v22
+                0xE9C71000u, 0x80040A16u,    // tbuffer_store_format_xyzw v[10:13], v22, s[16:19], 0 format:[BUF_FMT_8_8_8_8_UNORM] offen
+                0xE8ED1004u, 0x80040A16u,    // tbuffer_store_format_xy v[10:11], v22, s[16:19], 0 format:[BUF_FMT_16_16_FLOAT] offen offset:4
+                0xE99F1008u, 0x80040A16u,    // tbuffer_store_format_xyzw v[10:13], v22, s[16:19], 0 format:[BUF_FMT_2_10_10_10_SNORM] offen offset:8
+                0xE060100Cu, 0x80040916u,    // buffer_store_byte v9, v22, s[16:19], 0 offen offset:12
+                0xE068100Eu, 0x80040916u,    // buffer_store_short v9, v22, s[16:19], 0 offen offset:14
+                0xE064100Du, 0x80040916u,    // buffer_store_byte_d16_hi v9, v22, s[16:19], 0 offen offset:13
+                0xBF810000u,                 // s_endpgm
+            };
+            ok &= compileAndValidateCase("mubuf_typed_subdword", mubuf_typed_code);
+        }
+
+        // 18. v_readfirstlane_b32 waterfall loop is recognized and collapsed
+        {
+            const std::vector<uint32_t> wf_code = {
+                0x34020082u,                 // v_lshlrev_b32_e32 v1, 2, v0
+                0xDC308000u, 0x02000001u,    // global_load_dword v2, v1, s[0:1]
+                0xBE8C0300u,                 // s_mov_b32 s12, s0
+                0x870DFF01u, 0x0000FFFFu,    // s_and_b32 s13, s1, 0xffff
+                0xBE8E03FFu, 0x00000400u,    // s_mov_b32 s14, 0x400
+                0xBE8F03FFu, 0x31014000u,    // s_mov_b32 s15, 0x31014000
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0x36060487u,                 // v_and_b32_e32 v3, 7, v2
+                0x7E0802FFu, 0xDEAD0000u,    // v_mov_b32_e32 v4, 0xdead0000
+                0xBE94037Eu,                 // s_mov_b32 s20, exec_lo
+                0xBEFE03FFu, 0x7FFFBFFFu,    // s_mov_b32 exec_lo, 0x7fffbfff
+                0x7E2A0503u,                 // v_readfirstlane_b32 s21, v3
+                0x7D840615u,                 // v_cmp_eq_u32_e32 vcc_lo, s21, v3
+                0xBE963C6Au,                 // s_and_saveexec_b32 s22, vcc_lo
+                0x8F178215u,                 // s_lshl_b32 s23, s21, 2
+                0xF4200606u, 0x2E000100u,    // s_buffer_load_dword s24, s[12:15], s23 offset:0x100
+                0xBF8CC07Fu,                 // s_waitcnt lgkmcnt(0)
+                0x4A080018u,                 // v_add_nc_u32_e32 v4, s24, v0
+                0x897E167Eu,                 // s_xor_b32 exec_lo, exec_lo, s22
+                0xBF89FFF6u,                 // s_cbranch_execnz -10 (back to v_readfirstlane_b32)
+                0xBEFE0314u,                 // s_mov_b32 exec_lo, s20
+                0xDC708000u, 0x00020401u,    // global_store_dword v1, v4, s[2:3]
+                0xBF810000u,                 // s_endpgm
+            };
+            std::string err;
+            auto dec = ame::shader::gfx10::decodeProgram(wf_code, &err);
+            const auto plan = dec.has_value() ? ame::shader::analyzeResources(*dec) : ame::shader::ResourcePlan{};
+            if (!dec.has_value() || plan.waterfall_readfirstlanes.size() != 1u ||
+                !plan.isWaterfallReadfirstlane((*dec)[11].offset_bytes))
+            {
+                std::cerr << "[FAIL] readfirstlane_waterfall: waterfall head not recognized\n";
+                ok = false;
+            }
+            // One block, s_and_saveexec / s_xor: the back edge is never taken under the identity lowering.
+            if (dec.has_value() && (plan.single_trip_branches.size() != 1u ||
+                                    plan.single_trip_branches[0] != (*dec)[19].offset_bytes))
+            {
+                std::cerr << "[FAIL] readfirstlane_waterfall: single-trip latch not found\n";
+                ok = false;
+            }
+            ok &= compileAndValidateCase("readfirstlane_waterfall", wf_code);
+        }
+
+        // 19. MIMG sampling: sample_lz/_l/_c_lz, gather4_lz/_c_lz_o, implicit sample/_b, get_lod, get_resinfo,
+        //     load_mip, D16 (sampled image + sampler, linear compute derivative group)
+        {
+            const std::vector<uint32_t> sample_code = {
+                0x7E080D00u,                 // v_cvt_f32_u32_e32 v4, v0
+                0x7E0A0D01u,                 // v_cvt_f32_u32_e32 v5, v1
+                0x100808FFu, 0x3D000000u,    // v_mul_f32_e32 v4, 0x3d000000, v4
+                0x100A0AFFu, 0x3D000000u,    // v_mul_f32_e32 v5, 0x3d000000, v5
+                0x7E0C02F0u,                 // v_mov_b32_e32 v6, 0.5
+                0xF09C0F08u, 0x00820804u,    // image_sample_lz v[8:11], v[4:5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
+                0xF0900308u, 0x00820C04u,    // image_sample_l v[12:13], v[4:6], s[8:15], s[16:19] dmask:0x3 dim:SQ_RSRC_IMG_2D
+                0xF0BC0108u, 0x00820E04u,    // image_sample_c_lz v14, v[4:6], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D
+                0xF11C0208u, 0x00821004u,    // image_gather4_lz v[16:19], v[4:5], s[8:15], s[16:19] dmask:0x2 dim:SQ_RSRC_IMG_2D
+                0x7E0E02FFu, 0x0000FF01u,    // v_mov_b32_e32 v7, 0xff01
+                0xF17C0108u, 0x00821406u,    // image_gather4_c_lz_o v[20:23], v[6:9], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D
+                0xF0800F08u, 0x00821804u,    // image_sample v[24:27], v[4:5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
+                0xF0940F08u, 0x00821805u,    // image_sample_b v[24:27], v[5:7], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
+                0xF1800308u, 0x00821C04u,    // image_get_lod v[28:29], v[4:5], s[8:15], s[16:19] dmask:0x3 dim:SQ_RSRC_IMG_2D
+                0xF0380F08u, 0x00021E00u,    // image_get_resinfo v[30:33], v0, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+                0xF0040308u, 0x00022200u,    // image_load_mip v[34:35], v[0:2], s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D
+                0xF09C0F08u, 0x80822404u,    // image_sample_lz v[36:37], v[4:5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D d16
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0x06101908u,                 // v_add_f32_e32 v8, v8, v12
+                0x06101D08u,                 // v_add_f32_e32 v8, v8, v14
+                0x06102108u,                 // v_add_f32_e32 v8, v8, v16
+                0x06102908u,                 // v_add_f32_e32 v8, v8, v20
+                0x06103108u,                 // v_add_f32_e32 v8, v8, v24
+                0x06103908u,                 // v_add_f32_e32 v8, v8, v28
+                0x4A103D08u,                 // v_add_nc_u32_e32 v8, v8, v30
+                0x4A104508u,                 // v_add_nc_u32_e32 v8, v8, v34
+                0x4A104908u,                 // v_add_nc_u32_e32 v8, v8, v36
+                0x34500082u,                 // v_lshlrev_b32_e32 v40, 2, v0
+                0xDC708000u, 0x00020828u,    // global_store_dword v40, v8, s[2:3]
+                0xBF810000u,                 // s_endpgm
+            };
+            CompileOptions img_opts{};
+            img_opts.workgroup_size = {8, 8, 1};
+            ok &= compileAndValidateCase("mimg_sample_gather_query", sample_code, img_opts);
+
+            const std::vector<uint32_t> storage_code = {
+                0x7E080300u,                 // v_mov_b32_e32 v4, v0
+                0x7E0A0301u,                 // v_mov_b32_e32 v5, v1
+                0xF0001F08u, 0x00020804u,    // image_load v[8:11], v[4:5], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0x061010F2u,                 // v_add_f32_e32 v8, 1.0, v8
+                0xF0201F08u, 0x00020804u,    // image_store v[8:11], v[4:5], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+                0x7E180281u,                 // v_mov_b32_e32 v12, 1
+                0xF0443108u, 0x00020C04u,    // image_atomic_add v12, v[4:5], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc
+                0x7E1A0287u,                 // v_mov_b32_e32 v13, 7
+                0xF0403308u, 0x00020C04u,    // image_atomic_cmpswap v[12:13], v[4:5], s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc
+                0xF05C1108u, 0x00020D04u,    // image_atomic_umax v13, v[4:5], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+                0xD76F000Eu, 0x04012101u,    // v_lshl_or_b32 v14, v1, 16, v0
+                0xF0001308u, 0x4005100Eu,    // image_load v[16:17], v14, s[20:27] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm a16
+                0xF0201308u, 0xC005100Eu,    // image_store v16, v14, s[20:27] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm a16 d16
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0xBF810000u,                 // s_endpgm
+            };
+            std::string err;
+            auto dec = ame::shader::gfx10::decodeProgram(storage_code, &err);
+            const auto plan = dec.has_value() ? ame::shader::analyzeResources(*dec) : ame::shader::ResourcePlan{};
+            const auto* atomic_info = (dec.has_value() && dec->size() > 7) ? plan.findInst((*dec)[7].offset_bytes) : nullptr;
+            const auto* atomic_img = (atomic_info != nullptr) ? plan.findBinding(atomic_info->binding) : nullptr;
+            if (atomic_img == nullptr || atomic_img->kind != ame::shader::ResourceKind::storage_image ||
+                !atomic_img->atomic_image)
+            {
+                std::cerr << "[FAIL] mimg_storage_atomic_a16: atomic image binding not classified\n";
+                ok = false;
+            }
+            ok &= compileAndValidateCase("mimg_storage_atomic_a16", storage_code, img_opts);
+
+            const std::vector<uint32_t> cube_code = {
+                0x7E020B00u,                 // v_cvt_f32_i32_e32 v1, v0
+                0x080202FFu, 0x41800000u,    // v_sub_f32_e32 v1, 0x41800000, v1
+                0x7E0402F0u,                 // v_mov_b32_e32 v2, 0.5
+                0x7E0602F3u,                 // v_mov_b32_e32 v3, -1.0
+                0xD5470004u, 0x040E0501u,    // v_cubema_f32 v4, v1, v2, v3
+                0xD5AA0104u, 0x00000104u,    // v_rcp_f32_e64 v4, |v4|
+                0xD5450005u, 0x040E0501u,    // v_cubesc_f32 v5, v1, v2, v3
+                0xD5460006u, 0x040E0501u,    // v_cubetc_f32 v6, v1, v2, v3
+                0xD5440007u, 0x040E0501u,    // v_cubeid_f32 v7, v1, v2, v3
+                0x5A0A0905u, 0x3FC00000u,    // v_fmaak_f32 v5, v5, v4, 0x3fc00000
+                0x5A0C0906u, 0x3FC00000u,    // v_fmaak_f32 v6, v6, v4, 0x3fc00000
+                0xF09C0F18u, 0x00820805u,    // image_sample_lz v[8:11], v[5:7], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_CUBE
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0xCC20400Cu, 0x0C2A1308u,    // v_fma_mix_f32 v12, v8, v9, v10 op_sel_hi:[1,0,1]
+                0xCC21480Du, 0x1C2A1308u,    // v_fma_mixlo_f16 v13, v8, v9, v10 op_sel:[1,0,0] op_sel_hi:[1,1,1]
+                0xD488006Au, 0x0001FF0Cu, 0x000003FFu, // v_cmp_class_f32_e64 vcc_lo, v12, 0x3ff
+                0x0218190Du,                 // v_cndmask_b32_e32 v12, v13, v12, vcc_lo
+                0x341C0082u,                 // v_lshlrev_b32_e32 v14, 2, v0
+                0xDC708000u, 0x00020C0Eu,    // global_store_dword v14, v12, s[2:3]
+                0xBF810000u,                 // s_endpgm
+            };
+            ok &= compileAndValidateCase("mimg_cube_fma_mix_cmp_class", cube_code);
+        }
+
+        // 19b. MIMG LOD clamp (MinLod), cube gradients, constant sample offsets, gather4_l / gather4_l_o (portable
+        //      fallback and VK_AMD_texture_gather_bias_lod), integer dot products; a T# both sampled and stored.
+        {
+            const std::vector<uint32_t> lod_code = {
+                0x7E080D00u,                                        // v_cvt_f32_u32_e32 v4, v0
+                0x7E0A0D01u,                                        // v_cvt_f32_u32_e32 v5, v1
+                0x100808FFu, 0x3D000000u,                           // v_mul_f32_e32 v4, 0x3d000000, v4
+                0x100A0AFFu, 0x3D000000u,                           // v_mul_f32_e32 v5, 0x3d000000, v5
+                0x7E0C02F0u,                                        // v_mov_b32_e32 v6, 0.5
+                0x7E0E02F2u,                                        // v_mov_b32_e32 v7, 1.0
+                0x7E0402FFu, 0x00003F3Fu,                           // v_mov_b32_e32 v2, 0x3f3f
+                0xF08C0F0Cu, 0x00820806u, 0x04070607u, 0x00000705u, // image_sample_d_cl v[8:11], [v6, v7, v6, v7, v4, v5, v7], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
+                0xF088071Cu, 0x00850C06u, 0x04070607u, 0x00000705u, // image_sample_d v[12:14], [v6, v7, v6, v7, v4, v5, v7], s[20:27], s[16:19] dmask:0x7 dim:SQ_RSRC_IMG_CUBE
+                0xF08C071Cu, 0x00850C06u, 0x04070607u, 0x00060705u, // image_sample_d_cl v[12:14], [v6, v7, v6, v7, v4, v5, v7, v6], s[20:27], s[16:19] dmask:0x7 dim:SQ_RSRC_IMG_CUBE
+                0xF0840F0Au, 0x00821004u, 0x00000605u,              // image_sample_cl v[16:19], [v4, v5, v6], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
+                0xF0C00F0Au, 0x00821402u, 0x00000504u,              // image_sample_o v[20:23], [v2, v4, v5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
+                0xF0DC0F0Au, 0x00821402u, 0x00000504u,              // image_sample_lz_o v[20:23], [v2, v4, v5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
+                0xF110010Au, 0x00821804u, 0x00000705u,              // image_gather4_l v[24:27], [v4, v5, v7], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D
+                0xF150020Au, 0x00821C02u, 0x00070504u,              // image_gather4_l_o v[28:31], [v2, v4, v5, v7], s[8:15], s[16:19] dmask:0x2 dim:SQ_RSRC_IMG_2D
+                0xCC16C020u, 0x1C0A0300u,                           // v_dot4_i32_i8 v32, v0, v1, v2 clamp
+                0x1A400101u,                                        // v_dot4c_i32_i8 v32, v1, v0
+                0xBF810000u,                                        // s_endpgm
+            };
+            CompileOptions lod_opts{};
+            lod_opts.workgroup_size = {8, 8, 1};
+            ok &= compileAndValidateCase("mimg_cl_cube_grad_offset_gather_lod", lod_code, lod_opts);
+            lod_opts.features.gather_bias_lod_amd = true;
+            ok &= compileAndValidateCase("mimg_gather_lod_amd", lod_code, lod_opts);
+
+            auto has_capability = [](const std::vector<uint32_t>& words, uint32_t cap) {
+                for (size_t i = 5; i < words.size(); i += std::max<uint32_t>(1u, words[i] >> 16))
+                {
+                    if ((words[i] & 0xFFFFu) == spv::OpCapability && i + 1 < words.size() && words[i + 1] == cap)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            std::string err;
+            const auto amd = compileGfx10Compute(lod_code, lod_opts, &err);
+            lod_opts.features = {};
+            const auto portable = compileGfx10Compute(lod_code, lod_opts, &err);
+            if (!amd || !portable || !has_capability(amd->words, spv::CapabilityImageGatherBiasLodAMD) ||
+                has_capability(portable->words, spv::CapabilityImageGatherBiasLodAMD) ||
+                !has_capability(portable->words, spv::CapabilityMinLod) ||
+                !has_capability(portable->words, spv::CapabilityDotProductInput4x8BitPacked))
+            {
+                std::cerr << "[FAIL] mimg_gather_lod_capabilities: unexpected capability set\n";
+                ok = false;
+            }
+
+            const std::vector<uint32_t> twin_code = {
+                0x7E080D00u,                           // v_cvt_f32_u32_e32 v4, v0
+                0x7E0A0D01u,                           // v_cvt_f32_u32_e32 v5, v1
+                0xF09C0F0Au, 0x00820804u, 0x00000005u, // image_sample_lz v[8:11], [v4, v5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
+                0xF0041F0Au, 0x00020C00u, 0x00000001u, // image_load_mip v[12:15], [v0, v1, v0], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+                0xBF8C3F70u,                           // s_waitcnt vmcnt(0)
+                0xF0201F0Au, 0x00020800u, 0x00000001u, // image_store v[8:11], [v0, v1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+                0xBF810000u,                           // s_endpgm
+            };
+            auto dec = ame::shader::gfx10::decodeProgram(twin_code, &err);
+            bool twin_ok = dec.has_value() && dec->size() == 7;
+            if (twin_ok)
+            {
+                const auto plan = ame::shader::analyzeResources(*dec);
+                const auto* sample = plan.findInst((*dec)[2].offset_bytes);
+                const auto* mip = plan.findInst((*dec)[3].offset_bytes);
+                const auto* store = plan.findInst((*dec)[5].offset_bytes);
+                const auto* sampled = sample ? plan.findBinding(sample->binding) : nullptr;
+                const auto* storage = store ? plan.findBinding(store->binding) : nullptr;
+                twin_ok = sampled && storage && mip && mip->binding == sample->binding &&
+                          sampled->kind == ame::shader::ResourceKind::sampled_image &&
+                          storage->kind == ame::shader::ResourceKind::storage_image &&
+                          sampled->binding != storage->binding && sampled->is_fallback == storage->is_fallback &&
+                          sampled->user_data_dword == storage->user_data_dword &&
+                          sampled->table_offset_bytes == storage->table_offset_bytes;
+            }
+            if (!twin_ok)
+            {
+                std::cerr << "[FAIL] mimg_sampled_storage_twin: sampled twin of a stored T# not created\n";
+                ok = false;
+            }
+            ok &= compileAndValidateCase("mimg_sampled_storage_twin", twin_code, lod_opts);
+        }
+
+        // 20. Xbox root-table mode: bindless T# array indexed from a waterfall (NonUniform), runtime-format
+        //     typed buffers lowered to texel buffers (incl. D16).
+        {
+            const std::vector<uint32_t> bindless_code = {
+                0x3602008Fu,                 // v_and_b32_e32 v1, 15, v0
+                0x7E0C0D00u,                 // v_cvt_f32_u32_e32 v6, v0
+                0x7E0E02F0u,                 // v_mov_b32_e32 v7, 0.5
+                0xBE94037Eu,                 // s_mov_b32 s20, exec_lo
+                0xF4080400u, 0xFA000000u,    // s_load_dwordx4 s[16:19], s[0:1], 0x0
+                0xF4080600u, 0xFA000020u,    // s_load_dwordx4 s[24:27], s[0:1], 0x20
+                0xF4080700u, 0xFA000030u,    // s_load_dwordx4 s[28:31], s[0:1], 0x30
+                0x7E080501u,                 // v_readfirstlane_b32 s4, v1
+                0x7D840204u,                 // v_cmp_eq_u32_e32 vcc_lo, s4, v1
+                0xBE853C6Au,                 // s_and_saveexec_b32 s5, vcc_lo
+                0x8F068504u,                 // s_lshl_b32 s6, s4, 5
+                0xF40C0200u, 0x0C000040u,    // s_load_dwordx8 s[8:15], s[0:1], s6 offset:0x40
+                0xBF8CC07Fu,                 // s_waitcnt lgkmcnt(0)
+                0xF09C0F08u, 0x00820206u,    // image_sample_lz v[2:5], v[6:7], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0x897E057Eu,                 // s_xor_b32 exec_lo, exec_lo, s5
+                0xBF89FFF4u,                 // s_cbranch_execnz -12 (back to v_readfirstlane_b32)
+                0xBEFE0314u,                 // s_mov_b32 exec_lo, s20
+                0xE0002000u, 0x80060801u,    // buffer_load_format_x v8, v1, s[24:27], 0 idxen
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0x06041102u,                 // v_add_f32_e32 v2, v2, v8
+                0xE01C2000u, 0x80070201u,    // buffer_store_format_xyzw v[2:5], v1, s[28:31], 0 idxen
+                0xE20C2000u, 0x80060A01u,    // buffer_load_format_d16_xyzw v[10:11], v1, s[24:27], 0 idxen
+                0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+                0xE21C2000u, 0x80070A01u,    // buffer_store_format_d16_xyzw v[10:11], v1, s[28:31], 0 idxen
+                0xBF810000u,                 // s_endpgm
+            };
+            std::string err;
+            auto dec = ame::shader::gfx10::decodeProgram(bindless_code, &err);
+            std::vector<ame::shader::RootLayoutEntry> root(1);
+            root[0].root_type = 3u;
+            root[0].first_user_data_dword = 0u;
+            bool case_ok = dec.has_value();
+            if (case_ok)
+            {
+                const auto plan = ame::shader::analyzeResources(*dec, root);
+                const auto* sample_info = plan.findInst((*dec)[13].offset_bytes);
+                const auto* tbuf_info = plan.findInst((*dec)[18].offset_bytes);
+                const auto* img = (sample_info != nullptr) ? plan.findBinding(sample_info->binding) : nullptr;
+                const auto* tbuf = (tbuf_info != nullptr) ? plan.findBinding(tbuf_info->binding) : nullptr;
+                if (img == nullptr || !img->is_array || img->array_stride_bytes != 32u || img->table_offset_bytes != 0x40u ||
+                    !sample_info->indexed || !sample_info->index_non_uniform || !sample_info->has_sampler ||
+                    tbuf == nullptr || tbuf->kind != ame::shader::ResourceKind::uniform_texel_buffer)
+                {
+                    std::cerr << "[FAIL] bindless_waterfall_texel: resource plan mismatch\n";
+                    case_ok = false;
+                }
+                auto lifted = ame::shader::ir::liftProgram(*dec, &err);
+                CompileOptions opts{};
+                opts.user_sgprs = 2u;
+                auto words = lifted.has_value() ? ame::shader::emitSpirv(*lifted, opts, &err, &plan) : std::nullopt;
+                if (!words.has_value())
+                {
+                    std::cerr << "[FAIL] bindless_waterfall_texel (compile): " << err << "\n";
+                    case_ok = false;
+                }
+                else if (!validateSpirvWithTool(*words, "bindless_waterfall_texel"))
+                {
+                    case_ok = false;
+                }
+                // Without texel buffers (NVIDIA): storage buffers with the V# words in the typed buffer table.
+                auto lowered = plan;
+                ame::shader::lowerTypedBuffersToStorage(lowered);
+                const auto* ltbuf = tbuf != nullptr ? lowered.findBinding(tbuf->binding) : nullptr;
+                const auto* table = lowered.typedBufferTable();
+                if (ltbuf == nullptr || ltbuf->kind != ame::shader::ResourceKind::ssbo_ro ||
+                    ltbuf->typed_table_slot == UINT32_MAX || table == nullptr || lowered.typedTableEntries() != 2u)
+                {
+                    std::cerr << "[FAIL] bindless_waterfall_texel: typed buffer lowering mismatch\n";
+                    case_ok = false;
+                }
+                opts.features.texel_buffers = false;
+                words = lifted.has_value() ? ame::shader::emitSpirv(*lifted, opts, &err, &plan) : std::nullopt;
+                if (!words.has_value())
+                {
+                    std::cerr << "[FAIL] bindless_waterfall_texel (storage buffers): " << err << "\n";
+                    case_ok = false;
+                }
+                else if (!validateSpirvWithTool(*words, "bindless_waterfall_texel_storage"))
+                {
+                    case_ok = false;
+                }
+            }
+            if (case_ok)
+            {
+                std::cout << "[PASS] bindless_waterfall_texel (NonUniform T# array + texel buffers, and as storage "
+                             "buffers, spirv-val clean)\n";
+            }
+            ok &= case_ok;
+        }
+
+        // 21. s_getpc_b64-relative constant table (data words after s_endpgm)
+        {
+            const std::vector<uint32_t> getpc_code = {
+                0xBE8A1F00u,                 // s_getpc_b64 s[10:11]
+                0x800AB40Au,                 // s_add_u32 s10, s10, 52
+                0x820B800Bu,                 // s_addc_u32 s11, s11, 0
+                0xF4080305u, 0xFA000000u,    // s_load_dwordx4 s[12:15], s[10:11], 0x0
+                0x34020082u,                 // v_lshlrev_b32_e32 v1, 2, v0
+                0xBF8CC07Fu,                 // s_waitcnt lgkmcnt(0)
+                0x4A06000Cu,                 // v_add_nc_u32_e32 v3, s12, v0
+                0x3A06060Du,                 // v_xor_b32_e32 v3, s13, v3
+                0x4A06060Eu,                 // v_add_nc_u32_e32 v3, s14, v3
+                0x3A06060Fu,                 // v_xor_b32_e32 v3, s15, v3
+                0xDC708000u, 0x00020301u,    // global_store_dword v1, v3, s[2:3]
+                0xBF810000u,                 // s_endpgm
+                0x13579BDFu, 0x2468ACE0u, 0xCAFEF00Du, 0x0BADBEEFu, // constant table (code bytes 56..71)
+            };
+            ok &= compileAndValidateCase("getpc_constant_table", getpc_code);
+
+            // Only the code from the table address (PC 4 + 52 = word 14) on is embedded: RADV's compile time grows
+            // quadratically with the initializer length.
+            std::string err;
+            const auto decoded = ame::shader::gfx10::decodeProgram(getpc_code, &err);
+            const auto lifted = decoded ? ame::shader::ir::liftProgram(*decoded, &err) : std::nullopt;
+            const auto compiled = compileGfx10Compute(getpc_code, {}, &err);
+            std::vector<uint32_t> table;
+            if (compiled)
+            {
+                const auto& words = compiled->words;
+                std::vector<std::optional<uint32_t>> constants(words.size() > 3 ? words[3] : 0u);
+                std::vector<uint32_t> array_types;
+                for (size_t i = 5; i < words.size();)
+                {
+                    const uint32_t wc = words[i] >> 16;
+                    const uint32_t op = words[i] & 0xFFFFu;
+                    if (wc == 0 || i + wc > words.size())
+                    {
+                        break;
+                    }
+                    if (op == spv::OpConstant && wc == 4 && words[i + 2] < constants.size())
+                    {
+                        constants[words[i + 2]] = words[i + 3];
+                    }
+                    if (op == spv::OpTypeArray && wc == 4)
+                    {
+                        array_types.push_back(words[i + 1]);
+                    }
+                    if (op == spv::OpConstantComposite &&
+                        std::find(array_types.begin(), array_types.end(), words[i + 1]) != array_types.end())
+                    {
+                        table.clear();
+                        for (uint32_t k = 3; k < wc; ++k)
+                        {
+                            const uint32_t id = words[i + k];
+                            table.push_back(id < constants.size() && constants[id] ? *constants[id] : 0u);
+                        }
+                    }
+                    i += wc;
+                }
+            }
+            const std::vector<uint32_t> expected_table(getpc_code.end() - 4, getpc_code.end());
+            if (!lifted || lifted->code_min_word != 14u || table != expected_table)
+            {
+                std::cerr << "[FAIL] getpc_table_window: expected the 4 table words from code word 14, got "
+                          << table.size() << " words (code_min_word " << (lifted ? lifted->code_min_word : 0u) << ")\n";
+                ok = false;
+            }
+            else
+            {
+                std::cout << "[PASS] getpc_table_window (code words 14..17 embedded)\n";
+            }
+        }
+
+        // 22. Real GTA 6 Xbox compute shaders (if present in scratch/)
+        {
+            const char* real_dxbc_names[] = {
+                "real_cs_mubuf_0.dxbc",
+                "real_cs_mubuf_1.dxbc",
+                "real_cs_mubuf_2.dxbc",
+            };
+            for (const char* fname : real_dxbc_names)
+            {
+                std::filesystem::path p = std::filesystem::path("scratch") / fname;
+                if (!std::filesystem::exists(p))
+                {
+                    p = std::filesystem::path("..") / "scratch" / fname;
+                }
+                if (!std::filesystem::exists(p))
+                {
+                    continue;
+                }
+                std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+                if (!ifs)
+                {
+                    std::cerr << "[FAIL] " << fname << ": could not open file\n";
+                    ok = false;
+                    continue;
+                }
+                const auto fsz = ifs.tellg();
+                ifs.seekg(0, std::ios::beg);
+                std::vector<uint8_t> bytes(static_cast<size_t>(fsz));
+                ifs.read(reinterpret_cast<char*>(bytes.data()), fsz);
+
+                std::string err;
+                auto container = DxbcContainer::parse(bytes, &err);
+                if (!container.has_value())
+                {
+                    std::cerr << "[FAIL] " << fname << " (dxbc parse): " << err << "\n";
+                    ok = false;
+                    continue;
+                }
+                auto progs = ame::shader::extractXboxPrograms(*container, &err);
+                if (!progs.has_value() || progs->empty())
+                {
+                    std::cerr << "[FAIL] " << fname << " (extract): " << err << "\n";
+                    ok = false;
+                    continue;
+                }
+                auto compiled = ame::shader::compileXboxProgram((*progs)[0], &err);
+                if (!compiled.has_value())
+                {
+                    std::cerr << "[FAIL] " << fname << " (compile_xbox_program): " << err << "\n";
+                    ok = false;
+                    continue;
+                }
+                if (!validateSpirvWithTool(compiled->words, fname))
+                {
+                    ok = false;
+                    continue;
+                }
+                std::cout << "[PASS] " << fname << " (" << compiled->words.size()
+                          << " SPIR-V words, spirv-val clean)\n";
+            }
+        }
+
+        return ok;
+    }
+    // Graphics stages (compileGraphicsStage). Programs are hand-encoded GFX10.3 words with the FSSM metadata
+    // the corpus carries. Modules are checked with spirv-val (vulkan1.3) and for the lowering decorations.
+    namespace gfx_enc
+    {
+        constexpr uint32_t kEndpgm = 0xBF810000u;
+        constexpr uint32_t kNop = 0xBF800000u;
+
+        constexpr uint32_t exp(uint32_t target, uint32_t en, bool done, bool vm = false, bool compr = false)
+        {
+            return 0xF8000000u | (vm ? 1u << 12 : 0u) | (done ? 1u << 11 : 0u) | (compr ? 1u << 10 : 0u) | (target << 4) |
+                   en;
+        }
+
+        constexpr uint32_t vsrc(uint32_t a, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0)
+        {
+            return a | (b << 8) | (c << 16) | (d << 24);
+        }
+
+        // VINTRP: op 0 = p1, 1 = p2, 2 = mov (src = 2 selects P0).
+        constexpr uint32_t interp(uint32_t op, uint32_t vdst, uint32_t vsrc_reg, uint32_t attr, uint32_t chan)
+        {
+            return 0xC8000000u | (vdst << 18) | (op << 16) | (attr << 10) | (chan << 8) | vsrc_reg;
+        }
+
+        // VOP1 with a VGPR or inline source code.
+        constexpr uint32_t vop1(uint32_t op, uint32_t vdst, uint32_t src)
+        {
+            return 0x7E000000u | (vdst << 17) | (op << 9) | src;
+        }
+        constexpr uint32_t kVgprSrc = 0x100u;
+        constexpr uint32_t kOneF = 0xF2u;
+    } // namespace gfx_enc
+
+    std::optional<ame::shader::CompiledGraphicsStage> compileGfxCase(
+        const ame::shader::NativeProgram& prog, std::string_view name,
+        const ame::shader::GraphicsCompileOptions& options = {})
+    {
+        std::string err;
+        auto compiled = ame::shader::compileGraphicsStage(prog, options, &err);
+        if (!compiled)
+        {
+            std::cerr << "[FAIL] " << name << " (compile): " << err << "\n";
+            return std::nullopt;
+        }
+        if (!validateSpirvWithTool(compiled->spirv, name, "vulkan1.3"))
+        {
+            std::cerr << ame::shader::disassembleSpirv(compiled->spirv) << "\n";
+            return std::nullopt;
+        }
+        return compiled;
+    }
+
+    bool expectText(const ame::shader::CompiledGraphicsStage& c, std::string_view name,
+                     std::initializer_list<std::string_view> needles)
+    {
+        const std::string text = ame::shader::disassembleSpirv(c.spirv);
+        for (const auto needle : needles)
+        {
+            if (text.find(needle) == std::string::npos)
+            {
+                std::cerr << "[FAIL] " << name << ": SPIR-V lacks '" << needle << "'\n" << text << "\n";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ame::shader::SignatureElement sig(std::string name, uint32_t reg, uint32_t sv = 0, uint32_t type = 3,
+                                       uint8_t mask = 0xF)
+    {
+        ame::shader::SignatureElement e{};
+        e.semantic_name = std::move(name);
+        e.register_index = reg;
+        e.system_value = sv;
+        e.component_type = type;
+        e.mask = mask;
+        return e;
+    }
+
+    bool testGraphicsStages()
+    {
+        using namespace gfx_enc;
+        using ame::shader::HwStage;
+        using ame::shader::NativeProgram;
+        bool ok = true;
+
+        // 1. Hardware VS: v0 = vertex id, fetch-shader call fills v4..v7 from POSITION, exports pos0 and an f16-packed
+        //    parameter (two locations).
+        {
+            NativeProgram p{};
+            p.stage = HwStage::vs;
+            p.wave32 = false;
+            p.graphics.d3d_shader_kind = 1;
+            p.graphics.vs_inputs = {{6, 0, 0xF, 4, 3}};
+            p.graphics.outputs = {{6, 1, 0, 1, 0, 3}};
+            p.graphics.input_signature = {sig("POSITION", 0)};
+            p.graphics.output_signature = {sig("SV_Position", 0, 1), sig("TEXCOORD", 1)};
+            p.code = {
+                0xBE822104u,                          // s_swappc_b64 s[2:3], s[4:5]  (fetch shader)
+                vop1(6, 1, kVgprSrc + 0),             // v_cvt_f32_u32 v1, v0
+                exp(12, 0xF, true), vsrc(4, 5, 6, 7), // exp pos0 v4, v5, v6, v7 done
+                exp(32, 0x3, false), vsrc(1, 1),      // exp param0 v1, v1, off, off
+                kEndpgm,
+            };
+            if (auto c = compileGfxCase(p, "gfx_vs_fetch_pos_param"))
+            {
+                const bool good = expectText(*c, "gfx_vs_fetch_pos_param",
+                                              {"OpEntryPoint Vertex", "BuiltIn Position", "BuiltIn VertexIndex",
+                                               "OpDecorate %in_attr0 Location 0", "OpDecorate %param0 Location 0",
+                                               "OpDecorate %param0_hi Location 1"}) &&
+                                  c->interface.outputs.size() == 2 && c->interface.outputs[1].high_half &&
+                                  c->interface.inputs.size() == 1 && c->interface.inputs[0].semantics.size() == 1 &&
+                                  c->interface.inputs[0].semantics[0].name == "POSITION";
+                if (!good) std::cerr << "[FAIL] gfx_vs_fetch_pos_param: interface\n";
+                else std::cout << "[PASS] gfx_vs_fetch_pos_param\n";
+                ok &= good;
+            }
+            else
+            {
+                ok = false;
+            }
+        }
+
+        // 2. PS: perspective-center, linear-centroid and flat attributes, FragCoord, MRT0 through the 32_ABGR
+        //    export patch (the code carries placeholders where the driver patches the colour export).
+        {
+            NativeProgram p{};
+            p.stage = HwStage::ps;
+            p.wave32 = false;
+            p.graphics.d3d_shader_kind = 0;
+            p.graphics.spi_ps_input_addr = 0x342; // PERSP_CENTER, LINEAR_CENTROID, POS_X, POS_Y
+            p.graphics.cb_shader_mask = 0xF;
+            p.graphics.ps_inputs = {{6, 1, 1, 0, 0, 0, 0, 2}, {6, 2, 1, 1, 0, 0, 1, 2}, {6, 3, 1, 2, 0, 0, 2, 1}};
+            p.graphics.input_signature = {sig("SV_Position", 0, 1), sig("A", 1), sig("B", 2), sig("C", 3)};
+            p.graphics.export_patch_dwords = 2;
+            p.graphics.mrt_patches[0].offset_dwords = 5;
+            p.graphics.mrt_patches[0].variants[ame::shader::kPsExportVariant32Abgr] = {
+                exp(0, 0xF, true, true), vsrc(6, 7, 8, 4)};
+            p.code = {
+                interp(0, 6, 0, 0, 0), // v_interp_p1_f32 v6, v0, attr0.x
+                interp(1, 6, 1, 0, 0), // v_interp_p2_f32 v6, v1, attr0.x
+                interp(0, 7, 2, 1, 0), // v_interp_p1_f32 v7, v2, attr1.x
+                interp(1, 7, 3, 1, 0), // v_interp_p2_f32 v7, v3, attr1.x
+                interp(2, 8, 2, 2, 0), // v_interp_mov_f32 v8, p0, attr2.x
+                kNop, kNop,            // MRT0 export patch site
+                kEndpgm,
+            };
+            if (auto c = compileGfxCase(p, "gfx_ps_interp_mrt"))
+            {
+                const bool good =
+                    expectText(*c, "gfx_ps_interp_mrt",
+                                {"OpEntryPoint Fragment", "OriginUpperLeft", "OpDecorate %attr1 NoPerspective",
+                                 "OpDecorate %attr1 Centroid", "OpDecorate %attr2 Flat", "BuiltIn FragCoord",
+                                 "OpDecorate %out_mrt0 Location 0", "OpKill"}) &&
+                    c->interface.render_targets.size() == 1 && c->interface.inputs.size() == 3 &&
+                    c->interface.inputs[1].mode == ame::shader::InterpMode::linear &&
+                    c->interface.inputs[1].sampling == ame::shader::InterpLocation::centroid;
+                if (!good) std::cerr << "[FAIL] gfx_ps_interp_mrt: interface\n";
+                else std::cout << "[PASS] gfx_ps_interp_mrt\n";
+                ok &= good;
+            }
+            else
+            {
+                ok = false;
+            }
+            // The same PS into an A8_UNORM target (a one-channel attachment): the exported alpha is stored to the
+            // first component (and kept in .a); the colour components are not written.
+            ame::shader::GraphicsCompileOptions alpha_only{};
+            alpha_only.render_target_alpha_only = 1;
+            if (auto c = compileGfxCase(p, "gfx_ps_mrt_alpha_only", alpha_only))
+            {
+                const std::string text = ame::shader::disassembleSpirv(c->spirv);
+                size_t stores = 0;
+                const std::string_view chain = "OpAccessChain %_ptr_Output_float %out_mrt0 ";
+                for (size_t at = text.find(chain); at != std::string::npos; at = text.find(chain, at + 1))
+                {
+                    ++stores;
+                }
+                const bool good = stores == 2;
+                if (!good) std::cerr << "[FAIL] gfx_ps_mrt_alpha_only: " << stores << " MRT0 component writes, want 2\n";
+                else std::cout << "[PASS] gfx_ps_mrt_alpha_only\n";
+                ok &= good;
+            }
+            else
+            {
+                ok = false;
+            }
+        }
+
+        // 3. PS: depth export, plus a barycentric read outside v_interp_* (forces the per-vertex fallback).
+        {
+            NativeProgram p{};
+            p.stage = HwStage::ps;
+            p.graphics.d3d_shader_kind = 0;
+            p.graphics.spi_ps_input_addr = 0x2; // PERSP_CENTER
+            p.graphics.db_shader_control = 0x1; // Z_EXPORT_ENABLE
+            p.graphics.ps_inputs = {{6, 1, 1, 0, 0, 0, 0, 2}};
+            p.graphics.input_signature = {sig("A", 1)};
+            p.code = {
+                vop1(1, 9, kVgprSrc + 0), // v_mov_b32 v9, v0 (custom use of the I barycentric)
+                interp(0, 6, 0, 0, 0),    // v_interp_p1_f32 v6, v0, attr0.x
+                interp(1, 6, 1, 0, 0),    // v_interp_p2_f32 v6, v1, attr0.x
+                exp(8, 0x1, true, true), vsrc(6), // exp mrtz v6 done vm
+                kEndpgm,
+            };
+            if (auto c = compileGfxCase(p, "gfx_ps_depth_bary_fallback"))
+            {
+                const bool good = expectText(*c, "gfx_ps_depth_bary_fallback",
+                                              {"DepthReplacing", "BuiltIn FragDepth", "BuiltIn BaryCoordKHR",
+                                               "OpDecorate %attr0 PerVertexKHR"}) &&
+                                  c->interface.writes_depth;
+                if (!good) std::cerr << "[FAIL] gfx_ps_depth_bary_fallback: interface\n";
+                else std::cout << "[PASS] gfx_ps_depth_bary_fallback\n";
+                ok &= good;
+            }
+            else
+            {
+                ok = false;
+            }
+        }
+
+        // 4. NGG mesh shader (D3D12 MS): GS_ALLOC_REQ, one primitive and one vertex per thread.
+        {
+            NativeProgram p{};
+            p.stage = HwStage::ms;
+            p.wave32 = false;
+            p.graphics.d3d_shader_kind = 13;
+            p.graphics.mesh_group_lanes = 128;
+            p.graphics.mesh_max_vertices = 128;
+            p.graphics.mesh_max_primitives = 128;
+            p.graphics.mesh_output_topology = 2;
+            p.graphics.outputs = {{6, 0, 0, 0, 0, 0}};
+            p.graphics.output_signature = {sig("TEXCOORD", 0), sig("SV_Position", 1, 1)};
+            p.code = {
+                0xBEFC03FFu, 0x00001003u,            // s_mov_b32 m0, 0x1003 (3 vertices, 1 primitive)
+                0xBF900009u,                         // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+                vop1(1, 1, 0xFFu), 0x00200400u,      // v_mov_b32 v1, (v2 = 2, v1 = 1, v0 = 0)
+                vop1(1, 2, kOneF),                   // v_mov_b32 v2, 1.0
+                exp(20, 0x1, true), vsrc(1),         // exp prim v1 done
+                exp(12, 0xF, true), vsrc(2, 2, 2, 2), // exp pos0 v2, v2, v2, v2 done
+                exp(32, 0xF, false), vsrc(2, 2, 2, 2), // exp param0
+                kEndpgm,
+            };
+            if (auto c = compileGfxCase(p, "gfx_ngg_mesh"))
+            {
+                const bool good = expectText(*c, "gfx_ngg_mesh",
+                                              {"OpEntryPoint MeshEXT", "OutputTrianglesEXT", "OpSetMeshOutputsEXT",
+                                               "BuiltIn PrimitiveTriangleIndicesEXT", "BuiltIn CullPrimitiveEXT",
+                                               "OpDecorate %param0 Location 0"}) &&
+                                  (c->interface.required_features & ame::shader::graphics_feature::mesh_shader) != 0u &&
+                                  c->interface.mesh_max_primitives == 128;
+                if (!good) std::cerr << "[FAIL] gfx_ngg_mesh: interface\n";
+                else std::cout << "[PASS] gfx_ngg_mesh\n";
+                ok &= good;
+            }
+            else
+            {
+                ok = false;
+            }
+        }
+
+        // 5. NGG zero-output epilogue: the s_barrier right after GS_ALLOC_REQ is dropped (wave-divergent on the
+        //    console; it desynchronizes the driver's mesh output barrier), a later one stays.
+        {
+            NativeProgram p{};
+            p.stage = HwStage::ms;
+            p.wave32 = false;
+            p.graphics.d3d_shader_kind = 13;
+            p.graphics.mesh_group_lanes = 128;
+            p.graphics.mesh_max_vertices = 128;
+            p.graphics.mesh_max_primitives = 128;
+            p.graphics.mesh_output_topology = 2;
+            p.graphics.outputs = {{6, 0, 0, 0, 0, 0}};
+            p.graphics.output_signature = {sig("TEXCOORD", 0), sig("SV_Position", 1, 1)};
+            p.code = {
+                0xBEFC03FFu, 0x00001003u,            // s_mov_b32 m0, 0x1003
+                0xBF900009u,                         // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+                0xBF8C0000u,                         // s_waitcnt 0
+                0xBF8A0000u,                         // s_barrier (dropped)
+                vop1(1, 1, 0xFFu), 0x00200400u,      // v_mov_b32 v1, (v2 = 2, v1 = 1, v0 = 0)
+                vop1(1, 2, kOneF),                   // v_mov_b32 v2, 1.0
+                0xBF8A0000u,                         // s_barrier (kept)
+                exp(20, 0x1, true), vsrc(1),         // exp prim v1 done
+                exp(12, 0xF, true), vsrc(2, 2, 2, 2), // exp pos0 v2, v2, v2, v2 done
+                kEndpgm,
+            };
+            if (auto c = compileGfxCase(p, "gfx_ngg_alloc_barrier"))
+            {
+                const std::string text = ame::shader::disassembleSpirv(c->spirv);
+                size_t barriers = 0;
+                for (size_t at = text.find("OpControlBarrier"); at != std::string::npos;
+                     at = text.find("OpControlBarrier", at + 1))
+                {
+                    ++barriers;
+                }
+                const bool good = barriers == 1;
+                if (!good) std::cerr << "[FAIL] gfx_ngg_alloc_barrier: " << barriers << " barriers\n" << text << "\n";
+                else std::cout << "[PASS] gfx_ngg_alloc_barrier\n";
+                ok &= good;
+            }
+            else
+            {
+                ok = false;
+            }
+        }
+
+        // 6. Legacy ES (merged ES+GS wave, first half): EXEC prologue, vertex id in v5, ds_write2_b64 of an 8-dword
+        //    item, and the s_setpc_b64 hand-off to the GS.
+        {
+            NativeProgram p{};
+            p.stage = HwStage::es;
+            p.wave32 = false;
+            p.graphics.d3d_shader_kind = 1;
+            p.graphics.esgs_item_dwords = 8;
+            p.graphics.outputs = {{0, 0, 0, 0, 0, 0}, {6, 1, 1, 0, 0, 0}};
+            p.graphics.output_signature = {sig("SV_Position", 0, 1), sig("TEXCOORD", 1)};
+            p.code = {
+                0x9417FF03u, 0x00080000u, // s_bfe_i32 s23, s3, 0x80000
+                0x92FE8017u,              // s_bfm_b64 exec, s23, 0
+                0xBF06C017u,              // s_cmp_eq_u32 s23, 64
+                0x85FE7EC1u,              // s_cselect_b64 exec, -1, exec
+                0xD7650008u, 0x000100C1u, // v_mbcnt_lo_u32_b32 v8, -1, 0
+                0xD7660009u, 0x000210C1u, // v_mbcnt_hi_u32_b32 v9, -1, v8
+                0x341E1285u,              // v_lshlrev_b32_e32 v15, 5, v9
+                0x7E020D05u,              // v_cvt_f32_u32_e32 v1, v5
+                0x7E040301u,              // v_mov_b32_e32 v2, v1
+                0x7E0602F2u,              // v_mov_b32_e32 v3, 1.0
+                0x7E080309u,              // v_mov_b32_e32 v4, v9
+                0xD9380100u, 0x0003010Fu, // ds_write2_b64 v15, v[1:2], v[3:4] offset1:1
+                0xBF8A0000u,              // s_barrier
+                0xBE802006u,              // s_setpc_b64 s[6:7]
+            };
+            if (auto c = compileGfxCase(p, "gfx_legacy_es"))
+            {
+                const bool good = expectText(*c, "gfx_legacy_es",
+                                              {"OpEntryPoint Vertex", "OpDecorate %esgs_out0 Location 0",
+                                               "OpDecorate %esgs_out1 Location 1", "BuiltIn VertexIndex", "OpUMod"}) &&
+                                  c->interface.legacy_es && c->interface.esgs_slots == 2 &&
+                                  c->interface.outputs.size() == 2 && !c->interface.outputs[1].semantics.empty() &&
+                                  c->interface.outputs[1].semantics[0].name == "TEXCOORD";
+                if (!good) std::cerr << "[FAIL] gfx_legacy_es: interface\n";
+                else std::cout << "[PASS] gfx_legacy_es\n";
+                ok &= good;
+            }
+            else
+            {
+                ok = false;
+            }
+        }
+
+        // 7. Legacy GS: ESGS ring reads through the vertex offsets in v0, GSVS writes at the lane's slice
+        //    (v_mad_u32_u24 lane * 96 + s2), two emits and a cut replayed as EmitVertex / EndPrimitive.
+        {
+            NativeProgram p{};
+            p.stage = HwStage::gs;
+            p.wave32 = false;
+            p.graphics.d3d_shader_kind = 2;
+            p.graphics.gs_input_primitive = 3;
+            p.graphics.gs_output_topology = 5;
+            p.graphics.gs_output_stream_mask = 1;
+            p.graphics.gs_max_vertex_count = 3;
+            p.graphics.gs_max_vertices = 3;
+            p.graphics.gs_instances = 1;
+            p.graphics.gsvs_vertex_dwords = 8;
+            p.graphics.gsvs_prim_dwords = 24;
+            p.graphics.outputs = {{6, 1, 0, 0, 0, 0}};
+            p.graphics.input_signature = {sig("SV_Position", 0, 1), sig("TEXCOORD", 1)};
+            p.graphics.output_signature = {sig("SV_Position", 0, 1), sig("TEXCOORD", 1)};
+            p.code = {
+                0x9400FF03u, 0x00080008u,              // s_bfe_i32 s0, s3, 0x80008
+                0x92FE8000u,                           // s_bfm_b64 exec, s0, 0
+                0xBF06C000u,                           // s_cmp_eq_u32 s0, 64
+                0x85FE7EC1u,                           // s_cselect_b64 exec, -1, exec
+                0xD7650002u, 0x000100C1u,              // v_mbcnt_lo_u32_b32 v2, -1, 0
+                0xD7660002u, 0x000204C1u,              // v_mbcnt_hi_u32_b32 v2, -1, v2
+                0x34060082u,                           // v_lshlrev_b32_e32 v3, 2, v0
+                0x361406FFu, 0x0003FFFCu,              // v_and_b32_e32 v10, 0x3fffc, v3
+                0xD543000Cu, 0x000A04FFu, 0x00000060u, // v_mad_u32_u24 v12, 0x60, v2, s2
+                0xD8DC0100u, 0x0400000Au,              // ds_read2_b32 v[4:5], v10 offset1:1
+                0xD8D80010u, 0x0600000Au,              // ds_read_b32 v6, v10 offset:16
+                0xBF8CC07Fu,                           // s_waitcnt lgkmcnt(0)
+                0xD8380100u, 0x0005040Cu,              // ds_write2_b32 v12, v4, v5 offset1:1
+                0xD8380504u, 0x0006060Cu,              // ds_write2_b32 v12, v6, v6 offset0:4 offset1:5
+                0xBF900022u,                           // s_sendmsg sendmsg(MSG_GS, GS_OP_EMIT, 0)
+                0xD8380908u, 0x0004050Cu,              // ds_write2_b32 v12, v5, v4 offset0:8 offset1:9
+                0xBF900022u,                           // s_sendmsg sendmsg(MSG_GS, GS_OP_EMIT, 0)
+                0xBF900012u,                           // s_sendmsg sendmsg(MSG_GS, GS_OP_CUT, 0)
+                0xBF8C0000u,                           // s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+                0xBF900003u,                           // s_sendmsg sendmsg(MSG_GS_DONE, GS_OP_NOP)
+                0xBF810000u,                           // s_endpgm
+            };
+            if (auto c = compileGfxCase(p, "gfx_legacy_gs"))
+            {
+                const bool good = expectText(*c, "gfx_legacy_gs",
+                                              {"OpEntryPoint Geometry", "OpExecutionMode %main Triangles",
+                                               "OpExecutionMode %main OutputTriangleStrip",
+                                               "OpExecutionMode %main OutputVertices 3", "BuiltIn Position",
+                                               "BuiltIn PrimitiveId", "OpDecorate %esgs_in1 Location 1",
+                                               "OpDecorate %param0 Location 0", "OpEmitVertex", "OpEndPrimitive"}) &&
+                                  (c->interface.required_features & ame::shader::graphics_feature::geometry_shader) != 0u &&
+                                  c->interface.gs_input_vertices == 3 && c->interface.gs_max_output_vertices == 3 &&
+                                  c->interface.inputs.size() == 2 && c->interface.outputs.size() == 1;
+                if (!good) std::cerr << "[FAIL] gfx_legacy_gs: interface\n";
+                else std::cout << "[PASS] gfx_legacy_gs\n";
+                ok &= good;
+            }
+            else
+            {
+                ok = false;
+            }
+        }
+
+        // 5. remapLocations rewrites only Location decorations.
+        {
+            NativeProgram p{};
+            p.stage = HwStage::vs;
+            p.graphics.d3d_shader_kind = 1;
+            p.graphics.outputs = {{6, 1, 0, 1, 0, 0}};
+            p.code = {exp(12, 0xF, true), vsrc(0, 0, 0, 0), exp(32, 0xF, false), vsrc(0, 0, 0, 0), kEndpgm};
+            std::string err;
+            auto c = ame::shader::compileGraphicsStage(p, {}, &err);
+            const ame::shader::LocationRemap remap[] = {{0, 5}};
+            const bool good = c && ame::shader::remapLocations(c->spirv, remap, &err) &&
+                              validateSpirvWithTool(c->spirv, "gfx_remap_locations", "vulkan1.3") &&
+                              expectText(*c, "gfx_remap_locations", {"OpDecorate %param0 Location 5"});
+            if (!good) std::cerr << "[FAIL] gfx_remap_locations " << err << "\n";
+            else std::cout << "[PASS] gfx_remap_locations\n";
+            ok &= good;
+        }
+
+        // 6. The RECTLIST geometry shader: valid with and without distance arrays.
+        {
+            const uint32_t locations[] = {0, 3};
+            bool good = true;
+            for (const uint32_t distances : {0u, 2u})
+            {
+                const auto gs = ame::shader::rectListGeometryShader(locations, distances, distances / 2);
+                good &= validateSpirvWithTool(gs, "gfx_rect_list_gs", "vulkan1.3");
+                const std::string text = ame::shader::disassembleSpirv(gs);
+                for (const char* want : {"OutputTriangleStrip", "OutputVertices 4", "Location 3", "BuiltIn Position"})
+                {
+                    if (text.find(want) == std::string::npos)
+                    {
+                        std::cerr << "[FAIL] gfx_rect_list_gs: missing " << want << "\n";
+                        good = false;
+                    }
+                }
+            }
+            if (good) std::cout << "[PASS] gfx_rect_list_gs\n";
+            ok &= good;
+        }
+        return ok;
+    }
+    // The driver post-pass (spirv_optimize): option parsing, float math left alone, integer math folded.
+    bool testSpirvOptimize()
+    {
+        using ame::shader::optimizeSpirv;
+        using ame::shader::parseSpirvOptimizeOptions;
+        bool ok = true;
+        const auto fail = [&](std::string_view what) {
+            std::cerr << "[FAIL] spirv_optimize: " << what << "\n";
+            ok = false;
+        };
+
+        if (const auto o = parseSpirvOptimizeOptions("0"); !o || o->enabled) fail("'0' must disable");
+        if (const auto o = parseSpirvOptimizeOptions(""); !o || !o->enabled || !o->passes.empty())
+        {
+            fail("'' must select the default passes");
+        }
+        if (const auto o = parseSpirvOptimizeOptions("ssa-rewrite, --eliminate-dead-code-aggressive");
+            !o || o->passes.size() != 2 || o->passes[0] != "--ssa-rewrite")
+        {
+            fail("pass list parsing");
+        }
+        if (parseSpirvOptimizeOptions("--no-such-pass")) fail("unknown passes must be rejected");
+
+        // x * 0.0, x + 0.0 and x * 1.0 change -0.0, NaN, infinities or denormals when folded; i + 0 may fold.
+        static constexpr std::string_view kModule = R"(
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %buf
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %arr ArrayStride 4
+               OpDecorate %blk Block
+               OpMemberDecorate %blk 0 Offset 0
+               OpDecorate %buf DescriptorSet 0
+               OpDecorate %buf Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+      %float = OpTypeFloat 32
+        %arr = OpTypeRuntimeArray %uint
+        %blk = OpTypeStruct %arr
+    %ptr_blk = OpTypePointer StorageBuffer %blk
+       %ptr_u = OpTypePointer StorageBuffer %uint
+        %buf = OpVariable %ptr_blk StorageBuffer
+         %u0 = OpConstant %uint 0
+         %u1 = OpConstant %uint 1
+         %u2 = OpConstant %uint 2
+         %u3 = OpConstant %uint 3
+         %f0 = OpConstant %float 0
+         %f1 = OpConstant %float 1
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+         %p0 = OpAccessChain %ptr_u %buf %u0 %u0
+          %x = OpLoad %uint %p0
+         %xf = OpBitcast %float %x
+        %mul = OpFMul %float %xf %f0
+        %add = OpFAdd %float %xf %f0
+        %one = OpFMul %float %xf %f1
+       %iadd = OpIAdd %uint %x %u0
+         %r0 = OpBitcast %uint %mul
+         %r1 = OpBitcast %uint %add
+         %r2 = OpBitcast %uint %one
+         %p1 = OpAccessChain %ptr_u %buf %u0 %u1
+               OpStore %p1 %r0
+         %p2 = OpAccessChain %ptr_u %buf %u0 %u2
+               OpStore %p2 %r1
+         %p3 = OpAccessChain %ptr_u %buf %u0 %u3
+               OpStore %p3 %r2
+               OpStore %p0 %iadd
+               OpReturn
+               OpFunctionEnd
+)";
+        std::string err;
+        const auto words = ame::shader::assembleSpirv(kModule, "vulkan1.2", &err);
+        if (!words)
+        {
+            fail("assembly: " + err);
+            return false;
+        }
+        ame::shader::SpirvOptimizeOptions opts{};
+        opts.passes = {"--simplify-instructions", "--eliminate-dead-code-aggressive"};
+        const auto out = optimizeSpirv(*words, opts, &err);
+        if (!out)
+        {
+            fail("optimizer: " + err);
+            return false;
+        }
+        const std::string text = ame::shader::disassembleSpirv(*out);
+        const auto count = [&](std::string_view needle) {
+            size_t n = 0;
+            for (size_t pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + 1)) ++n;
+            return n;
+        };
+        if (count("OpFMul") != 2 || count("OpFAdd") != 1) fail("float arithmetic was folded");
+        if (count("OpIAdd") != 0) fail("integer arithmetic was not folded (did the passes run?)");
+        if (count("SignedZeroInfNanPreserve") != 0) fail("the folding guard capability leaked into the output");
+        if (!validateSpirvWithTool(*out, "spirv_optimize")) ok = false;
+
+        // Default passes on a lowering with a dispatch loop, whatever AME_SPIRV_OPT says for the compile_* hook.
+        const std::vector<uint32_t> branchy = {
+            0x7E000280u, // v_mov_b32 v0, 0
+            0xBF850001u, // s_cbranch_scc1 +1
+            0x7E000281u, // v_mov_b32 v0, 1
+            0xBF810000u, // s_endpgm
+        };
+        const auto compiled = compileGfx10Compute(branchy);
+        if (!compiled)
+        {
+            fail("compile");
+            return false;
+        }
+        if (const auto def = optimizeSpirv(compiled->words, {}, &err); !def)
+        {
+            fail("default passes: " + err);
+        }
+        else if (!validateSpirvWithTool(*def, "spirv_optimize_default"))
+        {
+            ok = false;
+        }
+
+        if (ok) std::cout << "[PASS] spirv_optimize\n";
+        return ok;
+    }
+
+    // A register stored differently on each of `cases` switch arms meets in one merge block: a phi of cases + 1
+    // operands. Over 16 operands the variable must stay in memory (RADV), below that it is promoted.
+    bool testSsaWidePhi()
+    {
+        bool ok = true;
+        const auto fail = [&](std::string_view what) {
+            std::cerr << "[FAIL] ssa_wide_phi: " << what << "\n";
+            ok = false;
+        };
+        for (const uint32_t cases : {8u, 15u, 16u})
+        {
+            std::string arms, labels;
+            for (uint32_t c = 0; c < cases; ++c)
+            {
+                const std::string n = std::to_string(c);
+                labels += " " + n + " %case" + n;
+                arms += "%case" + n + " = OpLabel\nOpStore %v %c" + n + "\nOpBranch %merge\n";
+            }
+            std::string consts;
+            for (uint32_t c = 0; c <= cases; ++c)
+            {
+                consts += "%c" + std::to_string(c) + " = OpConstant %uint " + std::to_string(c * 3u + 1u) + "\n";
+            }
+            const std::string text = R"(
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %buf
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %arr ArrayStride 4
+               OpDecorate %blk Block
+               OpMemberDecorate %blk 0 Offset 0
+               OpDecorate %buf DescriptorSet 0
+               OpDecorate %buf Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %arr = OpTypeRuntimeArray %uint
+        %blk = OpTypeStruct %arr
+    %ptr_blk = OpTypePointer StorageBuffer %blk
+      %ptr_u = OpTypePointer StorageBuffer %uint
+      %ptr_f = OpTypePointer Function %uint
+        %buf = OpVariable %ptr_blk StorageBuffer
+         %u0 = OpConstant %uint 0
+)" + consts + R"(
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+          %v = OpVariable %ptr_f Function
+         %p0 = OpAccessChain %ptr_u %buf %u0 %u0
+          %x = OpLoad %uint %p0
+               OpSelectionMerge %merge None
+               OpSwitch %x %default)" + labels + "\n" + arms + R"(
+    %default = OpLabel
+               OpStore %v %c)" + std::to_string(cases) + R"(
+               OpBranch %merge
+      %merge = OpLabel
+          %r = OpLoad %uint %v
+               OpStore %p0 %r
+               OpReturn
+               OpFunctionEnd
+)";
+            const std::string what = std::to_string(cases + 1u) + " operands: ";
+            std::string err;
+            const auto words = ame::shader::assembleSpirv(text, "vulkan1.2", &err);
+            if (!words)
+            {
+                fail(what + "assembly: " + err);
+                continue;
+            }
+            ame::shader::SsaPromoteStats st{};
+            const auto out = ame::shader::promoteFunctionVariables(*words, &err, &st);
+            if (!out)
+            {
+                fail(what + err);
+                continue;
+            }
+            const bool wide = cases + 1u > 16u;
+            bool has_phi = false, has_var = false;
+            for (size_t i = 5; i < out->size(); i += (*out)[i] >> 16)
+            {
+                const uint32_t op = (*out)[i] & 0xFFFFu;
+                has_phi |= op == spv::OpPhi;
+                has_var |= op == spv::OpVariable && (*out)[i + 3] == spv::StorageClassFunction;
+            }
+            if (st.kept_wide != (wide ? 1u : 0u) || st.promoted != (wide ? 0u : 1u) || has_phi == wide ||
+                has_var != wide)
+            {
+                fail(what + "kept_wide " + std::to_string(st.kept_wide) + ", promoted " +
+                     std::to_string(st.promoted) + ", phi " + (has_phi ? "yes" : "no") + ", variable " +
+                     (has_var ? "yes" : "no"));
+            }
+            if (!validateSpirvWithTool(*out, "ssa_wide_phi")) ok = false;
+        }
+        if (ok) std::cout << "[PASS] ssa_wide_phi\n";
+        return ok;
+    }
+} // namespace
+
+namespace
+{
+    // Decodes `code`, runs the tracker with `root` / `used` and reports a mismatch.
+    std::optional<std::vector<ame::shader::gfx10::Instruction>> decodeCase(const std::vector<uint32_t>& code,
+                                                                            std::string_view name)
+    {
+        std::string err;
+        auto dec = ame::shader::gfx10::decodeProgram(code, &err);
+        if (!dec)
+        {
+            std::cerr << "[FAIL] " << name << " (decode): " << err << "\n";
+        }
+        return dec;
+    }
+
+    ame::shader::RootLayoutEntry rootEntry(uint32_t type, uint8_t dword, uint32_t count, uint8_t slot)
+    {
+        ame::shader::RootLayoutEntry e{};
+        e.root_type = type;
+        e.first_user_data_dword = dword;
+        e.user_sgprs = count;
+        e.root_slot = slot;
+        return e;
+    }
+
+    // Root signature data in user SGPRs: one program reading every kind (FSSM root-layout types).
+    bool testRootData()
+    {
+        namespace sh = ame::shader;
+        bool ok = true;
+        // s0 table, s[2:3] root constants, s[4:5] root SRV VA, s6 resource heap.
+        const std::vector<uint32_t> code = {
+            0xBE810380u,                  // s_mov_b32 s1, 0
+            0xF4080200u, 0xFA000000u,     // s_load_dwordx4 s[8:11], s[0:1], 0x0
+            0xF4000342u, 0xFA000010u,     // s_load_dword s13, s[4:5], 0x10
+            0xBE900304u,                  // s_mov_b32 s16, s4
+            0x8811FF05u, 0x00010000u,     // s_or_b32 s17, s5, 0x10000
+            0xBE9203C1u,                  // s_mov_b32 s18, -1
+            0xBE9303FFu, 0x11014FACu,     // s_mov_b32 s19, 0x11014fac
+            0xF4200388u, 0xFA000020u,     // s_buffer_load_dword s14, s[16:19], 0x20
+            0xBE870380u,                  // s_mov_b32 s7, 0
+            0xF40C0503u, 0x04000000u,     // s_load_dwordx8 s[20:27], s[6:7], s2
+            0xBF8CC07Fu,                  // s_waitcnt lgkmcnt(0)
+            0x7E020202u,                  // v_mov_b32 v1, s2
+            0x4A020203u,                  // v_add_nc_u32 v1, s3, v1
+            0x4A02020Du,                  // v_add_nc_u32 v1, s13, v1
+            0x4A02020Eu,                  // v_add_nc_u32 v1, s14, v1
+            0x34040082u,                  // v_lshlrev_b32 v2, 2, v0
+            0xE0701000u, 0x80020102u,     // buffer_store_dword v1, v2, s[8:11], 0 offen
+            0xF0001F00u, 0x00050400u,     // image_load v[4:7], v0, s[20:27] dmask:0xf dim:SQ_RSRC_IMG_1D unorm
+            0xBF8C3F70u,                  // s_waitcnt vmcnt(0)
+            0xE0701100u, 0x80020402u,     // buffer_store_dword v4, v2, s[8:11], 0 offen offset:256
+            0xBF810000u,                  // s_endpgm
+        };
+        const auto dec = decodeCase(code, "root_data");
+        if (!dec)
+        {
+            return false;
+        }
+        const std::vector<sh::RootLayoutEntry> root = {
+            rootEntry(sh::root_entry::table, 0, 1, 0),
+            rootEntry(sh::root_entry::constants, 2, 2, 1),
+            rootEntry(sh::root_entry::descriptor, 4, 2, 2),
+            rootEntry(sh::root_entry::resource_heap, 6, 1, 0),
+        };
+        std::vector<sh::UsedResourceEntry> used(1);
+        used[0].root_type = sh::root_entry::descriptor;
+        used[0].resource_type = 0; // SRV
+        used[0].first_user_data_dword = 4;
+        const auto plan = sh::analyzeResources(*dec, root, used, 0x8u /* 4 user SGPRs */);
+
+        auto binding_of = [&](size_t inst) -> const sh::ResourceBinding* {
+            const auto* info = plan.findInst((*dec)[inst].offset_bytes);
+            return info ? plan.findBinding(info->binding) : nullptr;
+        };
+        const auto* table = binding_of(16);      // buffer_store through the table V#
+        const auto* root_load = binding_of(2);   // s_load from the root VA
+        const auto* root_vsharp = binding_of(7); // s_buffer_load through a V# built around the root VA
+        const auto* heap = binding_of(17);       // image_load of a heap T#
+        const bool consts_ok = plan.user_data.size() == 2 && plan.user_data[0].sgpr == 2 &&
+                               plan.user_data[0].dword == 2 && plan.user_data[1].sgpr == 3 && plan.user_data[1].dword == 3;
+        if (!consts_ok || !table || table->is_fallback || table->user_data_dword != 0 || !root_load ||
+            !root_load->is_root_descriptor || root_load->user_data_dword != 4 ||
+            root_load->kind != sh::ResourceKind::ssbo_ro || root_load != root_vsharp || !heap || !heap->is_array ||
+            heap->user_data_dword != 6 ||
+            std::any_of(plan.bindings.begin(), plan.bindings.end(), [](const auto& b) { return b.is_fallback; }))
+        {
+            std::cerr << "[FAIL] root_data: resource plan mismatch (" << plan.bindings.size() << " bindings, "
+                      << plan.user_data.size() << " root constant reads)\n";
+            ok = false;
+        }
+
+        std::string err;
+        auto lifted = sh::ir::liftProgram(*dec, &err);
+        sh::CompileOptions opts{};
+        opts.user_sgprs = 4u;
+        opts.user_data_offset_dwords = 32u;
+        auto words = lifted ? sh::emitSpirv(*lifted, opts, &err, &plan) : std::nullopt;
+        if (!words)
+        {
+            std::cerr << "[FAIL] root_data (compile): " << err << "\n";
+            return false;
+        }
+        ok &= validateSpirvWithTool(*words, "root_data");
+        // The user-data block: one PushConstant variable whose block member sits at 4 * user_data_offset_dwords.
+        size_t push_vars = 0;
+        bool offset_ok = false;
+        for (size_t i = 5; i < words->size();)
+        {
+            const uint32_t wc = (*words)[i] >> 16;
+            const uint32_t op = (*words)[i] & 0xFFFFu;
+            if (wc == 0)
+            {
+                break;
+            }
+            if (op == spv::OpVariable && wc >= 4 && (*words)[i + 3] == spv::StorageClassPushConstant)
+            {
+                ++push_vars;
+            }
+            if (op == spv::OpMemberDecorate && wc == 5 && (*words)[i + 3] == spv::DecorationOffset &&
+                (*words)[i + 4] == 128u)
+            {
+                offset_ok = true;
+            }
+            i += wc;
+        }
+        if (push_vars != 1 || !offset_ok)
+        {
+            std::cerr << "[FAIL] root_data: expected one user-data push constant block at byte 128\n";
+            ok = false;
+        }
+
+        // Merged stages start their user data at s8; a root constant overwritten before any read is not loaded.
+        {
+            const std::vector<uint32_t> merged = {
+                0x7E02020Au,                  // v_mov_b32 v1, s10
+                0xBE8B0385u,                  // s_mov_b32 s11, 5
+                0x4A02020Bu,                  // v_add_nc_u32 v1, s11, v1
+                0xBF810000u,                  // s_endpgm
+            };
+            const auto mdec = decodeCase(merged, "root_data_merged");
+            const std::vector<sh::RootLayoutEntry> mroot = {rootEntry(sh::root_entry::constants, 2, 2, 0)};
+            const auto mplan = mdec ? sh::analyzeResources(*mdec, mroot, {}, 0u, 8u) : sh::ResourcePlan{};
+            if (!mdec || mplan.user_data.size() != 1 || mplan.user_data[0].sgpr != 10 || mplan.user_data[0].dword != 2)
+            {
+                std::cerr << "[FAIL] root_data_merged: expected only s10 <- user data 2\n";
+                ok = false;
+            }
+        }
+        // A global access through a raw VGPR address keeps a placeholder binding index; the root-descriptor rerun
+        // used to remap it as a binding (out of bounds, a crash on one of the title's compute PSOs). It goes through
+        // the address table, the plan's last binding.
+        {
+            const std::vector<uint32_t> raw = {
+                0xF4000200u, 0xFA000000u,     // s_load_dword s8, s[0:1], 0x0
+                0xBF8CC07Fu,                  // s_waitcnt lgkmcnt(0)
+                0x7E040208u,                  // v_mov_b32 v2, s8
+                0xDC708000u, 0x007D0200u,     // global_store_dword v[0:1], v2, off
+                0xBF810000u,                  // s_endpgm
+            };
+            const auto rdec = decodeCase(raw, "root_data_raw_global");
+            const std::vector<sh::RootLayoutEntry> rroot = {rootEntry(sh::root_entry::descriptor, 0, 2, 0)};
+            const auto rplan = rdec ? sh::analyzeResources(*rdec, rroot, {}, 0x4u) : sh::ResourcePlan{};
+            const auto* store = rdec ? rplan.findInst((*rdec)[3].offset_bytes) : nullptr;
+            if (!rdec || rplan.bindings.size() != 2 || !rplan.bindings[0].is_root_descriptor ||
+                !rplan.bindings[1].is_address_table || !store || store->resolved || !store->raw_address)
+            {
+                std::cerr << "[FAIL] root_data_raw_global: expected a root binding, the address table and a raw store\n";
+                ok = false;
+            }
+        }
+        if (ok)
+        {
+            std::cout << "[PASS] root_data (root constants, root SRV VA + V# around it, table, heap; merged-stage base; "
+                         "raw global address)\n";
+        }
+        return ok;
+    }
+    // cfg::structurize: the shapes that need its special mechanisms (oracle cases cfg_* run them on hardware), and
+    // both control-flow forms validate.
+    bool testStructuredCfg()
+    {
+        namespace cfg = ame::shader::cfg;
+        bool ok = true;
+        struct CfgCase
+        {
+            const char* name;
+            std::vector<uint32_t> code;
+            uint32_t loops, exit_dispatches, entry_dispatches;
+            bool cascades;
+        };
+        const std::vector<CfgCase> cases = {
+            // Inner loop with two exits (to the outer tail and to the outer latch) inside an outer loop.
+            {"cfg_nested_loops",
+             {0xBE8A0380u, 0xBE8B0380u, 0x4A06060Bu, 0x800B810Bu, 0xBF060A0Bu, 0xBF850003u, 0xBF0A040Bu, 0xBF85FFFAu,
+              0x3A06060Au, 0x800A810Au, 0xBF0A050Au, 0xBF85FFF5u, 0xBF810000u},
+             2u, 1u, 0u, false},
+            // if (a && b) with both tests branching to the else block: the join is two constructs out (else and
+            // join are too big to duplicate).
+            {"cfg_short_circuit",
+             {0xBF06800Au, 0xBF850005u, 0x4A060685u, 0xBF06800Bu, 0xBF850002u, 0x34060683u, 0xBF820009u, 0x4A060689u,
+              0x4A060689u, 0x4A060689u, 0x4A060689u, 0x4A060689u, 0x4A060689u, 0x4A060689u, 0x4A060689u, 0x4A060689u,
+              0x4A060681u, 0x4A060681u, 0x4A060681u, 0x4A060681u, 0x4A060681u, 0x4A060681u, 0x4A060681u, 0x4A060681u,
+              0x4A060681u, 0xBF810000u},
+             0u, 0u, 0u, true},
+            // A loop entered at its second block.
+            {"cfg_irreducible_loop",
+             {0xBE8A0380u, 0xBF068108u, 0xBF850002u, 0x4A060683u, 0x800A810Au, 0x34060681u, 0x800A810Au, 0xBF0A040Au,
+              0xBF85FFFAu, 0xBF810000u},
+             1u, 0u, 1u, false},
+        };
+        for (const auto& c : cases)
+        {
+            std::string err;
+            const auto decoded = ame::shader::gfx10::decodeProgram(c.code, &err);
+            const auto lifted = decoded ? ame::shader::ir::liftProgram(*decoded, &err) : std::nullopt;
+            const auto sp = lifted ? cfg::structurize(*lifted, &err) : std::nullopt;
+            if (!sp)
+            {
+                std::cerr << "[FAIL] " << c.name << ": " << err << "\n";
+                ok = false;
+                continue;
+            }
+            if (sp->loops != c.loops || sp->exit_dispatches != c.exit_dispatches ||
+                sp->entry_dispatches != c.entry_dispatches || (sp->cascades != 0u) != c.cascades)
+            {
+                std::cerr << "[FAIL] " << c.name << ": shape loops=" << sp->loops << " exit_dispatches="
+                          << sp->exit_dispatches << " entry_dispatches=" << sp->entry_dispatches
+                          << " cascades=" << sp->cascades << "\n";
+                ok = false;
+                continue;
+            }
+            for (const bool structured : {true, false})
+            {
+                CompileOptions opts{};
+                opts.structured_cfg = structured;
+                const auto compiled = compileGfx10Compute(c.code, opts, &err);
+                const auto want = structured ? ame::shader::CfgForm::structured : ame::shader::CfgForm::dispatch_loop;
+                if (!compiled || (compiled->cfg != want && !ame::shader::cfg::dispatchLoopForced()))
+                {
+                    std::cerr << "[FAIL] " << c.name << ": compile (" << (structured ? "structured" : "dispatch")
+                              << "): " << err << "\n";
+                    ok = false;
+                    continue;
+                }
+                ok &= validateSpirvWithTool(compiled->words, c.name);
+            }
+        }
+        if (ok) std::cout << "[PASS] structured_cfg (nested multi-exit loops, cascade, irreducible entry)\n";
+        return ok;
+    }
+} // namespace
+
+int main()
+{
+    bool ok = true;
+    ok &= testDxbcParse();
+    ok &= testAllShaders();
+    ok &= testGraphicsStages();
+    ok &= testRootData();
+    ok &= testSpirvOptimize();
+    ok &= testSsaWidePhi();
+    ok &= testStructuredCfg();
+    if (!ok)
+    {
+        std::cerr << "Shader tests FAILED.\n";
+        return 1;
+    }
+    std::cout << "All shader compiler & SPIR-V validation tests PASSED!\n";
+    return 0;
+}

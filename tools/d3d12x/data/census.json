@@ -1,0 +1,2119 @@
+{
+ "meta": {
+  "image": "game_scarlett_master.exe",
+  "image_base": "0x140000000",
+  "generator": "tools/d3d12x/ida_census.py",
+  "vtables_sha256": "4f45cf2714583c7e31d3dbf44ae9767f11aef16ece5ad00f093ddc5e7a30291f"
+ },
+ "exports": [
+  {
+   "module": "d3d12_xs",
+   "name": "D3D12ConfigureVirtualMemoryX",
+   "iat": "0x146793C08",
+   "call_sites": [
+    {
+     "va": "0x141E1CFE0",
+     "func": "0x141E1CF60",
+     "via_thunk": "0x145F3FD60"
+    }
+   ]
+  },
+  {
+   "module": "d3d12_xs",
+   "name": "D3D12SerializeVersionedRootSignature",
+   "iat": "0x146793C10",
+   "call_sites": [
+    {
+     "va": "0x14247FC80",
+     "func": "0x14247FC40",
+     "via_thunk": "0x145F3FDB0"
+    },
+    {
+     "va": "0x1455AC80A",
+     "func": "0x1455AC630",
+     "via_thunk": "0x145F3FDB0"
+    }
+   ]
+  },
+  {
+   "module": "d3d12_xs",
+   "name": "D3D12XboxCreateDevice",
+   "iat": "0x146793C18",
+   "call_sites": [
+    {
+     "va": "0x1424785B7",
+     "func": "0x142478440",
+     "via_thunk": "0x145F3FD80",
+     "riid_interface": "ID3D12Device11",
+     "out": "global 0x1475DF048"
+    }
+   ]
+  },
+  {
+   "module": "d3d12_xs",
+   "name": "D3D12CreateRootSignatureDeserializer",
+   "iat": null,
+   "call_sites": [],
+   "note": "not imported"
+  }
+ ],
+ "typed_globals": {
+  "0x1471BFCE8": "ID3D12CommandQueue",
+  "0x1475DEFF8": "ID3D12Device11",
+  "0x1475DF000": "ID3D12Device11",
+  "0x1475DF008": "ID3D12Device11",
+  "0x1475DF010": "ID3D12Device11",
+  "0x1475DF018": "ID3D12Device11",
+  "0x1475DF020": "ID3D12Device11",
+  "0x1475DF028": "ID3D12Device11",
+  "0x1475DF030": "ID3D12Device11",
+  "0x1475DF038": "ID3D12Device11",
+  "0x1475DF040": "ID3D12Device11",
+  "0x1475DF048": "ID3D12Device11",
+  "0x1475E7038": "ID3D12CommandQueue",
+  "0x1475E7040": "ID3D12CommandQueue",
+  "0x1475E7048": "ID3D12CommandQueue",
+  "0x1475E7050": "ID3D12CommandQueue",
+  "0x1475E7300": "ID3D12GraphicsCommandList6",
+  "0x1475E75D8": "ID3D12CommandSignature",
+  "0x1475E75E0": "ID3D12CommandSignature",
+  "0x1475E75E8": "ID3D12CommandSignature",
+  "0x1475E75F0": "ID3D12CommandSignature",
+  "0x1475E75F8": "ID3D12CommandSignature",
+  "0x148759D00": "ID3D12Device11",
+  "0x148759FF8": "ID3D12CommandQueue"
+ },
+ "creations": [
+  {
+   "va": "0x140FA0B34",
+   "method": "CreateRootSignature",
+   "interface": "ID3D12RootSignature",
+   "out": null
+  },
+  {
+   "va": "0x141C7453F",
+   "method": "CreateDescriptorHeap",
+   "interface": "ID3D12DescriptorHeap",
+   "out": "field rsi+0x1f9d8"
+  },
+  {
+   "va": "0x141CF32FA",
+   "method": "CreateDescriptorHeap",
+   "interface": "ID3D12DescriptorHeap",
+   "out": "stack+0x28"
+  },
+  {
+   "va": "0x141D0B2FA",
+   "method": "CreateFence",
+   "interface": "ID3D12Fence",
+   "out": null
+  },
+  {
+   "va": "0x141E6C2EF",
+   "method": "CreateCommandQueue",
+   "interface": "ID3D12CommandQueue",
+   "out": "global 0x1471BFCE8"
+  },
+  {
+   "va": "0x141F75FB1",
+   "method": "CreateDescriptorHeap",
+   "interface": "ID3D12DescriptorHeap",
+   "out": "field rsi+0x1f9d8"
+  },
+  {
+   "va": "0x142477578",
+   "method": "DeserializeGraphicsPipelineStateX",
+   "interface": "ID3D12PipelineState",
+   "out": "stack+0xA8"
+  },
+  {
+   "va": "0x14247878A",
+   "method": "CreateCommandQueue",
+   "interface": "ID3D12CommandQueue",
+   "out": "global 0x148759FF8"
+  },
+  {
+   "va": "0x142478813",
+   "method": "CreateCommandQueueX",
+   "interface": "ID3D12CommandQueue",
+   "out": "global 0x1475E7038"
+  },
+  {
+   "va": "0x142478853",
+   "method": "CreateCommandQueueX",
+   "interface": "ID3D12CommandQueue",
+   "out": "global 0x1475E7040"
+  },
+  {
+   "va": "0x142478893",
+   "method": "CreateCommandQueueX",
+   "interface": "ID3D12CommandQueue",
+   "out": "global 0x1475E7048"
+  },
+  {
+   "va": "0x1424788D3",
+   "method": "CreateCommandQueueX",
+   "interface": "ID3D12CommandQueue",
+   "out": "global 0x1475E7050"
+  },
+  {
+   "va": "0x142478B2D",
+   "method": "CreateCommandAllocator",
+   "interface": "ID3D12CommandAllocator",
+   "out": "stack+0x78"
+  },
+  {
+   "va": "0x142478B71",
+   "method": "CreateCommandListX",
+   "interface": "ID3D12GraphicsCommandList6",
+   "out": "stack+0x60"
+  },
+  {
+   "va": "0x142478C3B",
+   "method": "CreateCommandAllocator",
+   "interface": "ID3D12CommandAllocator",
+   "out": "stack+0x78"
+  },
+  {
+   "va": "0x14247954E",
+   "method": "CreateCommandSignature",
+   "interface": "ID3D12CommandSignature",
+   "out": "global 0x1475E75D8"
+  },
+  {
+   "va": "0x14247958A",
+   "method": "CreateCommandSignature",
+   "interface": "ID3D12CommandSignature",
+   "out": "global 0x1475E75E0"
+  },
+  {
+   "va": "0x1424795C6",
+   "method": "CreateCommandSignature",
+   "interface": "ID3D12CommandSignature",
+   "out": "global 0x1475E75E8"
+  },
+  {
+   "va": "0x142479605",
+   "method": "CreateCommandSignature",
+   "interface": "ID3D12CommandSignature",
+   "out": "global 0x1475E75F0"
+  },
+  {
+   "va": "0x142479646",
+   "method": "CreateCommandSignature",
+   "interface": "ID3D12CommandSignature",
+   "out": "global 0x1475E75F8"
+  },
+  {
+   "va": "0x14247A5C2",
+   "method": "CreateDerivedGraphicsPipelineStateX",
+   "interface": "ID3D12PipelineState",
+   "out": "stack+0x48"
+  },
+  {
+   "va": "0x14247FE66",
+   "method": "CreateComputePipelineStateX",
+   "interface": "ID3D12PipelineState",
+   "out": "field rsi+0x120"
+  },
+  {
+   "va": "0x1424800D5",
+   "method": "DeserializeComputePipelineStateX",
+   "interface": "ID3D12PipelineState",
+   "out": "stack+0x28"
+  },
+  {
+   "va": "0x142481B2B",
+   "method": "CreateQueryHeap",
+   "interface": "ID3D12QueryHeap",
+   "out": "field rsi+0x58"
+  },
+  {
+   "va": "0x142481BCE",
+   "method": "CreateCommittedResource",
+   "interface": "ID3D12Resource",
+   "out": null
+  },
+  {
+   "va": "0x142481CD3",
+   "method": "QueryInterface",
+   "interface": "IDXGIDevice",
+   "out": "field rbp-0x10"
+  },
+  {
+   "va": "0x142479A87",
+   "method": "CreatePipelineState",
+   "interface": "ID3D12PipelineState",
+   "out": "field rbp+0x658"
+  },
+  {
+   "va": "0x1417F6BCF",
+   "method": "CreateCommandAllocator",
+   "interface": "ID3D12CommandAllocator",
+   "out": "stack+0x28"
+  },
+  {
+   "va": "0x141F75D3A",
+   "method": "CreateCommandAllocator",
+   "interface": "ID3D12CommandAllocator",
+   "out": "stack+0x28"
+  },
+  {
+   "va": "0x1424813EF",
+   "method": "CreateStateObject",
+   "interface": "ID3D12StateObject",
+   "out": "field r15+0x120"
+  },
+  {
+   "va": "0x14193E1B4",
+   "method": "CreateCommittedResource3",
+   "interface": "ID3D12Resource",
+   "out": null
+  },
+  {
+   "va": "0x14193DFF8",
+   "method": "CreatePlacedResourceX1",
+   "interface": "ID3D12Resource",
+   "out": null
+  },
+  {
+   "va": "0x141E8684C",
+   "method": "CreatePlacedResourceX1",
+   "interface": "ID3D12Resource",
+   "out": "field rbp-0x38"
+  },
+  {
+   "va": "0x1456F802B",
+   "method": "CreatePlacedResourceX1",
+   "interface": "ID3D12Resource",
+   "out": null
+  }
+ ],
+ "typed_fields": {
+  "0x10": {
+   "ID3D12Device11": 1
+  },
+  "0x58": {
+   "ID3D12QueryHeap": 1
+  },
+  "0x120": {
+   "ID3D12PipelineState": 1,
+   "ID3D12StateObject": 1
+  },
+  "0x1F9D8": {
+   "ID3D12DescriptorHeap": 2
+  }
+ },
+ "calls": [
+  {
+   "va": "0x1400321FF",
+   "func": "0x140032130",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 36,
+   "offset": "0x120",
+   "method": "SetGraphicsRootDescriptorTable",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x1400321F0"
+  },
+  {
+   "va": "0x14003223A",
+   "func": "0x140032130",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 36,
+   "offset": "0x120",
+   "method": "SetGraphicsRootDescriptorTable",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x14003222E"
+  },
+  {
+   "va": "0x140032321",
+   "func": "0x140032130",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 44,
+   "offset": "0x160",
+   "method": "SetGraphicsRootShaderResourceView",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x140032315"
+  },
+  {
+   "va": "0x1400323E0",
+   "func": "0x140032130",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 46,
+   "offset": "0x170",
+   "method": "SetGraphicsRootUnorderedAccessView",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x1400323BA"
+  },
+  {
+   "va": "0x14003246C",
+   "func": "0x140032130",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 40,
+   "offset": "0x140",
+   "method": "SetGraphicsRoot32BitConstants",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x140032455"
+  },
+  {
+   "va": "0x1400325BA",
+   "func": "0x140032520",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 20,
+   "offset": "0xA0",
+   "method": "IASetPrimitiveTopology",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [r14+m_pLimit_Api] at 0x14003258E"
+  },
+  {
+   "va": "0x1400327B6",
+   "func": "0x140032520",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 25,
+   "offset": "0xC8",
+   "method": "SetPipelineState",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [r14+m_pLimit_Api] at 0x1400327A6"
+  },
+  {
+   "va": "0x1400327C5",
+   "func": "0x140032520",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 34,
+   "offset": "0x110",
+   "method": "SetGraphicsRootSignature",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [r14+m_pLimit_Api] at 0x1400327A6"
+  },
+  {
+   "va": "0x1400328B8",
+   "func": "0x140032520",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 47,
+   "offset": "0x178",
+   "method": "IASetIndexBuffer",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [r14+m_pLimit_Api] at 0x14003287A"
+  },
+  {
+   "va": "0x140032960",
+   "func": "0x140032520",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 48,
+   "offset": "0x180",
+   "method": "IASetVertexBuffers",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [r14+m_pLimit_Api] at 0x140032946"
+  },
+  {
+   "va": "0x14003299B",
+   "func": "0x140032520",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 24,
+   "offset": "0xC0",
+   "method": "OMSetStencilRef",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [r14+m_pLimit_Api] at 0x14003297C"
+  },
+  {
+   "va": "0x140056B3F",
+   "func": "0x140056A20",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 14,
+   "offset": "0x70",
+   "method": "Dispatch",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [r14+m_pLimit_Draw] at 0x140056B17"
+  },
+  {
+   "va": "0x14006DE03",
+   "func": "0x14006DC20",
+   "interface": "ID3D12Device11",
+   "slot": 17,
+   "offset": "0x88",
+   "method": "CreateConstantBufferView",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1400BFE71",
+   "func": "0x1400BFA70",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 13,
+   "offset": "0x68",
+   "method": "DrawIndexedInstanced",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Draw] at 0x1400BFE4B"
+  },
+  {
+   "va": "0x1400BFF03",
+   "func": "0x1400BFA70",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 12,
+   "offset": "0x60",
+   "method": "DrawInstanced",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Draw] at 0x1400BFEE2"
+  },
+  {
+   "va": "0x14013E415",
+   "func": "0x14013E340",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 14,
+   "offset": "0x70",
+   "method": "Dispatch",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [r14+m_pLimit_Draw] at 0x14013E3F0"
+  },
+  {
+   "va": "0x140164EFB",
+   "func": "0x140164EE0",
+   "interface": "ID3D12Device11",
+   "slot": 18,
+   "offset": "0x90",
+   "method": "CreateShaderResourceView",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1402748D8",
+   "func": "0x140274750",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 13,
+   "offset": "0x68",
+   "method": "DrawIndexedInstanced",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [r14+m_pLimit_Draw] at 0x1402748B5"
+  },
+  {
+   "va": "0x14034413F",
+   "func": "0x140343E80",
+   "interface": "ID3D12Device11",
+   "slot": 25,
+   "offset": "0xC8",
+   "method": "GetResourceAllocationInfo",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x140344182",
+   "func": "0x140343E80",
+   "interface": "ID3D12Device11",
+   "slot": 25,
+   "offset": "0xC8",
+   "method": "GetResourceAllocationInfo",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x140A71ED5",
+   "func": "0x140A71DE0",
+   "interface": "ID3D12Device11",
+   "slot": 71,
+   "offset": "0x238",
+   "method": "CreatePlacedRawUnorderedAccessViewX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x140ABFDA9",
+   "func": "0x140ABFAE0",
+   "interface": "ID3D12Device11",
+   "slot": 108,
+   "offset": "0x360",
+   "method": "GetResourceAllocationInfo2",
+   "declared_in": "ID3D12Device8",
+   "confidence": "high",
+   "evidence": "global 0x1475DF030 (copy at 0x1424785E9)"
+  },
+  {
+   "va": "0x140ABFE07",
+   "func": "0x140ABFAE0",
+   "interface": "ID3D12Device11",
+   "slot": 108,
+   "offset": "0x360",
+   "method": "GetResourceAllocationInfo2",
+   "declared_in": "ID3D12Device8",
+   "confidence": "high",
+   "evidence": "global 0x1475DF030 (copy at 0x1424785E9)"
+  },
+  {
+   "va": "0x140CC29E4",
+   "func": "0x140CC2960",
+   "interface": "ID3D12Device11",
+   "slot": 20,
+   "offset": "0xA0",
+   "method": "CreateRenderTargetView",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x140F2CC7F",
+   "func": "0x140F2C470",
+   "interface": "ID3D12CommandQueue",
+   "slot": 31,
+   "offset": "0xF8",
+   "method": "CopyPageMappingsBatchX",
+   "declared_in": "ID3D12CommandQueue",
+   "confidence": "high",
+   "evidence": "global 0x1471BFCE8 (CreateCommandQueue out-param at 0x141E6C2EF)"
+  },
+  {
+   "va": "0x140FA0B34",
+   "func": "0x140FA09F0",
+   "interface": "ID3D12Device11",
+   "slot": 16,
+   "offset": "0x80",
+   "method": "CreateRootSignature",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1412B9818",
+   "func": "0x1412B9800",
+   "interface": "ID3D12Device11",
+   "slot": 61,
+   "offset": "0x1E8",
+   "method": "CreateSamplerX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1414A69E2",
+   "func": "0x1414A6940",
+   "interface": "ID3D12Device11",
+   "slot": 21,
+   "offset": "0xA8",
+   "method": "CreateDepthStencilView",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x141647610",
+   "func": "0x1416475F0",
+   "interface": "ID3D12Device11",
+   "slot": 19,
+   "offset": "0x98",
+   "method": "CreateUnorderedAccessView",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1417F6BCF",
+   "func": "0x1417F6BA0",
+   "interface": "ID3D12Device11",
+   "slot": 9,
+   "offset": "0x48",
+   "method": "CreateCommandAllocator",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x1475DF010 (copy at 0x142478605)"
+  },
+  {
+   "va": "0x1417F6C65",
+   "func": "0x1417F6BA0",
+   "interface": "ID3D12CommandAllocator",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "CreateCommandAllocator out-param at 0x1417F6BCF"
+  },
+  {
+   "va": "0x14193DFF8",
+   "func": "0x14193DE10",
+   "interface": "ID3D12Device11",
+   "slot": 133,
+   "offset": "0x428",
+   "method": "CreatePlacedResourceX1",
+   "declared_in": "ID3D12Device11",
+   "confidence": "high",
+   "evidence": "global 0x1475DF048 (D3D12XboxCreateDevice out-param)"
+  },
+  {
+   "va": "0x14193E1B4",
+   "func": "0x14193DE10",
+   "interface": "ID3D12Device11",
+   "slot": 127,
+   "offset": "0x3F8",
+   "method": "CreateCommittedResource3",
+   "declared_in": "ID3D12Device10",
+   "confidence": "high",
+   "evidence": "global 0x1475DF040 (copy at 0x1424785DB)"
+  },
+  {
+   "va": "0x141A0DCE9",
+   "func": "0x141A0DC40",
+   "interface": "ID3D12Device11",
+   "slot": 25,
+   "offset": "0xC8",
+   "method": "GetResourceAllocationInfo",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x141C7453F",
+   "func": "0x141C744F0",
+   "interface": "ID3D12Device11",
+   "slot": 14,
+   "offset": "0x70",
+   "method": "CreateDescriptorHeap",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x141C7456B",
+   "func": "0x141C744F0",
+   "interface": "ID3D12Device11",
+   "slot": 15,
+   "offset": "0x78",
+   "method": "GetDescriptorHandleIncrementSize",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x141CF32BE",
+   "func": "0x141CF3280",
+   "interface": "ID3D12Device11",
+   "slot": 15,
+   "offset": "0x78",
+   "method": "GetDescriptorHandleIncrementSize",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x141CF32FA",
+   "func": "0x141CF3280",
+   "interface": "ID3D12Device11",
+   "slot": 14,
+   "offset": "0x70",
+   "method": "CreateDescriptorHeap",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x141D0B2FA",
+   "func": "0x141D0B2B0",
+   "interface": "ID3D12Device11",
+   "slot": 36,
+   "offset": "0x120",
+   "method": "CreateFence",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x141E6C2BB",
+   "func": "0x141E6C110",
+   "interface": "ID3D12Device11",
+   "slot": 74,
+   "offset": "0x250",
+   "method": "RegisterPagePoolX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x141E6C2EF",
+   "func": "0x141E6C110",
+   "interface": "ID3D12Device11",
+   "slot": 8,
+   "offset": "0x40",
+   "method": "CreateCommandQueue",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x141E8684C",
+   "func": "0x141E86440",
+   "interface": "ID3D12Device11",
+   "slot": 133,
+   "offset": "0x428",
+   "method": "CreatePlacedResourceX1",
+   "declared_in": "ID3D12Device11",
+   "confidence": "high",
+   "evidence": "global 0x1475DF048 (D3D12XboxCreateDevice out-param)"
+  },
+  {
+   "va": "0x141F75D3A",
+   "func": "0x141F75D10",
+   "interface": "ID3D12Device11",
+   "slot": 9,
+   "offset": "0x48",
+   "method": "CreateCommandAllocator",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x1475DF010 (copy at 0x142478605)"
+  },
+  {
+   "va": "0x141F75E20",
+   "func": "0x141F75D10",
+   "interface": "ID3D12CommandAllocator",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "CreateCommandAllocator out-param at 0x141F75D3A"
+  },
+  {
+   "va": "0x141F75FB1",
+   "func": "0x141F75F60",
+   "interface": "ID3D12Device11",
+   "slot": 14,
+   "offset": "0x70",
+   "method": "CreateDescriptorHeap",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x141F75FDD",
+   "func": "0x141F75F60",
+   "interface": "ID3D12Device11",
+   "slot": 15,
+   "offset": "0x78",
+   "method": "GetDescriptorHandleIncrementSize",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1424745CF",
+   "func": "0x142474500",
+   "interface": "ID3D12Device11",
+   "slot": 50,
+   "offset": "0x190",
+   "method": "SetHangCallbacksX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1424745E4",
+   "func": "0x142474500",
+   "interface": "ID3D12Device11",
+   "slot": 132,
+   "offset": "0x420",
+   "method": "ReportGpuHaltX",
+   "declared_in": "ID3D12Device11",
+   "confidence": "high",
+   "evidence": "global 0x1475DF048 (D3D12XboxCreateDevice out-param)"
+  },
+  {
+   "va": "0x14247464E",
+   "func": "0x142474630",
+   "interface": "ID3D12Device11",
+   "slot": 119,
+   "offset": "0x3B8",
+   "method": "AddBlobToGpuHangDumpX",
+   "declared_in": "ID3D12Device8",
+   "confidence": "high",
+   "evidence": "global 0x1475DF048 (D3D12XboxCreateDevice out-param)"
+  },
+  {
+   "va": "0x142477578",
+   "func": "0x1424774C0",
+   "interface": "ID3D12Device11",
+   "slot": 57,
+   "offset": "0x1C8",
+   "method": "DeserializeGraphicsPipelineStateX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142478698",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 49,
+   "offset": "0x188",
+   "method": "SetDriverHintX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x14247870D",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 26,
+   "offset": "0xD0",
+   "method": "GetCustomHeapProperties",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142478731",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 26,
+   "offset": "0xD0",
+   "method": "GetCustomHeapProperties",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142478758",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 26,
+   "offset": "0xD0",
+   "method": "GetCustomHeapProperties",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x14247878A",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 8,
+   "offset": "0x40",
+   "method": "CreateCommandQueue",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1424787A4",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142478813",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 48,
+   "offset": "0x180",
+   "method": "CreateCommandQueueX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142478853",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 48,
+   "offset": "0x180",
+   "method": "CreateCommandQueueX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142478893",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 48,
+   "offset": "0x180",
+   "method": "CreateCommandQueueX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1424788D3",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 48,
+   "offset": "0x180",
+   "method": "CreateCommandQueueX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142478B2D",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 9,
+   "offset": "0x48",
+   "method": "CreateCommandAllocator",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142478B71",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 73,
+   "offset": "0x248",
+   "method": "CreateCommandListX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "CreateCommandAllocator out-param at 0x142478B2D"
+  },
+  {
+   "va": "0x142478B9E",
+   "func": "0x142478440",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 132,
+   "offset": "0x420",
+   "method": "SyncBottomOfPipeX",
+   "declared_in": "ID3D12GraphicsCommandList6",
+   "confidence": "high",
+   "evidence": "CreateCommandListX out-param at 0x142478B71"
+  },
+  {
+   "va": "0x142478BBF",
+   "func": "0x142478440",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 131,
+   "offset": "0x418",
+   "method": "SyncTopOfPipeX",
+   "declared_in": "ID3D12GraphicsCommandList6",
+   "confidence": "high",
+   "evidence": "CreateCommandListX out-param at 0x142478B71"
+  },
+  {
+   "va": "0x142478BCD",
+   "func": "0x142478440",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 9,
+   "offset": "0x48",
+   "method": "Close",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "high",
+   "evidence": "CreateCommandListX out-param at 0x142478B71"
+  },
+  {
+   "va": "0x142478C3B",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 9,
+   "offset": "0x48",
+   "method": "CreateCommandAllocator",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "CreateCommandListX out-param at 0x142478B71"
+  },
+  {
+   "va": "0x142478C70",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 73,
+   "offset": "0x248",
+   "method": "CreateCommandListX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "CreateCommandAllocator out-param at 0x142478C3B"
+  },
+  {
+   "va": "0x142478C93",
+   "func": "0x142478440",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 132,
+   "offset": "0x420",
+   "method": "SyncBottomOfPipeX",
+   "declared_in": "ID3D12GraphicsCommandList6",
+   "confidence": "high",
+   "evidence": "CreateCommandListX out-param at 0x142478B71"
+  },
+  {
+   "va": "0x142478CB4",
+   "func": "0x142478440",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 131,
+   "offset": "0x418",
+   "method": "SyncTopOfPipeX",
+   "declared_in": "ID3D12GraphicsCommandList6",
+   "confidence": "high",
+   "evidence": "CreateCommandListX out-param at 0x142478B71"
+  },
+  {
+   "va": "0x142478CC2",
+   "func": "0x142478440",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 9,
+   "offset": "0x48",
+   "method": "Close",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "high",
+   "evidence": "CreateCommandListX out-param at 0x142478B71"
+  },
+  {
+   "va": "0x142478DE4",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 79,
+   "offset": "0x278",
+   "method": "ScheduleFrameEventX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142478E42",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 15,
+   "offset": "0x78",
+   "method": "GetDescriptorHandleIncrementSize",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142478E5F",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 15,
+   "offset": "0x78",
+   "method": "GetDescriptorHandleIncrementSize",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142478E71",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 15,
+   "offset": "0x78",
+   "method": "GetDescriptorHandleIncrementSize",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142478E83",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 15,
+   "offset": "0x78",
+   "method": "GetDescriptorHandleIncrementSize",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142478E9A",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 15,
+   "offset": "0x78",
+   "method": "GetDescriptorHandleIncrementSize",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x14247954E",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 41,
+   "offset": "0x148",
+   "method": "CreateCommandSignature",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x14247958A",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 41,
+   "offset": "0x148",
+   "method": "CreateCommandSignature",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1424795C6",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 41,
+   "offset": "0x148",
+   "method": "CreateCommandSignature",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142479605",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 41,
+   "offset": "0x148",
+   "method": "CreateCommandSignature",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142479646",
+   "func": "0x142478440",
+   "interface": "ID3D12Device11",
+   "slot": 41,
+   "offset": "0x148",
+   "method": "CreateCommandSignature",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142479A87",
+   "func": "0x142479760",
+   "interface": "ID3D12Device11",
+   "slot": 86,
+   "offset": "0x2B0",
+   "method": "CreatePipelineState",
+   "declared_in": "ID3D12Device2",
+   "confidence": "high",
+   "evidence": "global 0x1475DF000 (copy at 0x142478613)"
+  },
+  {
+   "va": "0x14247A5C2",
+   "func": "0x142479F40",
+   "interface": "ID3D12Device11",
+   "slot": 55,
+   "offset": "0x1B8",
+   "method": "CreateDerivedGraphicsPipelineStateX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x14247ABD8",
+   "func": "0x14247AB10",
+   "interface": "ID3D12Device11",
+   "slot": 78,
+   "offset": "0x270",
+   "method": "SetFrameIntervalX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x14247ABFC",
+   "func": "0x14247AB10",
+   "interface": "ID3D12Device11",
+   "slot": 79,
+   "offset": "0x278",
+   "method": "ScheduleFrameEventX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x14247FE66",
+   "func": "0x14247FD30",
+   "interface": "ID3D12Device11",
+   "slot": 62,
+   "offset": "0x1F0",
+   "method": "CreateComputePipelineStateX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1424800D5",
+   "func": "0x142480050",
+   "interface": "ID3D12Device11",
+   "slot": 67,
+   "offset": "0x218",
+   "method": "DeserializeComputePipelineStateX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1424813EF",
+   "func": "0x1424801B0",
+   "interface": "ID3D12Device11",
+   "slot": 101,
+   "offset": "0x328",
+   "method": "CreateStateObject",
+   "declared_in": "ID3D12Device5",
+   "confidence": "high",
+   "evidence": "global 0x1475DF018 (copy at 0x1424785FE)"
+  },
+  {
+   "va": "0x142481B2B",
+   "func": "0x142481AA0",
+   "interface": "ID3D12Device11",
+   "slot": 39,
+   "offset": "0x138",
+   "method": "CreateQueryHeap",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142481BCE",
+   "func": "0x142481AA0",
+   "interface": "ID3D12Device11",
+   "slot": 27,
+   "offset": "0xD8",
+   "method": "CreateCommittedResource",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142481CD3",
+   "func": "0x142481CA0",
+   "interface": "ID3D12Device11",
+   "slot": 0,
+   "offset": "0x0",
+   "method": "QueryInterface",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142482405",
+   "func": "0x142481E90",
+   "interface": "ID3D12Device11",
+   "slot": 80,
+   "offset": "0x280",
+   "method": "WaitFrameEventX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142482448",
+   "func": "0x142481E90",
+   "interface": "ID3D12Device11",
+   "slot": 80,
+   "offset": "0x280",
+   "method": "WaitFrameEventX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x142482710",
+   "func": "0x1424826A0",
+   "interface": "ID3D12Device11",
+   "slot": 81,
+   "offset": "0x288",
+   "method": "GetFrameStatisticsX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1424841A6",
+   "func": "0x142484180",
+   "interface": "ID3D12CommandQueue",
+   "slot": 18,
+   "offset": "0x90",
+   "method": "GetTimestampFrequency",
+   "declared_in": "ID3D12CommandQueue",
+   "confidence": "high",
+   "evidence": "global 0x148759FF8 (CreateCommandQueue out-param at 0x14247878A)"
+  },
+  {
+   "va": "0x142484637",
+   "func": "0x1424845B0",
+   "interface": "ID3D12Device11",
+   "slot": 80,
+   "offset": "0x280",
+   "method": "WaitFrameEventX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x14248B68A",
+   "func": "0x14248B570",
+   "interface": "ID3D12CommandQueue",
+   "slot": 32,
+   "offset": "0x100",
+   "method": "PresentX",
+   "declared_in": "ID3D12CommandQueue",
+   "confidence": "high",
+   "evidence": "global 0x148759FF8 (CreateCommandQueue out-param at 0x14247878A)"
+  },
+  {
+   "va": "0x14248B822",
+   "func": "0x14248B570",
+   "interface": "ID3D12CommandSignature",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x1475E75D8 (CreateCommandSignature out-param at 0x14247954E)"
+  },
+  {
+   "va": "0x14248B82F",
+   "func": "0x14248B570",
+   "interface": "ID3D12CommandSignature",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x1475E75E0 (CreateCommandSignature out-param at 0x14247958A)"
+  },
+  {
+   "va": "0x14248B83C",
+   "func": "0x14248B570",
+   "interface": "ID3D12CommandSignature",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x1475E75E8 (CreateCommandSignature out-param at 0x1424795C6)"
+  },
+  {
+   "va": "0x14248B849",
+   "func": "0x14248B570",
+   "interface": "ID3D12CommandSignature",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x1475E75F0 (CreateCommandSignature out-param at 0x142479605)"
+  },
+  {
+   "va": "0x14248B856",
+   "func": "0x14248B570",
+   "interface": "ID3D12CommandSignature",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x1475E75F8 (CreateCommandSignature out-param at 0x142479646)"
+  },
+  {
+   "va": "0x14248BC9A",
+   "func": "0x14248B570",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x1475E7300 (copy at 0x142478C0E)"
+  },
+  {
+   "va": "0x14248BCC4",
+   "func": "0x14248B570",
+   "interface": "ID3D12CommandQueue",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x148759FF8 (CreateCommandQueue out-param at 0x14247878A)"
+  },
+  {
+   "va": "0x14248BCD1",
+   "func": "0x14248B570",
+   "interface": "ID3D12CommandQueue",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x1475E7038 (CreateCommandQueueX out-param at 0x142478813)"
+  },
+  {
+   "va": "0x14248BCDE",
+   "func": "0x14248B570",
+   "interface": "ID3D12CommandQueue",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x1475E7040 (CreateCommandQueueX out-param at 0x142478853)"
+  },
+  {
+   "va": "0x14248BCEB",
+   "func": "0x14248B570",
+   "interface": "ID3D12CommandQueue",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x1475E7048 (CreateCommandQueueX out-param at 0x142478893)"
+  },
+  {
+   "va": "0x14248BCF8",
+   "func": "0x14248B570",
+   "interface": "ID3D12CommandQueue",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x1475E7050 (CreateCommandQueueX out-param at 0x1424788D3)"
+  },
+  {
+   "va": "0x14248BE42",
+   "func": "0x14248B570",
+   "interface": "ID3D12Device11",
+   "slot": 2,
+   "offset": "0x10",
+   "method": "Release",
+   "declared_in": "IGraphicsUnknown",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x14248C33B",
+   "func": "0x14248C2A0",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 25,
+   "offset": "0xC8",
+   "method": "SetPipelineState",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x14248C32B"
+  },
+  {
+   "va": "0x14248C373",
+   "func": "0x14248C2A0",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 33,
+   "offset": "0x108",
+   "method": "SetComputeRootSignature",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x14248C32B"
+  },
+  {
+   "va": "0x14248C465",
+   "func": "0x14248C2A0",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 35,
+   "offset": "0x118",
+   "method": "SetComputeRootDescriptorTable",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x14248C430"
+  },
+  {
+   "va": "0x14248C528",
+   "func": "0x14248C2A0",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 43,
+   "offset": "0x158",
+   "method": "SetComputeRootShaderResourceView",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x14248C4F4"
+  },
+  {
+   "va": "0x14248C5A6",
+   "func": "0x14248C2A0",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 45,
+   "offset": "0x168",
+   "method": "SetComputeRootUnorderedAccessView",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x14248C572"
+  },
+  {
+   "va": "0x14248C600",
+   "func": "0x14248C2A0",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 39,
+   "offset": "0x138",
+   "method": "SetComputeRoot32BitConstants",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x14248C5EC"
+  },
+  {
+   "va": "0x14248C72E",
+   "func": "0x14248C6B0",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 25,
+   "offset": "0xC8",
+   "method": "SetPipelineState",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x14248C71E"
+  },
+  {
+   "va": "0x14248C74A",
+   "func": "0x14248C6B0",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 33,
+   "offset": "0x108",
+   "method": "SetComputeRootSignature",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x14248C71E"
+  },
+  {
+   "va": "0x14248C825",
+   "func": "0x14248C6B0",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 35,
+   "offset": "0x118",
+   "method": "SetComputeRootDescriptorTable",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x14248C7F0"
+  },
+  {
+   "va": "0x14248C8E5",
+   "func": "0x14248C6B0",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 43,
+   "offset": "0x158",
+   "method": "SetComputeRootShaderResourceView",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x14248C8B1"
+  },
+  {
+   "va": "0x14248C960",
+   "func": "0x14248C6B0",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 45,
+   "offset": "0x168",
+   "method": "SetComputeRootUnorderedAccessView",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x14248C92C"
+  },
+  {
+   "va": "0x14248C9B7",
+   "func": "0x14248C6B0",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 39,
+   "offset": "0x138",
+   "method": "SetComputeRoot32BitConstants",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [rdi+m_pLimit_Api] at 0x14248C9A3"
+  },
+  {
+   "va": "0x14248CF8C",
+   "func": "0x14248CE00",
+   "interface": "ID3D12GraphicsCommandList6",
+   "slot": 13,
+   "offset": "0x68",
+   "method": "DrawIndexedInstanced",
+   "declared_in": "ID3D12GraphicsCommandList",
+   "confidence": "medium",
+   "evidence": "put-buffer guard [r14+m_pLimit_Draw] at 0x14248CF6C"
+  },
+  {
+   "va": "0x14248D847",
+   "func": "0x14248D810",
+   "interface": "ID3D12CommandQueue",
+   "slot": 32,
+   "offset": "0x100",
+   "method": "PresentX",
+   "declared_in": "ID3D12CommandQueue",
+   "confidence": "high",
+   "evidence": "global 0x148759FF8 (CreateCommandQueue out-param at 0x14247878A)"
+  },
+  {
+   "va": "0x14249009F",
+   "func": "0x142490080",
+   "interface": "ID3D12CommandQueue",
+   "slot": 23,
+   "offset": "0xB8",
+   "method": "SuspendX",
+   "declared_in": "ID3D12CommandQueue",
+   "confidence": "high",
+   "evidence": "global 0x148759FF8 (CreateCommandQueue out-param at 0x14247878A)"
+  },
+  {
+   "va": "0x1424900B4",
+   "func": "0x142490080",
+   "interface": "ID3D12CommandQueue",
+   "slot": 24,
+   "offset": "0xC0",
+   "method": "ResumeX",
+   "declared_in": "ID3D12CommandQueue",
+   "confidence": "high",
+   "evidence": "global 0x148759FF8 (CreateCommandQueue out-param at 0x14247878A)"
+  },
+  {
+   "va": "0x1424900E3",
+   "func": "0x142490080",
+   "interface": "ID3D12Device11",
+   "slot": 79,
+   "offset": "0x278",
+   "method": "ScheduleFrameEventX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x144D9DE00",
+   "func": "0x144D9DCE0",
+   "interface": "ID3D12Device11",
+   "slot": 70,
+   "offset": "0x230",
+   "method": "CreatePlacedRawShaderResourceViewX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x144D9F363",
+   "func": "0x144D9F200",
+   "interface": "ID3D12Device11",
+   "slot": 70,
+   "offset": "0x230",
+   "method": "CreatePlacedRawShaderResourceViewX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x144E31CC5",
+   "func": "0x144E31BB0",
+   "interface": "ID3D12Device11",
+   "slot": 70,
+   "offset": "0x230",
+   "method": "CreatePlacedRawShaderResourceViewX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x144E3261E",
+   "func": "0x144E32500",
+   "interface": "ID3D12Device11",
+   "slot": 70,
+   "offset": "0x230",
+   "method": "CreatePlacedRawShaderResourceViewX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x144ECC81B",
+   "func": "0x144ECC800",
+   "interface": "ID3D12Device11",
+   "slot": 70,
+   "offset": "0x230",
+   "method": "CreatePlacedRawShaderResourceViewX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x144ECC87E",
+   "func": "0x144ECC830",
+   "interface": "ID3D12Device11",
+   "slot": 24,
+   "offset": "0xC0",
+   "method": "CopyDescriptorsSimple",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x144EECC73",
+   "func": "0x144EECB40",
+   "interface": "ID3D12Device11",
+   "slot": 70,
+   "offset": "0x230",
+   "method": "CreatePlacedRawShaderResourceViewX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x14511F261",
+   "func": "0x14511F160",
+   "interface": "ID3D12Device11",
+   "slot": 71,
+   "offset": "0x238",
+   "method": "CreatePlacedRawUnorderedAccessViewX",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x1456F802B",
+   "func": "0x1456F7FC0",
+   "interface": "ID3D12Device11",
+   "slot": 133,
+   "offset": "0x428",
+   "method": "CreatePlacedResourceX1",
+   "declared_in": "ID3D12Device11",
+   "confidence": "high",
+   "evidence": "global 0x1475DF048 (D3D12XboxCreateDevice out-param)"
+  },
+  {
+   "va": "0x145C5FF2F",
+   "func": "0x145C5FF00",
+   "interface": "ID3D12Device11",
+   "slot": 15,
+   "offset": "0x78",
+   "method": "GetDescriptorHandleIncrementSize",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  },
+  {
+   "va": "0x145CABB18",
+   "func": "0x145CABB00",
+   "interface": "ID3D12Device11",
+   "slot": 15,
+   "offset": "0x78",
+   "method": "GetDescriptorHandleIncrementSize",
+   "declared_in": "ID3D12Device",
+   "confidence": "high",
+   "evidence": "global 0x148759D00 (copy at 0x142478621)"
+  }
+ ],
+ "object_field_access": [
+  {
+   "interface": "ID3D12Device11",
+   "offset": "0x18",
+   "access": "read",
+   "count": 11,
+   "first_vas": [
+    "0x14006DDF5",
+    "0x14247924F",
+    "0x144D9F5DC",
+    "0x144DA8EFD",
+    "0x144E31CEA",
+    "0x144E6D12D",
+    "0x144EECD63",
+    "0x144FD2B7E"
+   ]
+  },
+  {
+   "interface": "ID3D12GraphicsCommandList6",
+   "offset": "0x18",
+   "access": "read",
+   "count": 3,
+   "first_vas": [
+    "0x140032978",
+    "0x14248C5E1",
+    "0x14248C998"
+   ]
+  },
+  {
+   "interface": "ID3D12GraphicsCommandList6",
+   "offset": "0x18",
+   "access": "write",
+   "count": 18,
+   "first_vas": [
+    "0x1400325AE",
+    "0x140032890",
+    "0x14003298F",
+    "0x140033BFD",
+    "0x140033C51",
+    "0x140056B78",
+    "0x1400BFFB2",
+    "0x14013E44E"
+   ]
+  },
+  {
+   "interface": "ID3D12GraphicsCommandList6",
+   "offset": "0x30",
+   "access": "read",
+   "count": 1,
+   "first_vas": [
+    "0x14003297C"
+   ]
+  },
+  {
+   "interface": "ID3D12GraphicsCommandList6",
+   "offset": "0x140",
+   "access": "read",
+   "count": 6,
+   "first_vas": [
+    "0x140056B49",
+    "0x1400BFF29",
+    "0x1400BFF81",
+    "0x14013E41F",
+    "0x1402748FF",
+    "0x14248CFB4"
+   ]
+  },
+  {
+   "interface": "ID3D12GraphicsCommandList6",
+   "offset": "0x140",
+   "access": "write",
+   "count": 22,
+   "first_vas": [
+    "0x140032251",
+    "0x1400322A6",
+    "0x140032348",
+    "0x1400323D1",
+    "0x140032493",
+    "0x140033C01",
+    "0x140033C55",
+    "0x140056B7C"
+   ]
+  },
+  {
+   "interface": "ID3D12GraphicsCommandList6",
+   "offset": "0x141",
+   "access": "read",
+   "count": 2,
+   "first_vas": [
+    "0x140056B57",
+    "0x14013E42D"
+   ]
+  },
+  {
+   "interface": "ID3D12GraphicsCommandList6",
+   "offset": "0x141",
+   "access": "write",
+   "count": 3,
+   "first_vas": [
+    "0x140033C11",
+    "0x14248C650",
+    "0x14248CA04"
+   ]
+  },
+  {
+   "interface": "ID3D12GraphicsCommandList6",
+   "offset": "0x142",
+   "access": "read",
+   "count": 4,
+   "first_vas": [
+    "0x1400BFF18",
+    "0x1400BFF7B",
+    "0x1402748ED",
+    "0x14248CFA2"
+   ]
+  },
+  {
+   "interface": "ID3D12GraphicsCommandList6",
+   "offset": "0x142",
+   "access": "write",
+   "count": 1,
+   "first_vas": [
+    "0x1400BFFBE"
+   ]
+  },
+  {
+   "interface": "ID3D12GraphicsCommandList6",
+   "offset": "0x143",
+   "access": "read",
+   "count": 6,
+   "first_vas": [
+    "0x140056B42",
+    "0x1400BFF1F",
+    "0x1400BFF8C",
+    "0x14013E418",
+    "0x1402748F5",
+    "0x14248CFAA"
+   ]
+  }
+ ],
+ "inline_packets": {
+  "DRAW_INDEXED_INSTANCED": {
+   "value": "0x4004C200",
+   "count": 3,
+   "guard_fields": {
+    "m_pLimit_Draw": 3
+   },
+   "first_vas": [
+    "0x1400BFF38",
+    "0x14027490D",
+    "0x14248CFC3"
+   ]
+  },
+  "DRAW_INSTANCED": {
+   "value": "0x4003C300",
+   "count": 1,
+   "guard_fields": {
+    "m_pLimit_Draw": 1
+   },
+   "first_vas": [
+    "0x1400BFF87"
+   ]
+  },
+  "DISPATCH": {
+   "value": "0x4002C400",
+   "count": 2,
+   "guard_fields": {
+    "m_pLimit_Draw": 2
+   },
+   "first_vas": [
+    "0x140056B50",
+    "0x14013E426"
+   ]
+  },
+  "SET_PRIMITIVE_TOPOLOGY": {
+   "value": "0xC000B600",
+   "count": 1,
+   "guard_fields": {
+    "m_pLimit_Api": 1
+   },
+   "first_vas": [
+    "0x140032596"
+   ]
+  },
+  "SET_INDEX_BUFFER": {
+   "value": "0x4001B700",
+   "count": 1,
+   "guard_fields": {
+    "m_pLimit_Api": 1
+   },
+   "first_vas": [
+    "0x140032880"
+   ]
+  },
+  "SET_STENCIL_REF": {
+   "value": "0xC000B800",
+   "count": 1,
+   "guard_fields": {
+    "m_pLimit_Api": 1
+   },
+   "first_vas": [
+    "0x140032982"
+   ]
+  },
+  "SET_VERTEX_BUFFERS": {
+   "value": "0x3FFFC600",
+   "count": 1,
+   "guard_fields": {
+    "unguarded/unknown": 1
+   },
+   "first_vas": [
+    "0x140033C23"
+   ]
+  },
+  "DRAW_INSTANCED_NO_SHMEM": {
+   "value": "0x4003E600",
+   "count": 1,
+   "guard_fields": {
+    "m_pLimit_Draw": 1
+   },
+   "first_vas": [
+    "0x1400BFF92"
+   ]
+  },
+  "DRAW_INDEXED_INSTANCED_NO_SHMEM": {
+   "value": "0x4004E700",
+   "count": 3,
+   "guard_fields": {
+    "m_pLimit_Draw": 3
+   },
+   "first_vas": [
+    "0x1400BFF33",
+    "0x140274908",
+    "0x14248CFBE"
+   ]
+  }
+ },
+ "inline_other": {
+  "compute_root_header_reads": {
+   "what": "indexed loads of m_ComputeRootPacketHeader[] (inline SetComputeRoot*)",
+   "count": 10,
+   "guard_fields": {
+    "unattributed": 14,
+    "m_pLimit_Api": 10
+   },
+   "first_vas": [
+    "0x14248C436",
+    "0x14248C49C",
+    "0x14248C4FC",
+    "0x14248C57A",
+    "0x14248C65B",
+    "0x14248C7F6",
+    "0x14248C85C",
+    "0x14248C8B9"
+   ]
+  },
+  "graphics_root_header_reads": {
+   "what": "indexed loads of m_GraphicsRootPacketHeader[] (inline SetGraphicsRoot*)",
+   "count": 5,
+   "guard_fields": {
+    "m_pLimit_Api": 5,
+    "unattributed": 14
+   },
+   "first_vas": [
+    "0x140032242",
+    "0x140032297",
+    "0x140032339",
+    "0x1400323C2",
+    "0x140032484"
+   ]
+  },
+  "inline_cbv_descriptor_writes": {
+   "what": "movabs of D3D12XBOX_DESCRIPTOR_CONSTANT_BUFFER_VIEW_NATIVE_FORMAT",
+   "count": 6,
+   "first_vas": [
+    "0x14006DE31",
+    "0x14247925F",
+    "0x144D9F5F6",
+    "0x144DA8F16",
+    "0x144E6D146",
+    "0x144EECD7D"
+   ]
+  },
+  "put_buffer_guards": {
+   "what": "mov p,[list+18h] (m_pCurrent); cmp p,[list+m_pLimit_*] pairs = inline command-list API sites",
+   "interface": "ID3D12GraphicsCommandList6",
+   "count": 29,
+   "by_field": {
+    "m_pLimit_Api": 23,
+    "m_pLimit_Draw": 6
+   },
+   "first_vas": [
+    "0x1400321F0",
+    "0x14003222E",
+    "0x140032315",
+    "0x1400323BA",
+    "0x140032455",
+    "0x14003258E",
+    "0x1400327A6",
+    "0x14003287A"
+   ]
+  }
+ }
+}

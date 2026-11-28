@@ -1,0 +1,195 @@
+#pragma once
+
+// Shadow images for textures and render targets in guest memory.
+
+#include "platform/host_write_tracker.hpp"
+#include "xbox/d3d12/texture_layout.hpp"
+#include "xbox/d3d12/vk_backend.hpp"
+
+#include <array>
+#include <atomic>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <vector>
+
+namespace ame::xbox::d3d12
+{
+    struct VkImageDesc
+    {
+        uint64_t va{0};
+        VkImageType type{VK_IMAGE_TYPE_2D};
+        VkFormat format{VK_FORMAT_UNDEFINED};
+        uint32_t width{1};
+        uint32_t height{1};
+        uint32_t depth{1};
+        uint32_t layers{1};
+        uint32_t mips{1};
+        VkSampleCountFlagBits samples{VK_SAMPLE_COUNT_1_BIT};
+        uint32_t texel_bytes{4}; // per texel or per block, for the guest-memory upload
+        bool block_compressed{false};
+        const TextureLayout* layout{nullptr}; // console layout of the guest memory (xg_xs), when known
+        uint32_t tsharp_sw_mode{0};            // SW_MODE of the T# the image was first viewed through
+        uint32_t resource_format{0};           // DXGI format and layout of the resource desc (logs)
+        uint32_t resource_layout{0};
+    };
+
+    struct VkGuestImage
+    {
+        VkImageDesc desc{};
+        VkImage image{VK_NULL_HANDLE};
+        VkDeviceMemory memory{VK_NULL_HANDLE};
+        VkDeviceSize memory_bytes{0};
+        uint64_t memory_address{0}; // device address of `memory` (VkBackend::recordsImageAddresses only)
+        VkImageAspectFlags aspects{VK_IMAGE_ASPECT_COLOR_BIT};
+        VkImageUsageFlags usage{0};
+        bool layout_ready{false}; // in VK_IMAGE_LAYOUT_GENERAL, where every image stays
+        bool loaded{false};       // guest memory copied in, or the GPU produced the contents
+        bool gpu_written{false};  // rendered or stored to: the shadow is newer than guest memory
+        // CPU-written contents, so that textures the title rewrites (video frames, streamed mips, UI atlases) are
+        // uploaded again: the bytes uploaded and either a page write watch over them and their aliases, checked on
+        // the first use in each ExecuteCommandLists, or where that is unavailable a fingerprint, checked on the first
+        // use in each frame.
+        uint64_t upload_bytes{0};
+        platform::WriteTracker::WatchId watch{0};
+        bool watch_stale{false}; // the pages behind the range were remapped: upload and watch the new ones
+        uint64_t fingerprint{0};
+        uint64_t checked_frame{0};
+        uint64_t checked_submission{0};
+
+        struct ViewKey
+        {
+            VkImageViewType type;
+            VkFormat format;
+            VkImageAspectFlags aspects;
+            VkComponentMapping components;
+            uint32_t mip, mips, layer, layers;
+            bool operator<(const ViewKey& o) const noexcept;
+        };
+        std::map<ViewKey, VkImageView> views{};
+    };
+
+    class VkImageCache
+    {
+      public:
+        explicit VkImageCache(VkBackend& vk) : vk_(vk) {}
+        ~VkImageCache();
+
+        VkImageCache(const VkImageCache&) = delete;
+        VkImageCache& operator=(const VkImageCache&) = delete;
+
+        // The image at desc.va with the same extent and texel size, created when there is none (an existing image
+        // that is too small or of another size class is replaced). Null when Vulkan cannot create it.
+        VkGuestImage* acquire(const VkImageDesc& desc);
+        // An existing image at `va` (any format) whose level-0 extent is width x height; null when none.
+        VkGuestImage* find(uint64_t va, uint32_t width, uint32_t height);
+
+        VkImageView view(VkGuestImage& img, VkImageViewType type, VkFormat format, VkImageAspectFlags aspects,
+                         VkComponentMapping components, uint32_t mip, uint32_t mips, uint32_t layer, uint32_t layers);
+
+        // Records what `img` needs before use in `cb`: the one-time transition to GENERAL and, when `load` is set
+        // and the GPU has not produced the contents, the upload of its guest memory. LINEAR levels are copied as
+        // rows; tiled levels are detiled by detile.comp into a staging buffer. Must be outside a render pass; binds
+        // a compute shader and push constants, so callers rebind theirs afterwards.
+        void prepare(VkCommandBuffer cb, VkGuestImage& img, bool load,
+                     std::vector<std::function<void()>>* after_submission = nullptr);
+        bool needsPrepare(VkGuestImage& img, bool load) noexcept;
+        // PresentX: fingerprinted images are compared with guest memory again on their next use.
+        void nextFrame() noexcept;
+        // ExecuteCommandLists: watched images are checked again on their next use.
+        void nextSubmission() noexcept { submission_.fetch_add(1, std::memory_order_relaxed); }
+        // The other host addresses that show a guest range (xmem's physical page views), watched along with it.
+        using AliasSource = std::function<void(uint64_t va, uint64_t size, std::vector<platform::WriteRange>& out)>;
+        void setAliasSource(AliasSource source) { alias_source_ = std::move(source); }
+        // xmem remapped [va, va + size): images there watch pages that no longer back them. Any thread, no lock.
+        void mappingChanged(uint64_t va, uint64_t size);
+        // Since the last call: uploads after CPU writes, guest bytes hashed for fingerprints, write watch checks.
+        struct WriteStats
+        {
+            uint64_t reuploads{0};
+            uint64_t hashed_bytes{0};
+            uint64_t watch_checks{0};
+        };
+        WriteStats takeWriteStats() noexcept;
+        // Uploads done by the detile pass since startup (levels) and levels left as rows because their swizzle
+        // pattern is unknown.
+        uint64_t detiledLevels() const noexcept { return detiled_levels_.load(std::memory_order_relaxed); }
+        uint64_t undetiledLevels() const noexcept { return undetiled_levels_.load(std::memory_order_relaxed); }
+
+        // Images overlapping [va, va + size) are dropped (resource destroyed or memory remapped); their Vulkan
+        // objects go once the work submitted so far completes.
+        void forget(uint64_t va, uint64_t size);
+
+        // A sampler per distinct key (the S# words), created from `info` on first use.
+        VkSampler sampler(const std::array<uint32_t, 4>& key, const VkSamplerCreateInfo& info);
+
+        std::mutex& mutex() noexcept { return mutex_; }
+        // Frame dumps read images without the lock; while pinned, retired images are not destroyed.
+        void pin() noexcept { pins_.fetch_add(1, std::memory_order_acq_rel); }
+        void unpin() noexcept { pins_.fetch_sub(1, std::memory_order_acq_rel); }
+        // Every live image, by VA (requires mutex()).
+        void eachImage(const std::function<void(VkGuestImage&)>& fn)
+        {
+            for (auto& [va, img] : images_)
+            {
+                fn(*img);
+            }
+        }
+
+      private:
+        struct StagingBuffer
+        {
+            VkBuffer buffer{VK_NULL_HANDLE};
+            VkDeviceMemory memory{VK_NULL_HANDLE};
+            VkDeviceSize size{0};
+            VkDeviceAddress address{0};
+        };
+
+        void destroy(VkGuestImage& img) noexcept;
+        void reapLocked();
+        // Marks a loaded, CPU-written image for upload when its guest memory changed since (once per frame).
+        void checkGuestWrites(VkGuestImage& img) noexcept;
+        // Watches the pages of an uploaded range, or fingerprints it when they cannot be watched (`watchable` false:
+        // the GPU's own use of the import would read as writes).
+        void trackGuestWrites(VkGuestImage& img, bool watchable);
+        void applyMappingChangesLocked();
+        bool detileReady();
+        std::optional<StagingBuffer> acquireStaging(VkDeviceSize size);
+        void releaseStaging(const StagingBuffer& s);
+        void destroyStaging(const StagingBuffer& s) noexcept;
+
+        VkBackend& vk_;
+        std::mutex mutex_{};
+        std::multimap<uint64_t, std::unique_ptr<VkGuestImage>> images_{}; // by VA
+        struct Retired
+        {
+            std::vector<std::unique_ptr<VkGuestImage>> images{};
+            std::vector<uint64_t> marks{};
+        };
+        std::vector<Retired> retired_{};
+        std::map<std::array<uint32_t, 4>, VkSampler> samplers_{};
+
+        // The detile pass: one compute shader object, its push-constant layout, and a pool of device-local staging
+        // buffers (each in use until the submission that filled it completes).
+        bool detile_tried_{false};
+        VkShaderEXT detile_shader_{VK_NULL_HANDLE};
+        VkPipelineLayout detile_layout_{VK_NULL_HANDLE};
+        std::mutex staging_mutex_{};
+        std::vector<StagingBuffer> staging_free_{};
+        VkDeviceSize staging_free_bytes_{0};
+        std::atomic<uint64_t> detiled_levels_{0};
+        std::atomic<uint64_t> undetiled_levels_{0};
+        std::atomic<int> pins_{0};
+        std::atomic<uint64_t> frame_{1};
+        std::atomic<uint64_t> submission_{1};
+        std::atomic<uint64_t> reuploads_{0};
+        std::atomic<uint64_t> hashed_bytes_{0};
+        std::atomic<uint64_t> watch_checks_{0};
+        AliasSource alias_source_{};
+        uint64_t max_upload_bytes_{0};
+        std::mutex changes_mutex_{};
+        std::vector<platform::WriteRange> mapping_changes_{};
+        std::atomic<bool> mapping_changes_pending_{false};
+    };
+} // namespace ame::xbox::d3d12

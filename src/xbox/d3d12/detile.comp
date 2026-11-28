@@ -1,0 +1,107 @@
+#version 460
+// Detiles one mip level (all its depth or array slices) of a console texture from guest memory into linear rows:
+// the GPU side of texture_layout::element_offset (texture_layout.cpp), which documents the addressing. Compiled to
+// detile.spv by tools/shaders/compile_spirv.py; the push constants are vk_images.cpp's detile_params.
+//
+// One invocation writes one output dword: one element of 4 bytes or more (as 1-4 dwords), or 4 / bpe elements
+// of 1 or 2 bytes from consecutive columns.
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer src_word { uint v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer dst_word { uint v; };
+
+layout(push_constant, std430) uniform detile_params
+{
+    uint64_t src;          // guest memory of this level (for mip-tail levels the tail block), array slice 0
+    uint64_t dst;          // linear rows of this level, array slice 0
+    uint src_slice_bytes;  // array slice stride in guest memory; for volumes the stride of block-deep z slabs
+    uint dst_row_bytes;
+    uint dst_depth_bytes;  // one depth slice of the output
+    uint dst_slice_bytes;  // one array slice of the output
+    uint width;            // elements (BC blocks)
+    uint height;
+    uint depth;            // depth slices per array slice (1 for arrays)
+    uint layers;
+    uint pitch_blocks;     // swizzle blocks per row
+    uint origin;           // the level's texels inside the tail block: x | y << 11 | z << 22
+    uint shape;            // log2 of: bytes per element | block bytes << 4 | block x << 9 | y << 14 | z << 19
+    uint offsets[24];      // in-block byte offset each coordinate bit toggles, two 16-bit values per word: 16 x
+                           // bits, 16 y bits, 16 z bits (swizzle_pattern)
+} p;
+
+uint field(uint shift, uint width)
+{
+    return (p.shape >> shift) & ((1u << width) - 1u);
+}
+
+uint in_block(uint x, uint y, uint z)
+{
+    uint off = 0;
+    for (uint w = 0; w < 8; ++w)
+    {
+        const uint b = 2 * w;
+        const uvec3 lo = (uvec3(x, y, z) >> b) & 1u;
+        const uvec3 hi = (uvec3(x, y, z) >> (b + 1)) & 1u;
+        const uvec3 pair = uvec3(p.offsets[w], p.offsets[8 + w], p.offsets[16 + w]);
+        const uvec3 v = (lo * (pair & 0xFFFFu)) ^ (hi * (pair >> 16));
+        off ^= v.x ^ v.y ^ v.z;
+    }
+    return off;
+}
+
+uint64_t src_address(uint x, uint y, uint z, uint layer)
+{
+    x += p.origin & 0x7FFu;
+    y += (p.origin >> 11) & 0x7FFu;
+    z += p.origin >> 22;
+    const uint block = (y >> field(14, 5)) * p.pitch_blocks + (x >> field(9, 5));
+    return p.src + uint64_t(layer + (z >> field(19, 5))) * p.src_slice_bytes + (uint64_t(block) << field(4, 5)) +
+           in_block(x, y, z);
+}
+
+void main()
+{
+    const uvec3 g = gl_GlobalInvocationID;
+    const uint layer = g.z / p.depth;
+    const uint z = g.z - layer * p.depth;
+    if (g.y >= p.height || layer >= p.layers)
+    {
+        return;
+    }
+    const uint bpe_log2 = field(0, 4);
+    const uint64_t row = p.dst + uint64_t(layer) * p.dst_slice_bytes + uint64_t(z) * p.dst_depth_bytes +
+                         uint64_t(g.y) * p.dst_row_bytes;
+    if (bpe_log2 >= 2)
+    {
+        if (g.x >= p.width)
+        {
+            return;
+        }
+        const uint64_t s = src_address(g.x, g.y, z, layer);
+        const uint64_t d = row + (uint64_t(g.x) << bpe_log2);
+        for (uint k = 0; k < (1u << (bpe_log2 - 2)); ++k)
+        {
+            dst_word(d + 4 * k).v = src_word(s + 4 * k).v;
+        }
+        return;
+    }
+    const uint per_word = 4u >> bpe_log2;
+    const uint x0 = g.x * per_word;
+    if (x0 >= p.width)
+    {
+        return;
+    }
+    const uint bits = 8u << bpe_log2;
+    uint value = 0;
+    for (uint k = 0; k < per_word && x0 + k < p.width; ++k)
+    {
+        const uint64_t s = src_address(x0 + k, g.y, z, layer);
+        const uint word = src_word(s & ~uint64_t(3)).v;
+        value |= bitfieldExtract(word, int(uint(s & 3) * 8u), int(bits)) << (k * bits);
+    }
+    dst_word(row + 4 * g.x).v = value;
+}

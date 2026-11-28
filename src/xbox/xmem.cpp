@@ -1,0 +1,1200 @@
+// xmem.dll: title memory, physical pages and aliasing.
+
+#include "xbox/hle_com.hpp"
+#include "xbox/hle_modules.hpp"
+
+#include "common/byte_writer.hpp"
+#include "common/mem_stats.hpp"
+#include "common/pe_image.hpp"
+
+#include "nt/memory_space.hpp"
+#include "platform/host_vm.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+namespace ame::xbox
+{
+    namespace
+    {
+        using BOOL = int32_t;
+
+        constexpr uint64_t kPhysicalPageSize = 64 * 1024;
+        constexpr uint64_t kFramesPerPage = kPhysicalPageSize / kPageSize;
+        constexpr uint64_t kChunkPages = 4096; // 256 MiB of host shared memory per chunk
+        constexpr uint64_t kMaxPages = 1ULL << 21; // titles pack page numbers as 21-bit (pfn >> 4)
+        constexpr uint64_t kTwoMiB = 2ULL * 1024 * 1024;
+        constexpr uint64_t kPagesPerCluster = kTwoMiB / kPhysicalPageSize;
+        constexpr uint64_t kXMem2MbClusters = 0x20000000; // XMEM_2MB_CLUSTERS
+
+        constexpr uint32_t kMemCommit = 0x00001000;
+        constexpr uint32_t kMemReserve = 0x00002000;
+        constexpr uint32_t kMemPhysical = 0x00400000;
+        constexpr uint32_t kMem2MbPages = 0x20000000;
+        constexpr uint32_t kMem64KPages = kMem2MbPages | kMemPhysical;
+        constexpr uint32_t kMemPrivate = 0x00020000;
+        constexpr uint32_t kMemMapped = 0x00040000;
+
+        constexpr uint64_t kXMemGraphics = 0x3;
+        constexpr uint64_t kXMemGraphics32BitAddress = 0x7;
+        constexpr uint64_t kXMemAddressBitsShift = 12; // XMEM_46BIT_ADDRESS (1) .. XMEM_40BIT_ADDRESS (7)
+        constexpr uint64_t kXAllocMemoryTypeShift = 29;  // XALLOC_ATTRIBUTES.MemoryType (4 bits)
+        constexpr uint64_t kXAllocAddress32Bit = 1ULL << 33;
+
+        // Where auto-assigned addresses go: graphics memory in [4 GiB, end of the GPU page tables), 32-bit graphics
+        // memory in [2 GiB, 4 GiB). Host mmap would place them near the top of the 47-bit space, and XboxBvhBuilder
+        // refuses acceleration structures above 40 bits.
+        constexpr uint64_t kFourGiB = 4ULL << 30;
+        constexpr uint64_t k32BitWindowStart = 2ULL << 30;
+        // D3D12ConfigureVirtualMemoryX's default: 5 x 4 MiB of page tables end the range at about 159.375 GiB.
+        constexpr uint64_t kDefaultGraphicsEnd = 163200ULL << 20;
+
+        struct AddressWindow
+        {
+            uint64_t lowest{0};
+            uint64_t highest{0}; // 0: anywhere
+        };
+
+        // XMEM_BASIC_INFORMATION (xmem.h)
+        struct XmemBasicInformation
+        {
+            uint64_t base_address;
+            uint64_t allocation_base;
+            uint32_t allocation_protect;
+            uint32_t pad0;
+            uint64_t region_size;
+            uint32_t state;
+            uint32_t protect;
+            uint32_t type;
+            uint32_t pad1;
+            uint64_t xmem_flags;
+            uint32_t tag_code;
+            char tag_fourcc[4];
+        };
+        static_assert(sizeof(XmemBasicInformation) == 64);
+        static_assert(offsetof(XmemBasicInformation, region_size) == 24);
+        static_assert(offsetof(XmemBasicInformation, xmem_flags) == 48);
+
+        // XMEM_WORKING_SET_STATISTICS (xmem.h)
+        struct XmemWorkingSetStatistics
+        {
+            uint64_t game_limit;
+            uint64_t game_used;
+            uint64_t tools_limit;
+            uint64_t tools_used;
+            uint32_t stack_used;
+            uint32_t game_allocated_physical_page_count;
+            uint64_t gpu_optimal_bandwidth_limit;
+            uint64_t gpu_optimal_bandwidth_used;
+            uint64_t tools_gpu_optimal_bandwidth_limit;
+            uint64_t tools_gpu_optimal_bandwidth_used;
+            uint32_t kernel_pool_used;
+            uint32_t kernel_pool_limit;
+            uint32_t direct_storage_used;
+            uint32_t frame_preserve_buffer_size;
+            uint64_t game_used_peak;
+            uint32_t gpu_page_table_size;
+            uint32_t cpu_page_table_size;
+            uint64_t reserved1[2];
+        };
+        static_assert(sizeof(XmemWorkingSetStatistics) == 120);
+        static_assert(offsetof(XmemWorkingSetStatistics, gpu_optimal_bandwidth_limit) == 40);
+        static_assert(offsetof(XmemWorkingSetStatistics, game_used_peak) == 88);
+
+        // XMEM_PHYSICAL_MEMORY_LAYOUT (xmem.h)
+        struct XmemPhysicalMemoryLayout
+        {
+            uint64_t lowest_page_number;
+            uint64_t lowest_page_number_gpu_optimal_bandwidth;
+        };
+        static_assert(sizeof(XmemPhysicalMemoryLayout) == 16);
+
+        using AllocRoutine = void*(AME_WINABI*)(size_t, uint64_t);
+        using FreeRoutine = void(AME_WINABI*)(void*, uint64_t);
+
+        struct PhysicalChunk
+        {
+            platform::VmSectionHandle handle{platform::kInvalidVmSection};
+            uint8_t* host_view{nullptr};
+        };
+
+        // Address ranges reserved for physical mappings (placeholders) and the protection their views get.
+        struct PlaceholderRegion
+        {
+            uint64_t size{};
+            uint32_t protect{};
+            uint64_t flags{};
+        };
+
+        struct DefaultBlock
+        {
+            size_t size{};
+            size_t alignment{};
+            bool vm{false};
+        };
+
+        struct XmemState
+        {
+            std::mutex mutex{};
+            std::vector<PhysicalChunk> chunks{};
+            std::vector<uint8_t> page_allocated{}; // indexed by page number (pfn / 16)
+            std::vector<uint32_t> free_pages{};
+            uint64_t next_page{1};
+            uint64_t allocated_pages{0};
+
+            std::map<uint64_t, PlaceholderRegion> placeholders{};
+            // Which physical page each mapped 64 KiB virtual page shows (by VA / 64 KiB). GPU page-table copies
+            // (CopyPageMappingsX) look up their source pages here.
+            std::unordered_map<uint64_t, uint64_t> mapped_pages{};
+            std::unordered_multimap<uint64_t, uint64_t> page_views{}; // physical page -> every VA page showing it
+            uint64_t null_page{0}; // backs NULL_PAGES ranges, allocated on first use
+            void (*page_release_hook)(uint64_t host){nullptr};
+            void (*mapping_change_hook)(uint64_t va, uint64_t size){nullptr};
+            std::unordered_map<uint64_t, uint64_t> virtual_flags{}; // XMemVirtualAlloc base -> XMem flags
+
+            std::unordered_map<void*, DefaultBlock> default_blocks{};
+            uint64_t default_bytes{0};
+            uint64_t peak_bytes{0};
+
+            std::once_flag hooks_once{};
+            AllocRoutine alloc_hook{nullptr};
+            FreeRoutine free_hook{nullptr};
+            bool hooks_overridden{false};
+
+            std::atomic<uint64_t> graphics_end{kDefaultGraphicsEnd};
+        };
+
+        XmemState& state()
+        {
+            static XmemState st{};
+            return st;
+        }
+
+        uint64_t usedBytesLocked(const XmemState& st)
+        {
+            return st.allocated_pages * kPhysicalPageSize + st.default_bytes;
+        }
+
+        void noteUsageLocked(XmemState& st)
+        {
+            st.peak_bytes = std::max(st.peak_bytes, usedBytesLocked(st));
+        }
+
+        platform::VmProt hostProt(uint32_t protect)
+        {
+            const uint32_t base = protect & 0xFF;
+            if (base == 0)
+            {
+                return platform::VmProt::read | platform::VmProt::write;
+            }
+            return nt::MemorySpace::ntToHostProt(base);
+        }
+
+        bool ensureChunkLocked(XmemState& st, uint64_t page)
+        {
+            const uint64_t chunk = page / kChunkPages;
+            while (st.chunks.size() <= chunk)
+            {
+                PhysicalChunk c{};
+                c.handle = platform::vmSectionCreate(kChunkPages * kPhysicalPageSize);
+                if (c.handle == platform::kInvalidVmSection)
+                {
+                    return false;
+                }
+                // A permanent host view lets DStorage and the GPU side reach pages whether or not they are mapped.
+                c.host_view = static_cast<uint8_t*>(platform::vmMapView(
+                    c.handle, 0, kChunkPages * kPhysicalPageSize, nullptr, platform::VmPlacement::anywhere,
+                    platform::VmProt::read | platform::VmProt::write));
+                if (!c.host_view)
+                {
+                    platform::vmSectionClose(c.handle);
+                    return false;
+                }
+                st.chunks.push_back(c);
+            }
+            if (st.page_allocated.size() <= page)
+            {
+                st.page_allocated.resize(std::max<size_t>(page + 1, st.page_allocated.size() * 2), 0);
+            }
+            return true;
+        }
+
+        // Page number for a frame number, if it names an allocated page.
+        bool pageOfFrameLocked(const XmemState& st, uint64_t pfn, uint64_t& page)
+        {
+            if (pfn == 0 || (pfn % kFramesPerPage) != 0)
+            {
+                return false;
+            }
+            page = pfn / kFramesPerPage;
+            return page < st.page_allocated.size() && st.page_allocated[page] != 0;
+        }
+
+        uint8_t* hostPageLocked(const XmemState& st, uint64_t page)
+        {
+            return st.chunks[page / kChunkPages].host_view + (page % kChunkPages) * kPhysicalPageSize;
+        }
+
+        uint32_t regionProtectLocked(const XmemState& st, uint64_t va)
+        {
+            auto it = st.placeholders.upper_bound(va);
+            if (it != st.placeholders.begin())
+            {
+                --it;
+                if (va < it->first + it->second.size)
+                {
+                    return it->second.protect;
+                }
+            }
+            return nt::kPageReadWrite;
+        }
+
+        bool placeholderCoversLocked(const XmemState& st, uint64_t va, uint64_t size)
+        {
+            auto it = st.placeholders.upper_bound(va);
+            if (it == st.placeholders.begin())
+            {
+                return false;
+            }
+            --it;
+            return va >= it->first && va + size <= it->first + it->second.size;
+        }
+
+        void unmapPageLocked(XmemState& st, uint64_t vpage)
+        {
+            auto it = st.mapped_pages.find(vpage);
+            if (it == st.mapped_pages.end())
+            {
+                return;
+            }
+            auto [first, last] = st.page_views.equal_range(it->second);
+            for (auto v = first; v != last; ++v)
+            {
+                if (v->second == vpage)
+                {
+                    st.page_views.erase(v);
+                    break;
+                }
+            }
+            st.mapped_pages.erase(it);
+        }
+
+        void forgetMappingsLocked(XmemState& st, uint64_t va, uint64_t count)
+        {
+            for (uint64_t i = 0; i < count; ++i)
+            {
+                unmapPageLocked(st, va / kPhysicalPageSize + i);
+            }
+        }
+
+        bool mapPagesLocked(XmemState& st, uint64_t va, size_t count, const uint64_t* pfns,
+                              std::optional<platform::VmProt> prot_override = std::nullopt)
+        {
+            const platform::VmProt prot = prot_override.value_or(hostProt(regionProtectLocked(st, va)));
+            size_t i = 0;
+            while (i < count)
+            {
+                uint64_t page = 0;
+                if (!pageOfFrameLocked(st, pfns[i], page))
+                {
+                    AME_LOG_WARN("xmem", "XMemMapPhysicalPages: frame 0x%llX is not an allocated page",
+                                 static_cast<unsigned long long>(pfns[i]));
+                    return false;
+                }
+                // Coalesce runs of consecutive pages in one chunk into a single host view.
+                size_t run = 1;
+                while (i + run < count)
+                {
+                    uint64_t next = 0;
+                    if (!pageOfFrameLocked(st, pfns[i + run], next) || next != page + run ||
+                        next / kChunkPages != page / kChunkPages)
+                    {
+                        break;
+                    }
+                    ++run;
+                }
+                const auto& chunk = st.chunks[page / kChunkPages];
+                void* at = reinterpret_cast<void*>(va + i * kPhysicalPageSize);
+                if (!platform::vmMapView(chunk.handle, (page % kChunkPages) * kPhysicalPageSize,
+                                           run * kPhysicalPageSize, at, platform::VmPlacement::replace, prot))
+                {
+                    return false;
+                }
+                for (size_t k = 0; k < run; ++k)
+                {
+                    const uint64_t vpage = va / kPhysicalPageSize + i + k;
+                    unmapPageLocked(st, vpage);
+                    st.mapped_pages.emplace(vpage, page + k);
+                    st.page_views.emplace(page + k, vpage);
+                }
+                i += run;
+            }
+            return true;
+        }
+
+        void bindTitleHooks(XmemState& st)
+        {
+            // The title exports XMEM_ALLOCATION_HOOKS as __XMemAllocationHooks__ (GTA 6 does); XMemAlloc/XMemFree
+            // route through it. Read lazily so the title's relocations have been applied.
+            std::call_once(st.hooks_once, [&] {
+                const uint64_t hooks = pe::findMappedExport(environment().title_image_base, "__XMemAllocationHooks__");
+                if (hooks == 0)
+                {
+                    return;
+                }
+                uint64_t alloc_fn = 0;
+                uint64_t free_fn = 0;
+                std::memcpy(&alloc_fn, reinterpret_cast<const void*>(hooks), 8);
+                std::memcpy(&free_fn, reinterpret_cast<const void*>(hooks + 8), 8);
+                std::lock_guard lock(st.mutex);
+                if (!st.hooks_overridden)
+                {
+                    st.alloc_hook = reinterpret_cast<AllocRoutine>(alloc_fn);
+                    st.free_hook = reinterpret_cast<FreeRoutine>(free_fn);
+                }
+                AME_LOG_INFO("xmem", "Bound title __XMemAllocationHooks__ (alloc=0x%llX free=0x%llX)",
+                             static_cast<unsigned long long>(alloc_fn), static_cast<unsigned long long>(free_fn));
+            });
+        }
+
+        AddressWindow graphicsWindow()
+        {
+            return {kFourGiB, state().graphics_end.load(std::memory_order_relaxed)};
+        }
+
+        // XMemVirtualAlloc: graphics memory in the graphics window, other memory below the address bits it asks for.
+        AddressWindow windowForXmemFlags(uint64_t xmem_flags)
+        {
+            if ((xmem_flags & kXMemGraphics32BitAddress) == kXMemGraphics32BitAddress)
+            {
+                return {k32BitWindowStart, kFourGiB};
+            }
+            if ((xmem_flags & kXMemGraphics) == kXMemGraphics)
+            {
+                return graphicsWindow();
+            }
+            if (const uint64_t limit = (xmem_flags >> kXMemAddressBitsShift) & 7; limit != 0)
+            {
+                return {kFourGiB, 1ULL << (47 - limit)};
+            }
+            return {};
+        }
+
+        void* reserveIn(size_t size, size_t alignment, const AddressWindow& window)
+        {
+            if (window.highest == 0)
+            {
+                return platform::vmReserveAligned(size, alignment);
+            }
+            void* ptr = platform::vmReserveAlignedIn(size, alignment, window.lowest, window.highest);
+            if (!ptr)
+            {
+                AME_LOG_WARN("xmem", "no 0x%llX-byte hole in [0x%llX, 0x%llX)", static_cast<unsigned long long>(size),
+                             static_cast<unsigned long long>(window.lowest),
+                             static_cast<unsigned long long>(window.highest));
+            }
+            return ptr;
+        }
+
+        void* reserveAlignedRegion(size_t size, size_t alignment, bool commit, uint32_t protect,
+                                     const AddressWindow& window)
+        {
+            const uint64_t aligned_size = alignUp(size, kPageSize);
+            const uint32_t alloc_type = nt::kMemReserve | (commit ? nt::kMemCommit : 0u);
+            nt::MemorySpace* mem = environment().memory;
+            if (mem)
+            {
+                // MemorySpace only aligns to the host page, so pick an aligned hole first and claim it exactly.
+                for (int attempt = 0; attempt < 8; ++attempt)
+                {
+                    void* probe = reserveIn(aligned_size, alignment, window);
+                    if (!probe)
+                    {
+                        return nullptr;
+                    }
+                    platform::vmRelease(probe, aligned_size);
+                    uint64_t base = reinterpret_cast<uint64_t>(probe);
+                    uint64_t region = aligned_size;
+                    if (mem->allocate(base, region, alloc_type, protect) == nt::kStatusSuccess)
+                    {
+                        return reinterpret_cast<void*>(base);
+                    }
+                }
+                return nullptr;
+            }
+            void* ptr = reserveIn(aligned_size, alignment, window);
+            if (ptr && commit && !platform::vmCommit(ptr, aligned_size, hostProt(protect)))
+            {
+                platform::vmRelease(ptr, aligned_size);
+                return nullptr;
+            }
+            return ptr;
+        }
+
+        // Outside xmem's lock, like the page release hook: GPU imports of the range show the old pages.
+        void notifyMappingChange(uint64_t va, uint64_t size)
+        {
+            auto& st = state();
+            void (*hook)(uint64_t, uint64_t) = nullptr;
+            {
+                std::lock_guard lock(st.mutex);
+                hook = st.mapping_change_hook;
+            }
+            if (hook)
+            {
+                hook(va, size);
+            }
+        }
+
+        void releaseCommitted(void* ptr, size_t size)
+        {
+            if (nt::MemorySpace* mem = environment().memory)
+            {
+                uint64_t base = reinterpret_cast<uint64_t>(ptr);
+                uint64_t region = 0;
+                (void)mem->free(base, region, nt::kMemRelease);
+                return;
+            }
+            platform::vmRelease(ptr, alignUp(size, kPageSize));
+        }
+
+        void* AME_WINABI hle_xmem_alloc_default(size_t size, uint64_t attributes)
+        {
+            const uint32_t alignment_log = static_cast<uint32_t>((attributes >> 24) & 0x1F);
+            const uint32_t page_size = static_cast<uint32_t>((attributes >> 14) & 0x3);
+            size_t alignment = alignment_log ? (size_t{1} << alignment_log) : 16;
+            if (page_size == 1)
+            {
+                alignment = std::max<size_t>(alignment, kPhysicalPageSize);
+            }
+            else if (page_size == 2)
+            {
+                alignment = std::max<size_t>(alignment, kTwoMiB);
+            }
+            const size_t actual = size ? size : 1;
+            // GPU-visible memory types come from the graphics address range, as on the console.
+            AddressWindow window{};
+            if (attributes & kXAllocAddress32Bit)
+            {
+                window = {k32BitWindowStart, kFourGiB};
+            }
+            else if (((attributes >> kXAllocMemoryTypeShift) & 0xF) != 0)
+            {
+                window = graphicsWindow();
+            }
+
+            DefaultBlock block{actual, alignment, false};
+            void* ptr = nullptr;
+            if (alignment >= kPageSize || actual >= kPhysicalPageSize || window.highest != 0)
+            {
+                block.vm = true;
+                block.alignment = std::max<size_t>(alignment, kPhysicalPageSize);
+                ptr = reserveAlignedRegion(actual, block.alignment, true, nt::kPageReadWrite, window);
+            }
+            else
+            {
+                ptr = ::operator new(actual, std::align_val_t{alignment}, std::nothrow);
+                if (ptr)
+                {
+                    std::memset(ptr, 0, actual);
+                }
+            }
+            if (!ptr)
+            {
+                return nullptr;
+            }
+            auto& st = state();
+            std::lock_guard lock(st.mutex);
+            st.default_blocks[ptr] = block;
+            st.default_bytes += actual;
+            mem_stats::add(mem_stats::Category::xmem_default, static_cast<int64_t>(actual));
+            noteUsageLocked(st);
+            return ptr;
+        }
+
+        void AME_WINABI hle_xmem_free_default(void* ptr, uint64_t /*attributes*/)
+        {
+            if (!ptr)
+            {
+                return;
+            }
+            DefaultBlock block{};
+            {
+                auto& st = state();
+                std::lock_guard lock(st.mutex);
+                auto it = st.default_blocks.find(ptr);
+                if (it == st.default_blocks.end())
+                {
+                    AME_LOG_WARN("xmem", "XMemFreeDefault: unknown pointer %p", ptr);
+                    return;
+                }
+                block = it->second;
+                st.default_bytes -= block.size;
+                mem_stats::sub(mem_stats::Category::xmem_default, static_cast<int64_t>(block.size));
+                st.default_blocks.erase(it);
+            }
+            if (block.vm)
+            {
+                releaseCommitted(ptr, block.size);
+            }
+            else
+            {
+                ::operator delete(ptr, std::align_val_t{block.alignment});
+            }
+        }
+
+        void* AME_WINABI hle_xmem_alloc(size_t size, uint64_t attributes)
+        {
+            auto& st = state();
+            bindTitleHooks(st);
+            AllocRoutine hook = nullptr;
+            {
+                std::lock_guard lock(st.mutex);
+                hook = st.alloc_hook;
+            }
+            return hook ? callGuest(hook, size, attributes) : hle_xmem_alloc_default(size, attributes);
+        }
+
+        void AME_WINABI hle_xmem_free(void* ptr, uint64_t attributes)
+        {
+            auto& st = state();
+            bindTitleHooks(st);
+            FreeRoutine hook = nullptr;
+            {
+                std::lock_guard lock(st.mutex);
+                hook = st.free_hook;
+            }
+            if (hook)
+            {
+                callGuest(hook, ptr, attributes);
+                return;
+            }
+            hle_xmem_free_default(ptr, attributes);
+        }
+
+        void AME_WINABI hle_xmem_set_allocation_hooks(AllocRoutine alloc_fn, FreeRoutine free_fn)
+        {
+            auto& st = state();
+            std::lock_guard lock(st.mutex);
+            st.alloc_hook = alloc_fn;
+            st.free_hook = free_fn;
+            st.hooks_overridden = true;
+        }
+
+        uint64_t AME_WINABI hle_xmem_make_tag(uint32_t tag)
+        {
+            return static_cast<uint64_t>(tag) << 32;
+        }
+
+        BOOL AME_WINABI hle_xmem_preallocate_free_space(uint32_t /*mem_type*/, BOOL /*large_heap*/)
+        {
+            return 1;
+        }
+
+        BOOL AME_WINABI hle_xmem_set_allocation_hysteresis(uint32_t /*mem_type*/, BOOL /*large_heap*/, size_t /*size*/)
+        {
+            return 1;
+        }
+
+        size_t AME_WINABI hle_xmem_get_allocation_hysteresis(uint32_t /*mem_type*/, BOOL /*large_heap*/)
+        {
+            return 0;
+        }
+
+        // xmemallocatephysicalpages.md: fewer pages than requested may be allocated (the count is updated and the
+        // call still succeeds); FALSE means nothing was allocated. XMEM_2MB_CLUSTERS hands out groups of 32
+        // contiguous, 2 MiB-aligned pages and needs a multiple of 32.
+        BOOL AME_WINABI hle_xmem_allocate_physical_pages(uint64_t xmem_flags, uint64_t* number_of_pages,
+                                                         uint64_t* page_array)
+        {
+            if (!number_of_pages || (*number_of_pages != 0 && !page_array))
+            {
+                return 0;
+            }
+            const uint64_t wanted = *number_of_pages;
+            const bool clusters = (xmem_flags & kXMem2MbClusters) != 0;
+            const uint64_t group = clusters ? kPagesPerCluster : 1;
+            if (wanted % group != 0)
+            {
+                *number_of_pages = 0;
+                return 0;
+            }
+            auto& st = state();
+            std::lock_guard lock(st.mutex);
+            const uint64_t game_limit = memoryLimits(environment().console).game_limit_bytes;
+            const uint64_t budget_bytes = game_limit - std::min(game_limit, st.default_bytes);
+            const uint64_t budget_pages = budget_bytes / kPhysicalPageSize - std::min(budget_bytes / kPhysicalPageSize, st.allocated_pages);
+            const uint64_t target = std::min(wanted, budget_pages - budget_pages % group);
+            uint64_t got = 0;
+            auto take = [&](uint64_t page) {
+                st.page_allocated[page] = 1;
+                page_array[got++] = page * kFramesPerPage;
+                ++st.allocated_pages;
+                mem_stats::add(mem_stats::Category::xmem_physical, kPhysicalPageSize);
+            };
+            while (got < target)
+            {
+                if (!clusters && !st.free_pages.empty())
+                {
+                    const uint64_t page = st.free_pages.back();
+                    st.free_pages.pop_back();
+                    take(page);
+                    continue;
+                }
+                // Fresh pages; a cluster starts on a 32-page (2 MiB) boundary and the skipped pages stay free.
+                const uint64_t first = alignUp(st.next_page, group);
+                const uint64_t last = first + group - 1;
+                if (last >= kMaxPages || !ensureChunkLocked(st, first) || !ensureChunkLocked(st, last))
+                {
+                    break;
+                }
+                for (uint64_t page = st.next_page; page < first; ++page)
+                {
+                    st.free_pages.push_back(static_cast<uint32_t>(page));
+                }
+                for (uint64_t page = first; page <= last; ++page)
+                {
+                    take(page);
+                }
+                st.next_page = last + 1;
+            }
+            if (got < wanted)
+            {
+                AME_LOG_WARN("xmem", "XMemAllocatePhysicalPages: %llu of %llu pages allocated",
+                             static_cast<unsigned long long>(got), static_cast<unsigned long long>(wanted));
+            }
+            *number_of_pages = got;
+            noteUsageLocked(st);
+            return got != 0 || wanted == 0 ? 1 : 0;
+        }
+
+        BOOL AME_WINABI hle_xmem_free_physical_pages(uint64_t number_of_pages, const uint64_t* page_array)
+        {
+            if (number_of_pages != 0 && !page_array)
+            {
+                return 0;
+            }
+            auto& st = state();
+            std::vector<uint64_t> released;
+            void (*hook)(uint64_t) = nullptr;
+            BOOL ok = 1;
+            {
+                std::lock_guard lock(st.mutex);
+                hook = st.page_release_hook;
+                for (uint64_t i = 0; i < number_of_pages; ++i)
+                {
+                    uint64_t page = 0;
+                    if (!pageOfFrameLocked(st, page_array[i], page))
+                    {
+                        ok = 0;
+                        continue;
+                    }
+                    st.page_allocated[page] = 0;
+                    --st.allocated_pages;
+                    mem_stats::sub(mem_stats::Category::xmem_physical, kPhysicalPageSize);
+                    // Views that still show the page keep their mapping; the contents read back as zero, like a
+                    // page the console recycled.
+                    const auto& chunk = st.chunks[page / kChunkPages];
+                    platform::vmSectionDiscard(chunk.handle, (page % kChunkPages) * kPhysicalPageSize,
+                                                 kPhysicalPageSize);
+                    st.free_pages.push_back(static_cast<uint32_t>(page));
+                    if (hook)
+                    {
+                        released.push_back(reinterpret_cast<uint64_t>(hostPageLocked(st, page)));
+                    }
+                }
+            }
+            // Outside the lock: the hook takes the GPU import lock, which is held while page views are looked up.
+            for (const uint64_t host : released)
+            {
+                hook(host);
+            }
+            return ok;
+        }
+
+        void* AME_WINABI hle_xmem_map_physical_pages(void* virtual_address, uint64_t number_of_pages,
+                                                     const uint64_t* page_array)
+        {
+            const uint64_t va = reinterpret_cast<uint64_t>(virtual_address);
+            if (va == 0 || (va % kPhysicalPageSize) != 0)
+            {
+                return nullptr;
+            }
+            if (number_of_pages == 0)
+            {
+                return virtual_address;
+            }
+            auto& st = state();
+            bool ok = false;
+            {
+                std::lock_guard lock(st.mutex);
+                if (!page_array)
+                {
+                    forgetMappingsLocked(st, va, number_of_pages);
+                    ok = platform::vmUnmapView(virtual_address, number_of_pages * kPhysicalPageSize, true);
+                }
+                else
+                {
+                    ok = mapPagesLocked(st, va, number_of_pages, page_array);
+                }
+            }
+            notifyMappingChange(va, number_of_pages * kPhysicalPageSize);
+            return ok ? virtual_address : nullptr;
+        }
+
+        BOOL AME_WINABI hle_xmem_map_physical_pages_scatter(void** virtual_address_array, uint64_t number_of_pages,
+                                                            const uint64_t* page_array)
+        {
+            if (!virtual_address_array)
+            {
+                return 0;
+            }
+            auto& st = state();
+            uint64_t done = 0;
+            bool ok = true;
+            {
+                std::lock_guard lock(st.mutex);
+                for (; done < number_of_pages && ok; ++done)
+                {
+                    const uint64_t va = reinterpret_cast<uint64_t>(virtual_address_array[done]);
+                    if (va == 0 || (va % kPhysicalPageSize) != 0)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    // A null array or a zero frame clears the address (GTA 6 passes 0 to unmap).
+                    const uint64_t pfn = page_array ? page_array[done] : 0;
+                    if (pfn == 0)
+                    {
+                        forgetMappingsLocked(st, va, 1);
+                    }
+                    ok = pfn == 0 ? platform::vmUnmapView(virtual_address_array[done], kPhysicalPageSize, true)
+                                  : mapPagesLocked(st, va, 1, &pfn);
+                }
+            }
+            // Consecutive addresses are reported as one range.
+            for (uint64_t i = 0; i < done;)
+            {
+                const uint64_t va = reinterpret_cast<uint64_t>(virtual_address_array[i]);
+                uint64_t n = 1;
+                while (i + n < done &&
+                       reinterpret_cast<uint64_t>(virtual_address_array[i + n]) == va + n * kPhysicalPageSize)
+                {
+                    ++n;
+                }
+                notifyMappingChange(va, n * kPhysicalPageSize);
+                i += n;
+            }
+            return ok ? 1 : 0;
+        }
+
+        BOOL AME_WINABI hle_xmem_get_physical_memory_layout(XmemPhysicalMemoryLayout* layout)
+        {
+            const XmemPhysicalMemoryLayout value{
+                .lowest_page_number = kFramesPerPage,
+                .lowest_page_number_gpu_optimal_bandwidth = kFramesPerPage,
+            };
+            return copyStructOut(layout, sizeof(*layout), value) ? 1 : 0;
+        }
+
+        void* AME_WINABI hle_xmem_virtual_alloc(void* base_address, size_t size, uint32_t allocation_type,
+                                                uint64_t xmem_flags, uint32_t page_protection)
+        {
+            if (size == 0)
+            {
+                return nullptr;
+            }
+            const bool pages_64k = (allocation_type & kMem64KPages) == kMem64KPages;
+            const bool pages_2mb = !pages_64k && (allocation_type & kMem2MbPages) != 0;
+            const size_t alignment = pages_2mb ? kTwoMiB : kPhysicalPageSize;
+            const uint64_t aligned_size = alignUp(size, alignment);
+            const uint32_t protect = page_protection & 0x7FF;
+            auto& st = state();
+
+            if (base_address && (allocation_type & kMemReserve) == 0)
+            {
+                // Commit inside an earlier reservation.
+                if (nt::MemorySpace* mem = environment().memory)
+                {
+                    uint64_t base = reinterpret_cast<uint64_t>(base_address);
+                    uint64_t region = size;
+                    return mem->allocate(base, region, nt::kMemCommit, protect) == nt::kStatusSuccess
+                               ? reinterpret_cast<void*>(base)
+                               : nullptr;
+                }
+                return platform::vmCommit(base_address, alignUp(size, kPageSize), hostProt(protect))
+                           ? base_address
+                           : nullptr;
+            }
+
+            if (pages_64k && (allocation_type & kMemCommit) == 0)
+            {
+                // Address space for XMemMapPhysicalPages; views of physical pages replace it page by page.
+                const AddressWindow window = windowForXmemFlags(xmem_flags);
+                void* ptr = window.highest != 0
+                                ? platform::vmReservePlaceholderIn(aligned_size, alignment, window.lowest, window.highest)
+                                : platform::vmReservePlaceholder(aligned_size, alignment);
+                if (!ptr)
+                {
+                    return nullptr;
+                }
+                std::lock_guard lock(st.mutex);
+                st.placeholders[reinterpret_cast<uint64_t>(ptr)] = PlaceholderRegion{aligned_size, protect, xmem_flags};
+                return ptr;
+            }
+
+            void* ptr = reserveAlignedRegion(aligned_size, alignment, (allocation_type & kMemCommit) != 0, protect,
+                                               windowForXmemFlags(xmem_flags));
+            if (!ptr)
+            {
+                AME_LOG_WARN("xmem", "XMemVirtualAlloc(0x%llX bytes, type 0x%X, flags 0x%llX, protect 0x%X) failed",
+                             static_cast<unsigned long long>(size), allocation_type,
+                             static_cast<unsigned long long>(xmem_flags), page_protection);
+                return nullptr;
+            }
+            std::lock_guard lock(st.mutex);
+            st.virtual_flags[reinterpret_cast<uint64_t>(ptr)] = xmem_flags;
+            return ptr;
+        }
+
+        BOOL AME_WINABI hle_xmem_virtual_query(void* /*process*/, const void* address, XmemBasicInformation* info)
+        {
+            const uint64_t va = reinterpret_cast<uint64_t>(address);
+            auto& st = state();
+            {
+                std::lock_guard lock(st.mutex);
+                auto it = st.placeholders.upper_bound(va);
+                if (it != st.placeholders.begin())
+                {
+                    --it;
+                    if (va < it->first + it->second.size)
+                    {
+                        const XmemBasicInformation value{
+                            .base_address = alignDown(va, kPhysicalPageSize),
+                            .allocation_base = it->first,
+                            .allocation_protect = it->second.protect,
+                            .pad0 = 0,
+                            .region_size = kPhysicalPageSize,
+                            .state = nt::kMemCommit,
+                            .protect = it->second.protect,
+                            .type = kMemMapped,
+                            .pad1 = 0,
+                            .xmem_flags = it->second.flags,
+                            .tag_code = 0,
+                            .tag_fourcc = {},
+                        };
+                        return copyStructOut(info, sizeof(*info), value) ? 1 : 0;
+                    }
+                }
+            }
+            nt::MemorySpace* mem = environment().memory;
+            if (!mem)
+            {
+                return 0;
+            }
+            nt::MemoryBasicInformation mbi{};
+            if (mem->query(va, mbi) != nt::kStatusSuccess)
+            {
+                return 0;
+            }
+            uint64_t flags = 0;
+            {
+                std::lock_guard lock(st.mutex);
+                if (auto f = st.virtual_flags.find(mbi.allocation_base); f != st.virtual_flags.end())
+                {
+                    flags = f->second;
+                }
+                else if (mbi.state == nt::kMemCommit)
+                {
+                    flags = kXMemGraphics; // unified memory: every committed page is GPU-visible
+                }
+            }
+            const XmemBasicInformation value{
+                .base_address = mbi.base_address,
+                .allocation_base = mbi.allocation_base,
+                .allocation_protect = mbi.allocation_protect,
+                .pad0 = 0,
+                .region_size = mbi.region_size,
+                .state = mbi.state,
+                .protect = mbi.protect,
+                .type = mbi.type ? mbi.type : kMemPrivate,
+                .pad1 = 0,
+                .xmem_flags = flags,
+                .tag_code = 0,
+                .tag_fourcc = {},
+            };
+            return copyStructOut(info, sizeof(*info), value) ? 1 : 0;
+        }
+
+        BOOL AME_WINABI hle_xmem_transfer_memory(uint32_t /*transfer_type*/, size_t /*transfer_size*/)
+        {
+            // The host has no fixed title/system split to move memory across.
+            return 1;
+        }
+
+        BOOL AME_WINABI hle_xmem_get_working_set_statistics(uint32_t /*flags*/, XmemWorkingSetStatistics* stats)
+        {
+            auto& st = state();
+            std::lock_guard lock(st.mutex);
+            const uint64_t used = usedBytesLocked(st);
+            const ConsoleMemoryLimits limits = memoryLimits(environment().console);
+            const XmemWorkingSetStatistics value{
+                .game_limit = limits.game_limit_bytes,
+                .game_used = used,
+                .tools_limit = 0,
+                .tools_used = 0,
+                .stack_used = 0,
+                .game_allocated_physical_page_count = static_cast<uint32_t>(st.allocated_pages),
+                .gpu_optimal_bandwidth_limit = limits.gpu_optimal_limit_bytes,
+                .gpu_optimal_bandwidth_used = std::min(used, limits.gpu_optimal_limit_bytes),
+                .tools_gpu_optimal_bandwidth_limit = 0,
+                .tools_gpu_optimal_bandwidth_used = 0,
+                .kernel_pool_used = 0,
+                .kernel_pool_limit = 0,
+                .direct_storage_used = 0,
+                .frame_preserve_buffer_size = 0,
+                .game_used_peak = st.peak_bytes,
+                .gpu_page_table_size = 0,
+                .cpu_page_table_size = 0,
+                .reserved1 = {},
+            };
+            return copyStructOut(stats, sizeof(*stats), value) ? 1 : 0;
+        }
+
+        BOOL AME_WINABI hle_xmem_is_tools_mem_available()
+        {
+            return 0; // retail console
+        }
+    } // namespace
+
+    bool xmemCopyPhysical(const uint64_t* page_array, size_t page_offset, void* host, size_t size,
+                            bool to_physical) noexcept
+    {
+        if (!page_array || !host)
+        {
+            return false;
+        }
+        auto& st = state();
+        std::lock_guard lock(st.mutex);
+        auto* bytes = static_cast<uint8_t*>(host);
+        size_t index = page_offset / kPhysicalPageSize;
+        size_t offset = page_offset % kPhysicalPageSize;
+        size_t done = 0;
+        while (done < size)
+        {
+            uint64_t page = 0;
+            if (!pageOfFrameLocked(st, page_array[index], page))
+            {
+                return false;
+            }
+            const size_t n = std::min<size_t>(size - done, kPhysicalPageSize - offset);
+            uint8_t* phys = hostPageLocked(st, page) + offset;
+            if (to_physical)
+            {
+                std::memcpy(phys, bytes + done, n);
+            }
+            else
+            {
+                std::memcpy(bytes + done, phys, n);
+            }
+            done += n;
+            offset = 0;
+            ++index;
+        }
+        return true;
+    }
+
+    bool xmemPagesMapped(uint64_t va, size_t pages) noexcept
+    {
+        if (va % kPhysicalPageSize != 0)
+        {
+            return false;
+        }
+        auto& st = state();
+        std::lock_guard lock(st.mutex);
+        for (size_t i = 0; i < pages; ++i)
+        {
+            if (!st.mapped_pages.contains(va / kPhysicalPageSize + i))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool xmemPageViews(uint64_t va, size_t pages, XmemPageView* views) noexcept
+    {
+        if (va % kPhysicalPageSize != 0)
+        {
+            return false;
+        }
+        auto& st = state();
+        std::lock_guard lock(st.mutex);
+        for (size_t i = 0; i < pages; ++i)
+        {
+            auto it = st.mapped_pages.find(va / kPhysicalPageSize + i);
+            if (it == st.mapped_pages.end())
+            {
+                return false;
+            }
+            const uint64_t page = it->second;
+            views[i] = XmemPageView{reinterpret_cast<uint64_t>(hostPageLocked(st, page)),
+                                      st.chunks[page / kChunkPages].handle, (page % kChunkPages) * kPhysicalPageSize};
+        }
+        return true;
+    }
+
+    void xmemPageAliases(uint64_t va, uint64_t size, std::vector<XmemRange>& out)
+    {
+        auto& st = state();
+        std::lock_guard lock(st.mutex);
+        const uint64_t end = va + size;
+        for (uint64_t vpage = va / kPhysicalPageSize; vpage * kPhysicalPageSize < end; ++vpage)
+        {
+            auto it = st.mapped_pages.find(vpage);
+            if (it == st.mapped_pages.end())
+            {
+                continue;
+            }
+            // The part of this 64 KiB page inside [va, end), as an offset into the page.
+            const uint64_t lo = std::max(va, vpage * kPhysicalPageSize) - vpage * kPhysicalPageSize;
+            const uint64_t hi = std::min(end, (vpage + 1) * kPhysicalPageSize) - vpage * kPhysicalPageSize;
+            auto add = [&out, lo, hi](uint64_t page_base) {
+                if (!out.empty() && out.back().va + out.back().size == page_base + lo)
+                {
+                    out.back().size += hi - lo;
+                }
+                else
+                {
+                    out.push_back({page_base + lo, hi - lo});
+                }
+            };
+            add(reinterpret_cast<uint64_t>(hostPageLocked(st, it->second)));
+            auto [first, last] = st.page_views.equal_range(it->second);
+            for (auto v = first; v != last; ++v)
+            {
+                if (v->second != vpage)
+                {
+                    add(v->second * kPhysicalPageSize);
+                }
+            }
+        }
+    }
+
+    void xmemSetGraphicsAddressEnd(uint64_t end) noexcept
+    {
+        state().graphics_end.store(std::max(end, kFourGiB + kTwoMiB), std::memory_order_relaxed);
+    }
+
+    void xmemSetPageReleaseHook(void (*hook)(uint64_t host)) noexcept
+    {
+        auto& st = state();
+        std::lock_guard lock(st.mutex);
+        st.page_release_hook = hook;
+    }
+
+    void xmemSetMappingChangeHook(void (*hook)(uint64_t va, uint64_t size)) noexcept
+    {
+        auto& st = state();
+        std::lock_guard lock(st.mutex);
+        st.mapping_change_hook = hook;
+    }
+
+    static bool aliasPages(uint64_t destination_va, std::span<const uint64_t> source_vas) noexcept
+    {
+        if (destination_va % kPhysicalPageSize != 0)
+        {
+            return false;
+        }
+        auto& st = state();
+        std::lock_guard lock(st.mutex);
+        if (!placeholderCoversLocked(st, destination_va, source_vas.size() * kPhysicalPageSize))
+        {
+            AME_LOG_WARN("xmem", "page mapping destination 0x%llX (%zu pages) is not inside an XMemVirtualAlloc "
+                                 "MEM_64K_PAGES reservation",
+                         static_cast<unsigned long long>(destination_va), source_vas.size());
+            return false;
+        }
+        std::vector<uint64_t> pfns(source_vas.size());
+        for (size_t i = 0; i < source_vas.size(); ++i)
+        {
+            if (source_vas[i] == 0)
+            {
+                if (st.null_page == 0)
+                {
+                    // One page outside the title's budget; GPU writes through null mappings land here.
+                    const uint64_t page = st.next_page;
+                    if (page >= kMaxPages || !ensureChunkLocked(st, page))
+                    {
+                        return false;
+                    }
+                    st.next_page = page + 1;
+                    st.page_allocated[page] = 1;
+                    st.null_page = page;
+                }
+                pfns[i] = st.null_page * kFramesPerPage;
+                continue;
+            }
+            auto it = st.mapped_pages.find(source_vas[i] / kPhysicalPageSize);
+            if (source_vas[i] % kPhysicalPageSize != 0 || it == st.mapped_pages.end())
+            {
+                AME_LOG_WARN("xmem", "page mapping source 0x%llX is not a mapped physical page",
+                             static_cast<unsigned long long>(source_vas[i]));
+                return false;
+            }
+            pfns[i] = it->second * kFramesPerPage;
+        }
+        // On the console the destination is GPU-only (its CPU protection may be PAGE_NOACCESS). Here the GPU reaches
+        // it through the host mapping, so these views are always read/write.
+        return mapPagesLocked(st, destination_va, pfns.size(), pfns.data(),
+                                platform::VmProt::read | platform::VmProt::write);
+    }
+
+    bool xmemAliasPages(uint64_t destination_va, std::span<const uint64_t> source_vas) noexcept
+    {
+        const bool ok = aliasPages(destination_va, source_vas);
+        notifyMappingChange(destination_va, source_vas.size() * kPhysicalPageSize);
+        return ok;
+    }
+
+    void* xmemAlloc(size_t size, uint64_t attributes) noexcept
+    {
+        return hle_xmem_alloc(size, attributes);
+    }
+
+    void xmemFree(void* ptr, uint64_t attributes) noexcept
+    {
+        hle_xmem_free(ptr, attributes);
+    }
+
+    void registerXmemExports(HleRegistry& reg)
+    {
+        constexpr std::string_view dll = "xmem.dll";
+        reg.registerExport(dll, "XMemAlloc", entryAddr<&hle_xmem_alloc>());
+        reg.registerExport(dll, "XMemAllocDefault", entryAddr<&hle_xmem_alloc_default>());
+        reg.registerExport(dll, "XMemFree", entryAddr<&hle_xmem_free>());
+        reg.registerExport(dll, "XMemFreeDefault", entryAddr<&hle_xmem_free_default>());
+        reg.registerExport(dll, "XMemSetAllocationHooks", entryAddr<&hle_xmem_set_allocation_hooks>());
+        reg.registerExport(dll, "XMemMakeTag", entryAddr<&hle_xmem_make_tag>());
+        reg.registerExport(dll, "XMemPreallocateFreeSpace", entryAddr<&hle_xmem_preallocate_free_space>());
+        reg.registerExport(dll, "XMemSetAllocationHysteresis", entryAddr<&hle_xmem_set_allocation_hysteresis>());
+        reg.registerExport(dll, "XMemGetAllocationHysteresis", entryAddr<&hle_xmem_get_allocation_hysteresis>());
+        reg.registerExport(dll, "XMemAllocatePhysicalPages", entryAddr<&hle_xmem_allocate_physical_pages>());
+        reg.registerExport(dll, "XMemFreePhysicalPages", entryAddr<&hle_xmem_free_physical_pages>());
+        reg.registerExport(dll, "XMemMapPhysicalPages", entryAddr<&hle_xmem_map_physical_pages>());
+        reg.registerExport(dll, "XMemMapPhysicalPagesScatter", entryAddr<&hle_xmem_map_physical_pages_scatter>());
+        reg.registerExport(dll, "XMemGetPhysicalMemoryLayout", entryAddr<&hle_xmem_get_physical_memory_layout>());
+        reg.registerExport(dll, "XMemVirtualAlloc", entryAddr<&hle_xmem_virtual_alloc>());
+        reg.registerExport(dll, "XMemVirtualQuery", entryAddr<&hle_xmem_virtual_query>());
+        reg.registerExport(dll, "XMemTransferMemory", entryAddr<&hle_xmem_transfer_memory>());
+        reg.registerExport(dll, "XMemGetWorkingSetStatistics", entryAddr<&hle_xmem_get_working_set_statistics>());
+        reg.registerExport(dll, "XMemIsToolsMemAvailable", entryAddr<&hle_xmem_is_tools_mem_available>());
+    }
+} // namespace ame::xbox

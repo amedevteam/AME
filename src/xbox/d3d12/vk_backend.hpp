@@ -1,0 +1,512 @@
+#pragma once
+
+// Vulkan 1.3 device behind d3d12_xs: queues, guest-memory import, descriptor-buffer arenas.
+
+#include "shader/compiler.hpp"
+
+#include <vulkan/vulkan.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace ame::xbox::d3d12
+{
+    struct VkConfig
+    {
+        // Instance extensions the presentation side needs (HostWindow::vulkanInstanceExtensions()). The
+        // instance is created once per device, so they must be known before D3D12XboxCreateDevice.
+        std::vector<std::string> instance_extensions{};
+        // AME_VK_DEVICE: a physical device index (as logged at startup) or a case-insensitive substring of its name.
+        std::string preferred_device{};
+        bool validation{false}; // VK_LAYER_KHRONOS_validation (AME_VK_VALIDATION=1)
+        // Presentation surface, created right after the instance so device selection can check present support.
+        // Unset (headless) means no surface and no VK_KHR_swapchain.
+        std::function<VkSurfaceKHR(VkInstance)> create_surface{};
+        std::function<void(VkInstance, VkSurfaceKHR)> destroy_surface{};
+        // The surface is not a window (VK_EXT_headless_surface for a capture tool): present on the render device.
+        bool offscreen_surface{false};
+        // A capture tool is loaded: keep the buffer-device-address and descriptor-buffer capture/replay features,
+        // without which RenderDoc cannot replay captures (VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS).
+        bool capture_replay{false};
+    };
+
+    struct VkQueueState
+    {
+        VkQueue queue{VK_NULL_HANDLE};
+        uint32_t family{0};
+        // Guards the queue, its command pool and `retire`; command buffers are recorded with it held.
+        std::mutex submit_mutex{};
+        VkCommandPool pool{VK_NULL_HANDLE};
+        // Every submission on this queue signals `progress` with the next value; resources used by a submission
+        // are released once the counter passes it.
+        VkSemaphore progress{VK_NULL_HANDLE};
+        std::atomic<uint64_t> last_submitted{0}; // written under submit_mutex, read by other queues' waits
+        // Command buffers begun since the last submit (under submit_mutex): their work lands in the next submission,
+        // so objects retired meanwhile must outlive it too (VkBackend::queueMarks).
+        std::atomic<uint32_t> recording{0};
+        // The progress value last read back; after a device loss the semaphore can no longer be queried.
+        std::atomic<uint64_t> completed_seen{0};
+        std::vector<std::pair<uint64_t, std::function<void()>>> retire{};
+        uint32_t index{0}; // in VkBackend::queues_ (its GPU marker slot)
+        // Work held by a memory wait (memory_wait.hpp) waits for `hold` to reach its value; the waiter thread signals
+        // the values in order. `holds` is the last value handed out (under submit_mutex).
+        VkSemaphore hold{VK_NULL_HANDLE};
+        uint64_t holds{0};
+    };
+
+    // A guest address range the GPU can reach: `buffer` covers the imported pages, `offset` is where `va` lands.
+    struct VkGpuRange
+    {
+        VkBuffer buffer{VK_NULL_HANDLE};
+        VkDeviceSize offset{0};
+        VkDeviceAddress address{0};
+        // amdgpu revalidates host-pointer (userptr) imports with write access after any change to their page
+        // protection, so GPU use of them reads as CPU writes to platform::WriteTracker.
+        bool gpu_use_writes_pages{false};
+    };
+
+    struct VkDescriptorSizes
+    {
+        size_t storage_buffer{0};
+        size_t uniform_texel_buffer{0};
+        size_t storage_texel_buffer{0};
+        size_t sampled_image{0};
+        size_t storage_image{0};
+        size_t sampler{0};
+        VkDeviceSize offset_alignment{1};
+
+        size_t of(VkDescriptorType t) const noexcept
+        {
+            switch (t)
+            {
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: return uniform_texel_buffer;
+            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: return storage_texel_buffer;
+            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: return sampled_image;
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: return storage_image;
+            case VK_DESCRIPTOR_TYPE_SAMPLER: return sampler;
+            default: return storage_buffer;
+            }
+        }
+    };
+
+    // Host-visible slice of a descriptor buffer, valid until the submission that used it retires.
+    struct VkDescriptorArena
+    {
+        VkBuffer buffer{VK_NULL_HANDLE};
+        VkDeviceMemory memory{VK_NULL_HANDLE};
+        VkDeviceAddress address{0};
+        uint8_t* mapped{nullptr};
+        VkDeviceSize size{0};
+        VkDeviceSize used{0};
+        bool data{false}; // a storage buffer for per-draw shader data instead of a descriptor buffer
+    };
+
+    // A physical page behind guest memory: its address in a single host mapping, and the host section (with the
+    // page's offset) for drivers that import it as a dma-buf instead.
+    struct VkHostPage
+    {
+        uint64_t host{0};
+        intptr_t section{-1};
+        uint64_t offset{0};
+    };
+
+    class VkBackend
+    {
+      public:
+        static std::unique_ptr<VkBackend> create(const VkConfig& config, std::string* error = nullptr);
+        ~VkBackend();
+
+        VkBackend(const VkBackend&) = delete;
+        VkBackend& operator=(const VkBackend&) = delete;
+
+        VkInstance instance() const noexcept { return instance_; }
+        VkPhysicalDevice physicalDevice() const noexcept { return physical_; }
+        VkDevice device() const noexcept { return device_; }
+        const std::string& deviceName() const noexcept { return device_name_; }
+        uint32_t vendorId() const noexcept { return vendor_id_; }
+        const VkDescriptorSizes& descriptorSizes() const noexcept { return desc_sizes_; }
+        bool supportsSubgroupSize(uint32_t size) const noexcept;
+        // Stages that accept requiredSubgroupSize (RADV: not the vertex stage).
+        VkShaderStageFlags subgroupSizeStages() const noexcept { return subgroup_size_stages_; }
+        bool nullDescriptors() const noexcept { return null_descriptor_; }
+        // Whether `f` (a core format) can back a uniform / storage texel buffer on this device.
+        bool texelBufferFormat(VkFormat f, bool storage) const noexcept
+        {
+            const auto i = static_cast<size_t>(f);
+            return i < texel_formats_.size() && (texel_formats_[i] & (storage ? 2u : 1u)) != 0;
+        }
+        // The surface from VkConfig::create_surface (null when headless) and whether this device can present to it.
+        VkSurfaceKHR surface() const noexcept { return surface_; }
+        bool canPresent() const noexcept { return can_present_; }
+        bool offscreenSurface() const noexcept { return offscreen_surface_; }
+        // VK_EXT_swapchain_colorspace on the instance (HDR surface formats) and VK_EXT_hdr_metadata on this device.
+        bool swapchainColorspace() const noexcept { return swapchain_colorspace_; }
+        bool hdrMetadata() const noexcept { return hdr_metadata_; }
+        uint32_t hostPointerAlignment() const noexcept { return static_cast<uint32_t>(host_pointer_alignment_); }
+        // AME_GPU_MARKERS=1 (VK_AMD_buffer_marker): command translation writes a marker after each command, so a
+        // submission that never completes names the last command the GPU finished.
+        bool gpuMarkers() const noexcept { return marker_memory_ != VK_NULL_HANDLE; }
+        // AME_VK_ADDRESS_REPORT: the driver does not report image bindings, so image memory is allocated with a
+        // capture-replay address and recorded here (bind = false on free) for the fault report.
+        bool recordsImageAddresses() const noexcept { return image_addresses_; }
+        void noteBinding(uint64_t base, uint64_t size, VkObjectType type, uint64_t handle, bool bind);
+        // Draws and dispatches per submission before a translated ExecuteCommandLists is cut into another
+        // submission (0 = never). The kernel resets a GPU job that runs past its timeout (amdgpu: 10 s), and an
+        // integrated GPU can take seconds for one of the title's frames at 4K. AME_SUBMIT_SPLIT=<n> overrides
+        // the default (16 on integrated GPUs, else 0).
+        uint32_t submitSplitDraws() const noexcept { return submit_split_draws_; }
+        void writeMarker(VkCommandBuffer cb, const VkQueueState& queue, uint32_t value) const;
+        uint32_t readMarker(const VkQueueState& queue) const noexcept;
+        // With GPU markers: copies the first 16 bytes at `src`+`offset` (an ExecuteIndirect argument record) into a
+        // ring slot of the marker buffer. Outside a rendering scope. Returns the slot + 1, or 0 when markers are off.
+        uint32_t snapshotIndirect(VkCommandBuffer cb, VkBuffer src, VkDeviceSize offset);
+        std::array<uint32_t, 4> indirectSnapshot(uint32_t slot) const noexcept;
+        // The universal (graphics + compute) queue; presentation blits and presents run there.
+        VkQueueState& universalQueue() noexcept { return *queues_[0]; }
+        VkDeviceSize minStorageBufferAlignment() const noexcept { return min_ssbo_alignment_; }
+        bool meshShaders() const noexcept { return mesh_shaders_; }
+        bool geometryShaders() const noexcept { return geometry_shaders_; }
+        // Optional SPIR-V features the shader translator may use on this device.
+        shader::TargetFeatures shaderFeatures() const noexcept
+        {
+            shader::TargetFeatures f{};
+            f.gather_bias_lod_amd = gather_bias_lod_amd_;
+            f.atomic_float32_min_max = atomic_float32_min_max_;
+            f.atomic_float64_min_max = atomic_float64_min_max_;
+            f.subgroup64 = !force_subgroup32_ && supportsSubgroupSize(64) &&
+                           (subgroup_size_stages_ & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+            f.texel_buffers = texel_buffers_;
+            return f;
+        }
+        // RADV: fragment shaders must not read gl_HelperInvocation up front (GraphicsPipeline.cpp).
+        bool helperInvocationWorkaround() const noexcept { return radv_; }
+        // The per-device shader cache directory (empty when disabled); the binary cache keeps its files here.
+        const std::filesystem::path& shaderCacheDir() const noexcept { return shader_cache_dir_; }
+        bool depthClipControl() const noexcept { return depth_clip_; }
+        float timestampPeriodNs() const noexcept { return timestamp_period_ns_; }
+        const VkPhysicalDeviceMemoryProperties& memoryProperties() const noexcept { return mem_props_; }
+
+        // A queue for a D3D12 command list type. D3D12 queues get distinct VkQueues while the device has them,
+        // so cross-queue fence waits cannot deadlock behind each other.
+        VkQueueState& acquireQueue(uint32_t command_list_type);
+
+        // Makes [va, va + size) GPU-visible (importing the page-aligned span on first use) and returns where it is.
+        std::optional<VkGpuRange> resolve(uint64_t va, uint64_t size);
+        // The guest VA -> device address table over the current imports (shader::address_table_layout), which
+        // programs with raw global addresses read. It is rebuilt when the imports change; a replaced table stays
+        // valid for the work submitted before, like a forgotten import.
+        std::optional<VkGpuRange> addressTable(VkDeviceSize* size = nullptr);
+        // Bumped whenever the set of imports changes (and with it the address table).
+        uint64_t importGeneration();
+        // Drops imports overlapping [va, va + size); call before guest memory is freed or remapped. Later resolves
+        // import the pages anew; the old imports are destroyed once the work submitted so far has completed.
+        void forget(uint64_t va, uint64_t size);
+
+        // Host addresses showing the same physical pages as the 64 KiB pages of [va, va + pages * 64 KiB), each inside
+        // one host mapping (xmem's per-chunk views). Ranges remapped page by page are imported through it.
+        using PageSource = std::function<bool(uint64_t va, size_t pages, VkHostPage* host_pages)>;
+        void setPageSource(PageSource source) { page_source_ = std::move(source); }
+        // The physical page at `host` was freed: its import goes once the work submitted so far completes.
+        void releaseHostPage(uint64_t host);
+
+        VkDescriptorArena* acquireArena(VkDeviceSize min_size, bool data = false);
+        void releaseArena(VkDescriptorArena* arena);
+
+        // Submits `cmds` waiting on/signalling the given timeline values and returns the queue progress value.
+        // `on_retire` runs once the submission completes. Requires queue.submit_mutex.
+        uint64_t submit(VkQueueState& queue, std::span<const VkCommandBuffer> cmds,
+                        std::span<const std::pair<VkSemaphore, uint64_t>> waits,
+                        std::span<const std::pair<VkSemaphore, uint64_t>> signals, std::function<void()> on_retire);
+        void collect(VkQueueState& queue); // requires queue.submit_mutex
+        // A submission or wait returned VK_ERROR_DEVICE_LOST. Sticky: D3D12 then reports the device as removed
+        // (fences complete at UINT64_MAX, GetDeviceRemovedReason fails). `on_lost` runs once, on the first loss.
+        bool deviceLost() const noexcept { return lost_.load(std::memory_order_acquire); }
+        void setLostHook(std::function<void()> on_lost) { lost_hook_ = std::move(on_lost); }
+        void waitIdle();
+        // Waits until `queue` has finished the work submitted to it so far (no external synchronization needed).
+        bool waitSubmitted(VkQueueState& queue, uint64_t timeout_ns);
+        bool waitValue(VkQueueState& queue, uint64_t value, uint64_t timeout_ns);
+        // For a queue whose work has not completed for a long time: some drivers (NVIDIA) report a GPU fault only to
+        // the next submission, so an empty one asks. True when the device is lost.
+        bool probeDeviceLost(VkQueueState& queue);
+
+        // Per-queue submission counters now (one more for a queue that is recording a command buffer, which may
+        // already reference the object), and whether every queue has completed the work up to them: objects retired
+        // while work is in flight or being recorded are destroyed once marksPassed() holds.
+        std::vector<uint64_t> queueMarks() const;
+        // Resources every queue family uses: concurrent sharing over the queues' families, since nothing transfers
+        // queue family ownership (the pointer stays valid for the device's lifetime).
+        void setSharing(VkSharingMode& mode, uint32_t& count, const uint32_t*& families) const noexcept;
+        // The sum of every queue's submitted and completed submissions: it stops moving only while nothing is
+        // submitted and the GPU is idle or hung.
+        uint64_t workCounter() const;
+        bool marksPassed(const std::vector<uint64_t>& marks) const;
+
+        VkSemaphore createTimeline(uint64_t initial);
+        std::optional<uint32_t> findMemoryType(uint32_t bits, VkMemoryPropertyFlags flags) const;
+
+        // Both require queue.submit_mutex.
+        VkCommandBuffer beginCommands(VkQueueState& queue);
+        void freeCommands(VkQueueState& queue, VkCommandBuffer cmd);
+
+        // Compiles one shader object. A driver compile of a large translated program takes hundreds of MiB of host
+        // heap (RADV: about 0.5 KiB per SPIR-V word), and titles create PSOs from many threads at once, so large
+        // compiles are admitted against a host-memory budget and the heap they used is returned to the OS afterwards.
+        // Dispatch-loop modules too big for the driver (`dispatchBlocks` x SPIR-V words, see the .cpp; structured
+        // modules pass 0) are refused with VK_ERROR_OUT_OF_HOST_MEMORY instead of compiled.
+        VkResult createShader(const VkShaderCreateInfoEXT& info, uint32_t dispatch_blocks, VkShaderEXT* out);
+        void destroyShader(VkShaderEXT shader);
+
+        PFN_vkCreateShadersEXT vkCreateShadersEXT{nullptr};
+        PFN_vkDestroyShaderEXT vkDestroyShaderEXT{nullptr};
+        PFN_vkGetShaderBinaryDataEXT vkGetShaderBinaryDataEXT{nullptr};
+        PFN_vkCmdBindShadersEXT vkCmdBindShadersEXT{nullptr};
+        PFN_vkGetDescriptorSetLayoutSizeEXT vkGetDescriptorSetLayoutSizeEXT{nullptr};
+        PFN_vkGetDescriptorSetLayoutBindingOffsetEXT vkGetDescriptorSetLayoutBindingOffsetEXT{nullptr};
+        PFN_vkGetDescriptorEXT vkGetDescriptorEXT{nullptr};
+        PFN_vkCmdBindDescriptorBuffersEXT vkCmdBindDescriptorBuffersEXT{nullptr};
+        PFN_vkCmdSetDescriptorBufferOffsetsEXT vkCmdSetDescriptorBufferOffsetsEXT{nullptr};
+        PFN_vkGetMemoryHostPointerPropertiesEXT vkGetMemoryHostPointerPropertiesEXT{nullptr};
+        PFN_vkGetMemoryFdPropertiesKHR vkGetMemoryFdPropertiesKHR{nullptr};
+        // Shader-object dynamic state (VK_EXT_shader_object exposes them without the separate extensions).
+        PFN_vkCmdSetVertexInputEXT vkCmdSetVertexInputEXT{nullptr};
+        PFN_vkCmdSetPolygonModeEXT vkCmdSetPolygonModeEXT{nullptr};
+        PFN_vkCmdSetRasterizationSamplesEXT vkCmdSetRasterizationSamplesEXT{nullptr};
+        PFN_vkCmdSetSampleMaskEXT vkCmdSetSampleMaskEXT{nullptr};
+        PFN_vkCmdSetAlphaToCoverageEnableEXT vkCmdSetAlphaToCoverageEnableEXT{nullptr};
+        PFN_vkCmdSetAlphaToOneEnableEXT vkCmdSetAlphaToOneEnableEXT{nullptr};
+        PFN_vkCmdSetLogicOpEnableEXT vkCmdSetLogicOpEnableEXT{nullptr};
+        PFN_vkCmdSetColorBlendEnableEXT vkCmdSetColorBlendEnableEXT{nullptr};
+        PFN_vkCmdSetColorBlendEquationEXT vkCmdSetColorBlendEquationEXT{nullptr};
+        PFN_vkCmdSetColorWriteMaskEXT vkCmdSetColorWriteMaskEXT{nullptr};
+        PFN_vkCmdSetDepthClampEnableEXT vkCmdSetDepthClampEnableEXT{nullptr};
+        PFN_vkCmdSetDepthClipEnableEXT vkCmdSetDepthClipEnableEXT{nullptr};
+        PFN_vkCmdSetTessellationDomainOriginEXT vkCmdSetTessellationDomainOriginEXT{nullptr};
+        PFN_vkCmdDrawMeshTasksEXT vkCmdDrawMeshTasksEXT{nullptr};
+        PFN_vkCmdDrawMeshTasksIndirectEXT vkCmdDrawMeshTasksIndirectEXT{nullptr};
+        PFN_vkCmdDrawMeshTasksIndirectCountEXT vkCmdDrawMeshTasksIndirectCountEXT{nullptr};
+
+      private:
+        VkBackend() = default;
+
+        enum class ImportKind : uint8_t
+        {
+            host_pointer,
+            dma_buf,
+            sparse,
+            internal, // the address table
+        };
+
+        struct VkImport
+        {
+            uint64_t base{0};
+            uint64_t size{0};
+            VkDeviceMemory memory{VK_NULL_HANDLE};
+            VkBuffer buffer{VK_NULL_HANDLE};
+            VkDeviceAddress address{0};
+            ImportKind kind{ImportKind::host_pointer};
+            std::vector<VkDeviceMemory> backing{}; // a sparse import's own memory, bound over the whole buffer
+            // Host views of the physical pages a dma-buf or sparse import pins: freeing one retires the import.
+            std::vector<uint64_t> pages{};
+        };
+        VkGpuRange rangeOf(const VkImport& imp, uint64_t va) const noexcept;
+
+        // Why a guest range could not be imported, for the failure log.
+        enum class ImportFailure : uint8_t
+        {
+            none,
+            not_physical_pages, // host-pointer import refused and the range is not all XMem physical pages
+            buffer_create,
+            dma_buf_export,
+            dma_buf_import,
+            sparse_unavailable,
+            sparse_create,
+            sparse_page_import,
+            sparse_bind,
+            no_page_import, // neither dma-buf export nor host-pointer import of the physical pages
+        };
+        static const char* failureName(ImportFailure f) noexcept;
+        // Ranges that failed to import recently: retried after kFailedRetryNs, or once their pages change.
+        struct FailedImport
+        {
+            uint64_t size{0};
+            uint64_t time_ns{0};
+            ImportFailure reason{ImportFailure::none};
+        };
+
+        // Imports dropped by forget(), destroyed once every queue has passed the value it had then reached.
+        struct RetiredImports
+        {
+            std::vector<VkImport> imports{};
+            std::vector<uint64_t> queue_values{}; // per queues_ entry
+        };
+
+        static constexpr uint64_t kSparsePage = 64 * 1024;
+        static constexpr uint64_t kFailedRetryNs = 2'000'000'000ull;
+
+        void destroyImport(VkImport& imp) noexcept;
+        VkBufferCreateInfo importBufferInfo(VkDeviceSize size) const;
+        VkDeviceMemory importHostMemory(void* host, VkDeviceSize size, uint32_t type_bits);
+        VkDeviceAddress bufferAddress(VkBuffer buffer) const;
+        bool importHostRange(VkImport& imp);   // one host-pointer import over the range
+        bool importSparseRange(VkImport& imp, std::span<const VkHostPage> pages); // every page bound
+        // One dma-buf over 64 KiB physical pages (consecutive ones become one udmabuf part).
+        VkDeviceMemory importDmaBuf(std::span<const VkHostPage> pages, uint32_t type_bits);
+        // Memory for consecutive 64 KiB physical pages: a dma-buf, else a host-pointer import of their host view.
+        VkDeviceMemory importPages(std::span<const VkHostPage> pages, uint32_t type_bits);
+        bool importPhysicalRange(VkImport& imp); // from the range's physical pages (page_source_)
+        void reapRetiredLocked();
+        // Moves an import into `r` (to be pushed to retired_) and returns the next one.
+        std::map<uint64_t, VkImport>::iterator retireLocked(std::map<uint64_t, VkImport>::iterator it, RetiredImports& r);
+        void linkPagesLocked(const VkImport& imp);
+        void unlinkPagesLocked(const VkImport& imp);
+        void noteDeviceLost(VkResult result, const char* where, bool imports_locked = false);
+        void reportDeviceFault(bool imports_locked);
+        void reportBinding(uint64_t addr);
+        static VkBool32 VKAPI_PTR addressBindingCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                                                           VkDebugUtilsMessageTypeFlagsEXT types,
+                                                           const VkDebugUtilsMessengerCallbackDataEXT* data, void* user);
+
+        VkInstance instance_{VK_NULL_HANDLE};
+        VkSurfaceKHR surface_{VK_NULL_HANDLE};
+        std::function<void(VkInstance, VkSurfaceKHR)> destroy_surface_{};
+        bool can_present_{false};
+        bool offscreen_surface_{false};
+        VkPhysicalDevice physical_{VK_NULL_HANDLE};
+        VkDevice device_{VK_NULL_HANDLE};
+        std::string device_name_{};
+        uint32_t vendor_id_{0};
+        uint32_t submit_split_draws_{0};
+        uint32_t min_subgroup_{0};
+        uint32_t max_subgroup_{0};
+        VkShaderStageFlags subgroup_size_stages_{0};
+        bool full_subgroups_{false};
+        bool null_descriptor_{false};
+        bool mesh_shaders_{false};
+        bool geometry_shaders_{false};
+        bool gather_bias_lod_amd_{false};
+        bool force_subgroup32_{false};
+        bool texel_buffers_{true};
+        std::array<uint8_t, VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1> texel_formats_{}; // bit 0 uniform, bit 1 storage
+        bool atomic_float32_min_max_{false};
+        bool atomic_float64_min_max_{false};
+        bool radv_{false};
+        bool depth_clip_{false};
+        float timestamp_period_ns_{1.0f};
+        VkDeviceSize host_pointer_alignment_{4096};
+        VkDeviceSize min_ssbo_alignment_{4};
+        VkDescriptorSizes desc_sizes_{};
+        VkPhysicalDeviceMemoryProperties mem_props_{};
+
+        std::vector<std::unique_ptr<VkQueueState>> queues_{};
+        // AME_HANG_FILE=<path>: a line is appended when a queue's progress has not moved for AME_HANG_FILE_MS
+        // (default 1500) with work outstanding, so an outside watcher can capture the hung GPU's wave state (umr)
+        // before the kernel resets it. The process cannot run the capture itself: the seccomp guard denies execve.
+        // Once per stall and queue, at most 8 times; slow work can trigger it too.
+        void runHangWatch(std::string path, uint32_t milliseconds);
+        std::thread hang_watch_{};
+        std::atomic<bool> hang_watch_stop_{false};
+        uint32_t universal_family_{0};
+        std::vector<uint32_t> queue_families_{}; // of queues_, for concurrent sharing
+        size_t next_queue_{0};
+        bool universal_taken_{false};
+        std::mutex queue_mutex_{};
+
+        std::mutex import_mutex_{};
+        std::map<uint64_t, VkImport> imports_{}; // keyed by page-aligned base
+        std::vector<RetiredImports> retired_{};
+        // The last imports destroyed (ranges only), so a fault address can be traced to a use after destruction.
+        static constexpr size_t kDestroyedHistory = 1u << 18;
+        std::deque<VkImport> destroyed_{};
+        PageSource page_source_{};
+        // Imports pinning each physical page (by host view address), for releaseHostPage.
+        std::unordered_map<uint64_t, std::vector<uint64_t>> page_users_{};
+        uint64_t max_import_size_{0};
+        uint64_t dma_buf_max_bytes_{0};
+        size_t dma_buf_max_parts_{0};
+        VkQueue sparse_queue_{VK_NULL_HANDLE};
+        VkFence sparse_fence_{VK_NULL_HANDLE};
+        bool dma_buf_import_{false};
+        bool host_import_{false}; // VK_EXT_external_memory_host
+        bool swapchain_colorspace_{false};
+        bool hdr_metadata_{false};
+        bool device_fault_{false}; // VK_EXT_device_fault
+        // VK_EXT_device_address_binding_report (AME_VK_ADDRESS_REPORT): live bindings by (address, object handle)
+        // and the last ones unbound.
+        struct AddressBinding
+        {
+            uint64_t base{0};
+            uint64_t size{0};
+            VkObjectType type{VK_OBJECT_TYPE_UNKNOWN};
+            uint64_t handle{0};
+            uint64_t time_ns{0}; // steady clock, of the bind or unbind
+        };
+        bool address_report_{false};
+        bool image_addresses_{false};
+        VkDebugUtilsMessengerEXT messenger_{VK_NULL_HANDLE};
+        std::mutex binding_mutex_{};
+        std::map<std::pair<uint64_t, uint64_t>, AddressBinding> bindings_{};
+        std::deque<AddressBinding> unbound_{};
+        PFN_vkGetDeviceFaultInfoEXT vkGetDeviceFaultInfoEXT{nullptr};
+        PFN_vkCmdWriteBufferMarkerAMD vkCmdWriteBufferMarkerAMD{nullptr};
+        void createMarkerBuffer();
+        VkBuffer marker_buffer_{VK_NULL_HANDLE};
+        VkDeviceMemory marker_memory_{VK_NULL_HANDLE};
+        static constexpr uint32_t kIndirectSnapshots = 4096;
+        VkDeviceSize snapshot_base_{0}; // byte offset of the snapshot ring in the marker buffer
+        std::atomic<uint32_t> next_snapshot_{0};
+        const volatile uint32_t* markers_{nullptr}; // mapped, one per queue
+        std::atomic<bool> lost_{false};
+        std::function<void()> lost_hook_{};
+        uint32_t resolves_since_reap_{0};
+        std::map<uint64_t, FailedImport> failed_{}; // keyed by base
+        ImportFailure last_failure_{ImportFailure::none};
+        uint64_t import_failures_{0};
+        uint64_t import_generation_{0}; // bumped whenever imports_ changes
+        uint64_t table_generation_{~uint64_t{0}};
+        VkImport table_{};                // the current address table (memory + buffer)
+        VkDeviceSize table_size_{0};
+
+        // Driver compile admission (createShader), chosen per driver when the device is created.
+        struct CompileModel
+        {
+            uint64_t bytes_per_word{0};  // estimated compiler heap per SPIR-V word
+            uint64_t estimate_cap{0};    // upper bound of one compile's estimate
+            uint64_t budget{0};          // estimates admitted at once (one compile always runs)
+            uint64_t max_words{0};       // larger modules are not compiled (0 = no limit)
+            uint64_t cache_min_words{0}; // smaller modules are compiled from SPIR-V every time (no binary cache)
+        };
+        CompileModel compile_model_{};
+        uint64_t compile_private_limit_{0}; // resident private memory past which no further compile is admitted
+        std::mutex compile_mutex_{};
+        std::condition_variable compile_cv_{};
+        uint64_t compile_bytes_in_flight_{0}; // estimated driver heap of the admitted large compiles
+        VkResult compileShader(const VkShaderCreateInfoEXT& info, uint32_t dispatch_blocks, VkShaderEXT* out);
+        // Live shader objects and their SPIR-V sizes, for mem_stats::category::vk_shaders.
+        std::mutex shader_sizes_mutex_{};
+        std::unordered_map<VkShaderEXT, size_t> shader_sizes_{};
+
+        // Persistent driver binaries of the admission-gated (large) compiles; an empty directory disables it.
+        std::string shaderCacheName(const VkShaderCreateInfoEXT& info) const;
+        bool loadCachedShader(const VkShaderCreateInfoEXT& info, const std::filesystem::path& path, VkShaderEXT* out);
+        void storeCachedShader(VkShaderEXT shader, const std::filesystem::path& path);
+        std::filesystem::path shader_cache_dir_{};
+
+        std::mutex arena_mutex_{};
+        std::vector<std::unique_ptr<VkDescriptorArena>> arenas_{};
+        std::vector<VkDescriptorArena*> free_arenas_{};
+    };
+} // namespace ame::xbox::d3d12

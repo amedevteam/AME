@@ -1,0 +1,89 @@
+#pragma once
+
+// Internal wiring between the HLE modules and HleRegistry.
+
+#include "xbox/hle_com.hpp"
+#include "xbox/hle_registry.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace ame::xbox
+{
+    // Process-wide environment set by hleConfigure().
+    const HleEnvironment& environment() noexcept;
+
+    void registerXmemExports(HleRegistry& reg);
+    void registerXgameruntimeExports(HleRegistry& reg);
+    void registerDstorageExports(HleRegistry& reg);
+    void registerGameinputExports(HleRegistry& reg);
+    void registerAudioExports(HleRegistry& reg);
+    void registerGraphicsExports(HleRegistry& reg);
+    void registerAppcoreExports(HleRegistry& reg);
+    void registerCombaseExports(HleRegistry& reg);
+    void registerWs232Exports(HleRegistry& reg);
+    void registerSystemDllExports(HleRegistry& reg);
+    void registerUser32Exports(HleRegistry& reg);
+
+    // Copies between host memory and console physical pages (frame numbers from XMemAllocatePhysicalPages),
+    // starting `page_offset` bytes into the first page. False if a page is not allocated.
+    bool xmemCopyPhysical(const uint64_t* page_array, size_t page_offset, void* host, size_t size,
+                            bool to_physical) noexcept;
+
+    // True when every 64 KiB page of [va, va + pages * 64 KiB) shows a physical page (XMemMapPhysicalPages).
+    bool xmemPagesMapped(uint64_t va, size_t pages) noexcept;
+    // The physical page behind each mapped 64 KiB page of `va`, for GPU imports that cannot go through the
+    // (possibly page-by-page) guest mapping itself. False if a page is not mapped.
+    struct XmemPageView
+    {
+        uint64_t host;    // address of the page in its chunk's permanent host view
+        intptr_t section; // platform::VmSectionHandle of the chunk
+        uint64_t offset;  // of the page in the section
+    };
+    bool xmemPageViews(uint64_t va, size_t pages, XmemPageView* views) noexcept;
+    // Other host addresses that show the bytes of [va, va + size): for each mapped physical page, its permanent host
+    // view (where DirectStorage writes physical destinations) and every other VA it is mapped at. Unmapped parts of
+    // the range add nothing. Write tracking is per view, so a range's tracker watches these too.
+    struct XmemRange
+    {
+        uint64_t va;
+        uint64_t size;
+    };
+    void xmemPageAliases(uint64_t va, uint64_t size, std::vector<XmemRange>& out);
+    // Called (outside xmem's lock) with the host view of every page XMemFreePhysicalPages releases, so GPU imports
+    // that pin the old page can be dropped before the page is handed out again.
+    void xmemSetPageReleaseHook(void (*hook)(uint64_t host)) noexcept;
+    // Called (outside xmem's lock) with every range whose physical page mappings changed (XMemMapPhysicalPages,
+    // its scatter form, GPU page-table copies), so GPU imports that pinned the old pages can be dropped.
+    void xmemSetMappingChangeHook(void (*hook)(uint64_t va, uint64_t size)) noexcept;
+    // GPU page-table copies in the UMA model (GPU VA == CPU VA): page i at `destination_va` becomes another view of
+    // the physical page mapped at `source_vas[i]` (0 maps a shared null page). The destination must lie inside an
+    // XMemVirtualAlloc MEM_64K_PAGES reservation and every source must be a mapped physical page.
+    bool xmemAliasPages(uint64_t destination_va, std::span<const uint64_t> source_vas) noexcept;
+
+    // XMemAlloc / XMemFree as titles see them, title allocation hooks included. Other HLE modules allocate
+    // through these where the console runtime does (d3d12_xs heaps), because titles hook specific allocations.
+    void* xmemAlloc(size_t size, uint64_t attributes) noexcept;
+    void xmemFree(void* ptr, uint64_t attributes) noexcept;
+
+    // Auto-assigned graphics addresses lie in [4 GiB, end) (graphics-memory-overview.md); D3D12ConfigureVirtualMemoryX
+    // sets the end from the GPU page table size.
+    void xmemSetGraphicsAddressEnd(uint64_t end) noexcept;
+
+    // The title's first top-level window (CreateWindowExA), 0 before it exists. GameOS shows exactly one
+    // window per title; it is the one presented to environment().window.
+    uint64_t user32MainWindow() noexcept;
+
+    // CoCreateInstance for the MMDevice API classes (CLSID_MMDeviceEnumerator); kHrClassNotRegistered otherwise.
+    Hresult mmdevapiCreateInstance(const Guid& clsid, const Guid& iid, void** out);
+    // Stops the audio endpoint clock thread.
+    void mmdevapiShutdown() noexcept;
+
+    void xasyncShutdown() noexcept;
+    // Stops the d3d12_xs fence waiter and drains the GPU.
+    void graphicsShutdown() noexcept;
+    // Stops the GameInput device-callback thread.
+    void gameinputShutdown() noexcept;
+} // namespace ame::xbox

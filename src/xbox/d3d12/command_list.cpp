@@ -1,0 +1,841 @@
+// ID3D12GraphicsCommandList recording and ID3D12CommandQueue.
+
+#include "xbox/d3d12/d3d12x_internal.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <mutex>
+#include <set>
+#include <utility>
+
+namespace ame::xbox::d3d12
+{
+    namespace
+    {
+        using Cmd = RecordedCommand;
+
+        template <class T>
+        void logOnce(std::atomic<bool>& flag, const char* fmt, T arg)
+        {
+            if (!flag.exchange(true))
+            {
+                AME_LOG_WARN("d3d12_xs", fmt, arg);
+            }
+        }
+
+        void record(CommandListObj* self, const Cmd& c)
+        {
+            if (!self->open)
+            {
+                static std::atomic<bool> logged{false};
+                logOnce(logged, "command recorded into a closed list %p", static_cast<void*>(self));
+                return;
+            }
+            self->commands.push_back(c);
+        }
+
+        uint32_t AME_WINABI list_get_type(CommandListObj* self)
+        {
+            return self->g.type;
+        }
+
+        Hresult AME_WINABI list_close(CommandListObj* self)
+        {
+            self->open = false;
+            return kHrOk;
+        }
+
+        void AME_WINABI list_set_pipeline_state(CommandListObj* self, PipelineStateObj* pso)
+        {
+            if (pso)
+            {
+                objectAddRef(pso->refCount());
+                self->referenced_psos.push_back(pso);
+            }
+            record(self, {.op = Cmd::Kind::set_pipeline, .a = reinterpret_cast<uint64_t>(pso)});
+        }
+
+        Hresult AME_WINABI list_reset(CommandListObj* self, CommandAllocatorObj* allocator,
+                                      PipelineStateObj* pso)
+        {
+            self->clearRecording();
+            self->open = true;
+            self->allocator = allocator;
+            if (pso)
+            {
+                list_set_pipeline_state(self, pso);
+            }
+            return kHrOk;
+        }
+
+        Hresult AME_WINABI list_reset_x(CommandListObj* self, CommandAllocatorObj* allocator, PipelineStateObj* pso,
+                                        uint32_t /*flags*/)
+        {
+            return list_reset(self, allocator, pso);
+        }
+
+        void AME_WINABI list_resource_barrier_x(CommandListObj* self, uint32_t count, const ResourceBarrier* b,
+                                                uint32_t /*flags*/, void* /*actions*/);
+
+        // Scratch memory that lives as long as the list's allocator is not reset (constants and arguments the title
+        // writes for this list's GPU work). An unimplemented slot returned E_NOTIMPL as the pointer, so the title
+        // wrote through it and handed the GPU garbage addresses (the device loss at the first world frames).
+        void* AME_WINABI list_allocate_from_command_allocator_x(CommandListObj* self, uint32_t size,
+                                                                uint32_t alignment)
+        {
+            void* p = self->allocator ? self->allocator->allocate(size, alignment) : nullptr;
+            if (!p)
+            {
+                AME_LOG_WARN("d3d12_xs", "AllocateFromCommandAllocatorX(%u, %u) failed%s", size, alignment,
+                             self->allocator ? "" : ": the list has no allocator");
+            }
+            return p;
+        }
+
+        void AME_WINABI list_clear_state(CommandListObj* self, PipelineStateObj* pso)
+        {
+            record(self, {.op = Cmd::Kind::set_root_signature, .a = 0});
+            list_set_pipeline_state(self, pso);
+        }
+
+        void AME_WINABI list_dispatch(CommandListObj* self, uint32_t x, uint32_t y, uint32_t z)
+        {
+            record(self, {.op = Cmd::Kind::dispatch, .xyz = {x, y, z}});
+        }
+
+        void AME_WINABI list_dispatch_x(CommandListObj* self, uint32_t x, uint32_t y, uint32_t z, uint32_t /*flags*/)
+        {
+            list_dispatch(self, x, y, z);
+        }
+
+        void AME_WINABI list_copy_buffer_region(CommandListObj* self, ResourceObj* dst, uint64_t dst_offset,
+                                                ResourceObj* src, uint64_t src_offset, uint64_t bytes)
+        {
+            if (!dst || !src || !bytes)
+            {
+                return;
+            }
+            record(self, {.op = Cmd::Kind::copy_buffer, .a = dst->va + dst_offset, .b = src->va + src_offset,
+                          .size = bytes});
+        }
+
+        void AME_WINABI list_copy_resource(CommandListObj* self, ResourceObj* dst, ResourceObj* src)
+        {
+            if (!dst || !src)
+            {
+                return;
+            }
+            // UMA and identical descs: the resource is its memory, whatever the layout.
+            record(self, {.op = Cmd::Kind::copy_buffer, .a = dst->va, .b = src->va, .size = std::min(dst->size, src->size)});
+        }
+
+        void AME_WINABI list_copy_resource_x(CommandListObj* self, ResourceObj* dst, ResourceObj* src,
+                                             uint32_t /*flags*/)
+        {
+            list_copy_resource(self, dst, src);
+        }
+
+        void AME_WINABI list_copy_memory_x(CommandListObj* self, GpuVa dst, GpuVa src, uint64_t bytes,
+                                           uint32_t /*flags*/)
+        {
+            if (dst && src && bytes)
+            {
+                record(self, {.op = Cmd::Kind::copy_buffer, .a = dst, .b = src, .size = bytes});
+            }
+        }
+
+        void AME_WINABI listResourceBarrier(CommandListObj* self, uint32_t count, const ResourceBarrier* /*b*/)
+        {
+            // Every barrier is a full memory barrier: correct for buffers, which is all that exists so far.
+            if (count && (self->commands.empty() || self->commands.back().op != Cmd::Kind::barrier))
+            {
+                record(self, {.op = Cmd::Kind::barrier});
+            }
+        }
+
+        void AME_WINABI list_resource_barrier_x(CommandListObj* self, uint32_t count, const ResourceBarrier* b,
+                                                uint32_t /*flags*/, void* /*actions*/)
+        {
+            listResourceBarrier(self, count, b);
+        }
+
+        void AME_WINABI list_sync_x(CommandListObj* self, uint32_t /*sync*/, uint32_t /*control*/, GpuVa /*base*/,
+                                    size_t /*size*/)
+        {
+            listResourceBarrier(self, 1, nullptr);
+        }
+
+        void AME_WINABI list_set_descriptor_heaps(CommandListObj* self, uint32_t count, void* const* heaps)
+        {
+            // Tables carry absolute handles; the heap bases are only user data for dynamically indexed resources
+            // (FSSM root entries 5 and 6).
+            Cmd c{.op = Cmd::Kind::set_descriptor_heaps};
+            for (uint32_t i = 0; heaps && i < count; ++i)
+            {
+                const auto* h = static_cast<const DescriptorHeapObj*>(heaps[i]);
+                if (!h)
+                {
+                    continue;
+                }
+                if (h->desc.type == kDescriptorHeapTypeCbvSrvUav)
+                {
+                    c.a = reinterpret_cast<uint64_t>(h->base);
+                }
+                else if (h->desc.type == kDescriptorHeapTypeSampler || h->desc.type == kDescriptorHeapTypeXboxSamplerUnbounded)
+                {
+                    c.b = reinterpret_cast<uint64_t>(h->base);
+                }
+            }
+            record(self, c);
+        }
+
+        void AME_WINABI list_set_compute_root_signature(CommandListObj* self, RootSignatureObj* rs)
+        {
+            record(self, {.op = Cmd::Kind::set_root_signature, .a = reinterpret_cast<uint64_t>(rs)});
+        }
+
+        void AME_WINABI list_set_compute_root_table(CommandListObj* self, uint32_t index, GpuDescriptorHandle h)
+        {
+            record(self, {.op = Cmd::Kind::set_root_table, .index = index, .a = h.ptr});
+        }
+
+        void AME_WINABI list_set_compute_root_constants(CommandListObj* self, uint32_t index, uint32_t count,
+                                                        const uint32_t* values, uint32_t offset)
+        {
+            if (!values || !count)
+            {
+                return;
+            }
+            Cmd c{.op = Cmd::Kind::set_root_constants, .index = index, .count = count};
+            c.b = offset;
+            c.constants_offset = static_cast<uint32_t>(self->constants.size());
+            self->constants.insert(self->constants.end(), values, values + count);
+            record(self, c);
+        }
+
+        void AME_WINABI list_set_compute_root_constant(CommandListObj* self, uint32_t index, uint32_t value,
+                                                       uint32_t offset)
+        {
+            list_set_compute_root_constants(self, index, 1, &value, offset);
+        }
+
+        void AME_WINABI list_set_compute_root_va(CommandListObj* self, uint32_t index, GpuVa va)
+        {
+            record(self, {.op = Cmd::Kind::set_root_va, .index = index, .a = va});
+        }
+
+        void AME_WINABI list_marker(CommandListObj* /*self*/, uint32_t /*meta*/, const void* /*data*/, uint32_t /*size*/)
+        {
+        }
+
+        void AME_WINABI list_end_event(CommandListObj* /*self*/)
+        {
+        }
+
+        void AME_WINABI list_set_graphics_root_signature(CommandListObj* self, RootSignatureObj* rs)
+        {
+            record(self, {.op = Cmd::Kind::set_root_signature, .graphics = true, .a = reinterpret_cast<uint64_t>(rs)});
+        }
+
+        void AME_WINABI list_set_graphics_root_table(CommandListObj* self, uint32_t index, GpuDescriptorHandle h)
+        {
+            record(self, {.op = Cmd::Kind::set_root_table, .graphics = true, .index = index, .a = h.ptr});
+        }
+
+        void AME_WINABI list_set_graphics_root_constants(CommandListObj* self, uint32_t index, uint32_t count,
+                                                         const uint32_t* values, uint32_t offset)
+        {
+            if (!values || !count)
+            {
+                return;
+            }
+            Cmd c{.op = Cmd::Kind::set_root_constants, .graphics = true, .index = index, .count = count};
+            c.b = offset;
+            c.constants_offset = static_cast<uint32_t>(self->constants.size());
+            self->constants.insert(self->constants.end(), values, values + count);
+            record(self, c);
+        }
+
+        void AME_WINABI list_set_graphics_root_constant(CommandListObj* self, uint32_t index, uint32_t value,
+                                                        uint32_t offset)
+        {
+            list_set_graphics_root_constants(self, index, 1, &value, offset);
+        }
+
+        void AME_WINABI list_set_graphics_root_va(CommandListObj* self, uint32_t index, GpuVa va)
+        {
+            record(self, {.op = Cmd::Kind::set_root_va, .graphics = true, .index = index, .a = va});
+        }
+
+        template <class T>
+        void recordData(CommandListObj* self, Cmd c, const T* items, size_t n)
+        {
+            c.data_offset = static_cast<uint32_t>(self->data.size());
+            const auto* p = reinterpret_cast<const uint8_t*>(items);
+            self->data.insert(self->data.end(), p, p + n * sizeof(T));
+            record(self, c);
+        }
+
+        void AME_WINABI list_ia_set_primitive_topology(CommandListObj* self, uint32_t topology)
+        {
+            record(self, {.op = Cmd::Kind::set_topology, .index = topology});
+        }
+
+        void AME_WINABI list_rs_set_viewports(CommandListObj* self, uint32_t count, const Viewport* vps)
+        {
+            if (vps && count)
+            {
+                recordData(self, {.op = Cmd::Kind::set_viewports, .count = std::min<uint32_t>(count, 16)}, vps,
+                            std::min<uint32_t>(count, 16));
+            }
+        }
+
+        void AME_WINABI list_rs_set_scissor_rects(CommandListObj* self, uint32_t count, const Rect* rects)
+        {
+            if (rects && count)
+            {
+                recordData(self, {.op = Cmd::Kind::set_scissors, .count = std::min<uint32_t>(count, 16)}, rects,
+                            std::min<uint32_t>(count, 16));
+            }
+        }
+
+        void AME_WINABI list_om_set_blend_factor(CommandListObj* self, const float* rgba)
+        {
+            const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            recordData(self, {.op = Cmd::Kind::set_blend_factor}, rgba ? rgba : one, 4);
+        }
+
+        void AME_WINABI list_om_set_stencil_ref(CommandListObj* self, uint32_t ref)
+        {
+            record(self, {.op = Cmd::Kind::set_stencil_ref, .index = ref});
+        }
+
+        void AME_WINABI list_om_set_depth_bounds_x(CommandListObj* self, float min, float max)
+        {
+            const float bounds[2] = {min, max};
+            recordData(self, {.op = Cmd::Kind::set_depth_bounds}, bounds, 2);
+        }
+
+        void AME_WINABI list_ia_set_index_buffer(CommandListObj* self, const IndexBufferView* view)
+        {
+            const IndexBufferView none{};
+            recordData(self, {.op = Cmd::Kind::set_index_buffer}, view ? view : &none, 1);
+        }
+
+        void AME_WINABI list_ia_set_vertex_buffers(CommandListObj* self, uint32_t start, uint32_t count,
+                                                   const VertexBufferView* views)
+        {
+            if (start >= 32 || count == 0)
+            {
+                return;
+            }
+            count = std::min(count, 32 - start);
+            std::vector<VertexBufferView> v(count);
+            if (views)
+            {
+                std::copy(views, views + count, v.begin());
+            }
+            recordData(self, {.op = Cmd::Kind::set_vertex_buffers, .index = start, .count = count}, v.data(), count);
+        }
+
+        TargetViewDescriptor readTargetView(CpuDescriptorHandle h)
+        {
+            TargetViewDescriptor v{};
+            if (h.ptr)
+            {
+                std::memcpy(&v, reinterpret_cast<const void*>(h.ptr), sizeof(v));
+            }
+            if (v.magic != kTargetViewMagic)
+            {
+                v = {};
+            }
+            return v;
+        }
+
+        void AME_WINABI list_om_set_render_targets(CommandListObj* self, uint32_t count,
+                                                   const CpuDescriptorHandle* rtvs, uint32_t single_range,
+                                                   const CpuDescriptorHandle* dsv)
+        {
+            count = std::min(count, kMaxRenderTargets);
+            std::vector<TargetViewDescriptor> views;
+            for (uint32_t i = 0; i < count && rtvs; ++i)
+            {
+                // A single handle to a range: consecutive descriptors at the RTV increment.
+                const CpuDescriptorHandle h = single_range ? CpuDescriptorHandle{rtvs[0].ptr + uint64_t(i) * kRtvDescriptorBytes}
+                                                             : rtvs[i];
+                views.push_back(readTargetView(h));
+            }
+            views.push_back(dsv ? readTargetView(*dsv) : TargetViewDescriptor{});
+            recordData(self, {.op = Cmd::Kind::set_render_targets, .count = static_cast<uint32_t>(views.size() - 1)},
+                        views.data(), views.size());
+        }
+
+        struct ClearPayload
+        {
+            TargetViewDescriptor view;
+            float color[4];
+        };
+
+        void AME_WINABI list_clear_render_target_view(CommandListObj* self, CpuDescriptorHandle rtv,
+                                                      const float* color, uint32_t rect_count, const Rect* rects)
+        {
+            ClearPayload p{readTargetView(rtv), {0, 0, 0, 0}};
+            if (color)
+            {
+                std::copy(color, color + 4, p.color);
+            }
+            if (p.view.magic == 0)
+            {
+                return;
+            }
+            Cmd c{.op = Cmd::Kind::clear_rtv, .count = rects ? rect_count : 0u};
+            c.data_offset = static_cast<uint32_t>(self->data.size());
+            const auto* bytes = reinterpret_cast<const uint8_t*>(&p);
+            self->data.insert(self->data.end(), bytes, bytes + sizeof(p));
+            if (rects && rect_count)
+            {
+                const auto* rb = reinterpret_cast<const uint8_t*>(rects);
+                self->data.insert(self->data.end(), rb, rb + rect_count * sizeof(Rect));
+            }
+            record(self, c);
+        }
+
+        void AME_WINABI list_clear_depth_stencil_view(CommandListObj* self, CpuDescriptorHandle dsv, uint32_t flags,
+                                                      float depth, uint8_t stencil, uint32_t rect_count, const Rect* rects)
+        {
+            ClearPayload p{readTargetView(dsv), {depth, static_cast<float>(stencil), 0, 0}};
+            if (p.view.magic == 0)
+            {
+                return;
+            }
+            Cmd c{.op = Cmd::Kind::clear_dsv, .index = flags, .count = rects ? rect_count : 0u};
+            c.data_offset = static_cast<uint32_t>(self->data.size());
+            const auto* bytes = reinterpret_cast<const uint8_t*>(&p);
+            self->data.insert(self->data.end(), bytes, bytes + sizeof(p));
+            if (rects && rect_count)
+            {
+                const auto* rb = reinterpret_cast<const uint8_t*>(rects);
+                self->data.insert(self->data.end(), rb, rb + rect_count * sizeof(Rect));
+            }
+            record(self, c);
+        }
+
+        void AME_WINABI list_copy_texture_region(CommandListObj* self, const TextureCopyLocation* dst, uint32_t x,
+                                                 uint32_t y, uint32_t z, const TextureCopyLocation* src,
+                                                 const Box* src_box)
+        {
+            if (!dst || !src || !dst->resource || !src->resource)
+            {
+                return;
+            }
+            TextureCopyPayload p{};
+            const auto* d = guestCast<ResourceObj>(reinterpret_cast<void*>(dst->resource));
+            const auto* s = guestCast<ResourceObj>(reinterpret_cast<void*>(src->resource));
+            p.dst = {d->va, d->desc, *dst};
+            p.src = {s->va, s->desc, *src};
+            p.dst_xyz[0] = x;
+            p.dst_xyz[1] = y;
+            p.dst_xyz[2] = z;
+            if (src_box)
+            {
+                p.has_box = 1;
+                p.src_box = *src_box;
+            }
+            recordData(self, {.op = Cmd::Kind::copy_texture}, &p, 1);
+        }
+
+        void AME_WINABI listCopyTextureRegionX(CommandListObj* self, const TextureCopyLocation* dst, uint32_t x,
+                                                   uint32_t y, uint32_t z, const TextureCopyLocation* src,
+                                                   const Box* src_box, uint32_t /*flags*/)
+        {
+            list_copy_texture_region(self, dst, x, y, z, src, src_box);
+        }
+
+        void AME_WINABI list_draw_instanced(CommandListObj* self, uint32_t vertices, uint32_t instances,
+                                            uint32_t first_vertex, uint32_t first_instance)
+        {
+            const DrawArguments a{vertices, instances, first_vertex, first_instance};
+            if (vertices && instances)
+            {
+                recordData(self, {.op = Cmd::Kind::draw}, &a, 1);
+            }
+        }
+
+        void AME_WINABI list_draw_indexed_instanced(CommandListObj* self, uint32_t indices, uint32_t instances,
+                                                    uint32_t first_index, int32_t base_vertex, uint32_t first_instance)
+        {
+            const DrawIndexedArguments a{indices, instances, first_index, base_vertex, first_instance};
+            if (indices && instances)
+            {
+                recordData(self, {.op = Cmd::Kind::draw_indexed}, &a, 1);
+            }
+        }
+
+        void AME_WINABI list_dispatch_mesh(CommandListObj* self, uint32_t x, uint32_t y, uint32_t z)
+        {
+            record(self, {.op = Cmd::Kind::dispatch_mesh, .xyz = {x, y, z}});
+        }
+
+        void AME_WINABI list_execute_indirect(CommandListObj* self, CommandSignatureObj* sig, uint32_t max_count,
+                                              ResourceObj* args, uint64_t args_offset, ResourceObj* count_buffer,
+                                              uint64_t count_offset)
+        {
+            if (!sig || !args || max_count == 0)
+            {
+                return;
+            }
+            {
+                static std::mutex mutex;
+                static std::set<std::pair<const void*, uint32_t>> seen;
+                std::lock_guard lock(mutex);
+                if (seen.emplace(sig, max_count).second)
+                {
+                    AME_LOG_DEBUG("d3d12_xs", "ExecuteIndirect: signature %p, max %u, args 0x%llX, count 0x%llX",
+                                  static_cast<void*>(sig), max_count,
+                                  static_cast<unsigned long long>(args->va + args_offset),
+                                  static_cast<unsigned long long>(count_buffer ? count_buffer->va + count_offset : 0));
+                }
+            }
+            record(self, {.op = Cmd::Kind::execute_indirect,
+                          .count = max_count,
+                          .a = reinterpret_cast<uint64_t>(sig),
+                          .b = args->va + args_offset,
+                          .size = count_buffer ? count_buffer->va + count_offset : 0});
+        }
+
+        void AME_WINABI list_write32_bop_x(CommandListObj* self, GpuVa dst, uint32_t value, uint32_t /*flush*/,
+                                           uint32_t flags)
+        {
+            if (dst)
+            {
+                record(self, {.op = Cmd::Kind::write_value, .index = flags, .count = 4, .a = dst, .b = value});
+            }
+        }
+
+        void AME_WINABI list_write64_bop_x(CommandListObj* self, GpuVa dst, uint64_t value, uint32_t /*flush*/,
+                                           uint32_t flags)
+        {
+            if (dst)
+            {
+                record(self, {.op = Cmd::Kind::write_value, .index = flags, .count = 8, .a = dst, .b = value});
+            }
+        }
+
+        // A GPU wait on a memory word (memory_wait.hpp); flags only pick the CP engine.
+        void AME_WINABI listWait32X(CommandListObj* self, GpuVa address, uint32_t func, uint32_t ref, uint32_t mask,
+                                      uint32_t /*flags*/)
+        {
+            if (address)
+            {
+                record(self, {.op = Cmd::Kind::wait_value, .index = func, .count = 4, .a = address, .b = ref, .size = mask});
+            }
+        }
+
+        void AME_WINABI list_wait64_x(CommandListObj* self, GpuVa address, uint32_t func, uint64_t ref,
+                                      uint32_t /*flags*/)
+        {
+            if (address)
+            {
+                record(self, {.op = Cmd::Kind::wait_value, .index = func, .count = 8, .a = address, .b = ref,
+                              .size = ~uint64_t{0}});
+            }
+        }
+
+        void AME_WINABI list_begin_query(CommandListObj* self, QueryHeapObj* heap, uint32_t type, uint32_t index)
+        {
+            if (heap)
+            {
+                record(self, {.op = Cmd::Kind::begin_query, .index = index, .count = type,
+                              .a = reinterpret_cast<uint64_t>(heap)});
+            }
+        }
+
+        void AME_WINABI list_end_query(CommandListObj* self, QueryHeapObj* heap, uint32_t type, uint32_t index)
+        {
+            if (heap)
+            {
+                record(self, {.op = Cmd::Kind::end_query, .index = index, .count = type,
+                              .a = reinterpret_cast<uint64_t>(heap)});
+            }
+        }
+
+        void AME_WINABI list_resolve_query_data(CommandListObj* self, QueryHeapObj* heap, uint32_t type,
+                                                uint32_t start, uint32_t count, ResourceObj* dst, uint64_t offset)
+        {
+            if (heap && dst && count)
+            {
+                record(self, {.op = Cmd::Kind::resolve_query, .index = start, .count = count, .xyz = {type, 0, 0},
+                              .a = reinterpret_cast<uint64_t>(heap), .b = dst->va + offset});
+            }
+        }
+
+        void AME_WINABI list_barrier(CommandListObj* self, uint32_t groups, const BarrierGroup* /*g*/)
+        {
+            // Every image stays in GENERAL; layout transitions reduce to the global memory barrier.
+            listResourceBarrier(self, groups, nullptr);
+        }
+
+        void AME_WINABI list_ignore_bool(CommandListObj* /*self*/, uint32_t /*value*/)
+        {
+            // SetPixelShaderDepthForceZOrderX: a hardware ordering hint.
+        }
+
+        void AME_WINABI list_set_sample_mask_x(CommandListObj* /*self*/, uint64_t /*quad_mask*/)
+        {
+            // OMSetSampleMaskX: a per-quad 16-sample mask; the PSO sample mask still applies.
+        }
+
+        void AME_WINABI list_set_shading_rate(CommandListObj* /*self*/, uint32_t /*rate*/, const uint32_t* /*combiners*/)
+        {
+            // Variable-rate shading is an optimisation; full rate is always correct.
+        }
+
+        const FunctionTable<slots::ID3D12GraphicsCommandList8>& listTableStorage()
+        {
+            using L = slots::ID3D12GraphicsCommandList;
+            static const FunctionTable<slots::ID3D12GraphicsCommandList8> table = [] {
+                FunctionTable<slots::ID3D12GraphicsCommandList8> t;
+                addObjectMethods<CommandListObj>(t);
+                t.impl<slots::ID3D12CommandList::GetType, &list_get_type>();
+                t.impl<slots::ID3D12GraphicsCommandList::Close, &list_close>();
+                t.impl<slots::ID3D12GraphicsCommandList::Reset, &list_reset>();
+                t.impl<slots::ID3D12GraphicsCommandList::ClearState, &list_clear_state>();
+                t.impl<slots::ID3D12GraphicsCommandList::Dispatch, &list_dispatch>();
+                t.impl<slots::ID3D12GraphicsCommandList::CopyBufferRegion, &list_copy_buffer_region>();
+                t.impl<slots::ID3D12GraphicsCommandList::CopyResource, &list_copy_resource>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetPipelineState, &list_set_pipeline_state>();
+                t.impl<slots::ID3D12GraphicsCommandList::ResourceBarrier, &listResourceBarrier>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetDescriptorHeaps, &list_set_descriptor_heaps>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetComputeRootSignature, &list_set_compute_root_signature>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetComputeRootDescriptorTable, &list_set_compute_root_table>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetComputeRoot32BitConstant, &list_set_compute_root_constant>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetComputeRoot32BitConstants, &list_set_compute_root_constants>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetComputeRootConstantBufferView, &list_set_compute_root_va>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetComputeRootShaderResourceView, &list_set_compute_root_va>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView, &list_set_compute_root_va>();
+                t.stub<slots::ID3D12GraphicsCommandList::SetMarker, &list_marker>();
+                t.stub<slots::ID3D12GraphicsCommandList::BeginEvent, &list_marker>();
+                t.stub<slots::ID3D12GraphicsCommandList::EndEvent, &list_end_event>();
+                t.impl<slots::ID3D12GraphicsCommandList::CopyMemoryToMemoryX, &list_copy_memory_x>();
+                t.impl<slots::ID3D12GraphicsCommandList::DispatchX, &list_dispatch_x>();
+                t.impl<slots::ID3D12GraphicsCommandList::CopyResourceX, &list_copy_resource_x>();
+                t.impl<slots::ID3D12GraphicsCommandList6::SyncTopOfPipeX, &list_sync_x>();
+                t.impl<slots::ID3D12GraphicsCommandList6::SyncBottomOfPipeX, &list_sync_x>();
+                t.impl<slots::ID3D12GraphicsCommandList6::ResetX, &list_reset_x>();
+                t.impl<slots::ID3D12GraphicsCommandList8::AllocateFromCommandAllocatorX,
+                       &list_allocate_from_command_allocator_x>();
+                t.impl<slots::ID3D12GraphicsCommandList6::ResourceBarrierX, &list_resource_barrier_x>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetGraphicsRootSignature, &list_set_graphics_root_signature>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable, &list_set_graphics_root_table>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstant, &list_set_graphics_root_constant>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstants, &list_set_graphics_root_constants>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView, &list_set_graphics_root_va>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView, &list_set_graphics_root_va>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView, &list_set_graphics_root_va>();
+                t.impl<slots::ID3D12GraphicsCommandList::IASetPrimitiveTopology, &list_ia_set_primitive_topology>();
+                t.impl<slots::ID3D12GraphicsCommandList::RSSetViewports, &list_rs_set_viewports>();
+                t.impl<slots::ID3D12GraphicsCommandList::RSSetScissorRects, &list_rs_set_scissor_rects>();
+                t.impl<slots::ID3D12GraphicsCommandList::OMSetBlendFactor, &list_om_set_blend_factor>();
+                t.impl<slots::ID3D12GraphicsCommandList::OMSetStencilRef, &list_om_set_stencil_ref>();
+                t.impl<slots::ID3D12GraphicsCommandList::OMSetDepthBoundsX, &list_om_set_depth_bounds_x>();
+                t.impl<slots::ID3D12GraphicsCommandList::IASetIndexBuffer, &list_ia_set_index_buffer>();
+                t.impl<slots::ID3D12GraphicsCommandList::IASetVertexBuffers, &list_ia_set_vertex_buffers>();
+                t.impl<slots::ID3D12GraphicsCommandList::OMSetRenderTargets, &list_om_set_render_targets>();
+                t.impl<slots::ID3D12GraphicsCommandList::ClearRenderTargetView, &list_clear_render_target_view>();
+                t.impl<slots::ID3D12GraphicsCommandList::ClearDepthStencilView, &list_clear_depth_stencil_view>();
+                t.impl<slots::ID3D12GraphicsCommandList::DrawInstanced, &list_draw_instanced>();
+                t.impl<slots::ID3D12GraphicsCommandList::DrawIndexedInstanced, &list_draw_indexed_instanced>();
+                t.impl<slots::ID3D12GraphicsCommandList::ExecuteIndirect, &list_execute_indirect>();
+                t.impl<slots::ID3D12GraphicsCommandList::CopyTextureRegion, &list_copy_texture_region>();
+                t.impl<slots::ID3D12GraphicsCommandList::CopyTextureRegionX, &listCopyTextureRegionX>();
+                t.impl<slots::ID3D12GraphicsCommandList::Write32BitValueBottomOfPipeX, &list_write32_bop_x>();
+                t.impl<slots::ID3D12GraphicsCommandList::Write64BitValueBottomOfPipeX, &list_write64_bop_x>();
+                t.impl<slots::ID3D12GraphicsCommandList::Wait32BitValueX, &listWait32X>();
+                t.impl<slots::ID3D12GraphicsCommandList::Wait64BitValueX, &list_wait64_x>();
+                t.stub<slots::ID3D12GraphicsCommandList::SetPixelShaderDepthForceZOrderX, &list_ignore_bool>();
+                t.impl<slots::ID3D12GraphicsCommandList::BeginQuery, &list_begin_query>();
+                t.impl<slots::ID3D12GraphicsCommandList::EndQuery, &list_end_query>();
+                t.impl<slots::ID3D12GraphicsCommandList::ResolveQueryData, &list_resolve_query_data>();
+                t.stub<slots::ID3D12GraphicsCommandList5::RSSetShadingRate, &list_set_shading_rate>();
+                t.impl<slots::ID3D12GraphicsCommandList6::DispatchMesh, &list_dispatch_mesh>();
+                t.stub<slots::ID3D12GraphicsCommandList6::OMSetSampleMaskX, &list_set_sample_mask_x>();
+                t.impl<slots::ID3D12GraphicsCommandList7::Barrier, &list_barrier>();
+                static_assert(L::Dispatch == 14);
+                return t;
+            }();
+            return table;
+        }
+
+        void AME_WINABI queue_execute_command_lists(CommandQueueObj* self, uint32_t count, CommandListObj* const* lists)
+        {
+            if (count && lists)
+            {
+                executeCommandLists(*self, count, lists);
+            }
+        }
+
+        void AME_WINABI queue_execute_command_lists_2x(CommandQueueObj* self, uint32_t count,
+                                                       CommandListObj* const* lists, uint64_t /*token*/,
+                                                       uint32_t /*flags*/)
+        {
+            queue_execute_command_lists(self, count, lists);
+        }
+
+        Hresult AME_WINABI queue_signal(CommandQueueObj* self, FenceObj* fence, uint64_t value)
+        {
+            if (!fence)
+            {
+                return kHrInvalidArg;
+            }
+            std::lock_guard fl(fence->mutex);
+            if (value <= fence->last_signaled)
+            {
+                static std::atomic<bool> logged{false};
+                logOnce(logged, "ID3D12CommandQueue::Signal: non-increasing value %llu ignored",
+                         static_cast<unsigned long long>(value));
+                return kHrOk;
+            }
+            fence->last_signaled = value;
+            VkBackend& vk = *self->dev->vk;
+            VkQueueState& q = *self->queue;
+            std::lock_guard lock(q.submit_mutex);
+            const std::pair<VkSemaphore, uint64_t> sig{fence->semaphore, value};
+            // Write the GetGpuAddressX mirror after all prior work on the queue, then signal.
+            VkCommandBuffer cb = VK_NULL_HANDLE;
+            if (auto mirror = vk.resolve(reinterpret_cast<uint64_t>(fence->value_mirror), sizeof(uint64_t)))
+            {
+                cb = vk.beginCommands(q);
+            }
+            if (cb != VK_NULL_HANDLE)
+            {
+                recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                auto mirror = vk.resolve(reinterpret_cast<uint64_t>(fence->value_mirror), sizeof(uint64_t));
+                vkCmdUpdateBuffer(cb, mirror->buffer, mirror->offset, sizeof(value), &value);
+                recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+                vkEndCommandBuffer(cb);
+                // The CPU stores the value on completion too: titles spin on the mirror from the CPU, and an import
+                // made from the page's physical memory (a dma-buf on RADV) can be a stale copy once the title remaps
+                // or frees that memory, so the GPU write alone may never reach the page the CPU reads.
+                const uint64_t done = vk.submit(q, std::span(&cb, 1), std::exchange(self->waits, {}), std::span(&sig, 1),
+                                                [&vk, &q, cb] { vk.freeCommands(q, cb); });
+                uint64_t* cpu_mirror = fence->value_mirror;
+                runAfterSubmission(vk, q, done, [cpu_mirror, value] { *cpu_mirror = std::max(*cpu_mirror, value); });
+            }
+            else
+            {
+                const uint64_t done = vk.submit(q, {}, std::exchange(self->waits, {}), std::span(&sig, 1), {});
+                // The mirror is not GPU-visible here (no host-pointer import): the CPU stores it on completion.
+                uint64_t* mirror = fence->value_mirror;
+                runAfterSubmission(vk, q, done, [mirror, value] { *mirror = std::max(*mirror, value); });
+            }
+            return kHrOk;
+        }
+
+        Hresult AME_WINABI queue_signal_x(CommandQueueObj* self, FenceObj* fence, uint64_t value, uint32_t /*flush*/)
+        {
+            return queue_signal(self, fence, value);
+        }
+
+        Hresult AME_WINABI queue_wait(CommandQueueObj* self, FenceObj* fence, uint64_t value)
+        {
+            if (!fence)
+            {
+                return kHrInvalidArg;
+            }
+            VkQueueState& q = *self->queue;
+            std::lock_guard lock(q.submit_mutex);
+            const std::pair<VkSemaphore, uint64_t> wait{fence->semaphore, value};
+            // Also a batch of its own, for submissions made elsewhere for this queue (PresentX).
+            self->dev->vk->submit(q, {}, std::span(&wait, 1), {}, {});
+            self->waits.push_back(wait);
+            return kHrOk;
+        }
+
+        Hresult AME_WINABI queue_get_timestamp_frequency(CommandQueueObj* self, uint64_t* freq)
+        {
+            if (!freq)
+            {
+                return kHrInvalidArg;
+            }
+            // Timestamps are the Vulkan device's ticks (10 ns on the Radeon, the console's 100 MHz clock).
+            const double period = self->dev->vk->timestampPeriodNs();
+            *freq = static_cast<uint64_t>(1e9 / (period > 0.0 ? period : 1.0));
+            return kHrOk;
+        }
+
+        void AME_WINABI queue_get_desc(CommandQueueObj* self, CommandQueueDesc* out)
+        {
+            if (out)
+            {
+                *out = self->desc;
+            }
+        }
+
+        void AME_WINABI queue_marker(CommandQueueObj* /*self*/, uint32_t /*meta*/, const void* /*data*/, uint32_t /*size*/)
+        {
+        }
+
+        void AME_WINABI queue_end_event(CommandQueueObj* /*self*/)
+        {
+        }
+
+        Hresult AME_WINABI queue_suspend_x(CommandQueueObj* /*self*/, uint32_t /*flags*/)
+        {
+            return kHrOk;
+        }
+
+        Hresult AME_WINABI queue_resume_x(CommandQueueObj* /*self*/)
+        {
+            return kHrOk;
+        }
+    } // namespace
+
+    void CommandListObj::clearRecording()
+    {
+        commands.clear();
+        constants.clear();
+        data.clear();
+        for (PipelineStateObj* p : referenced_psos)
+        {
+            objRelease(p);
+        }
+        referenced_psos.clear();
+    }
+
+    CommandListObj::~CommandListObj()
+    {
+        clearRecording();
+    }
+
+    const uint64_t* commandListTable() noexcept
+    {
+        return reinterpret_cast<const uint64_t*>(listTableStorage().address());
+    }
+
+    const uint64_t* commandQueueTable() noexcept
+    {
+        static const FunctionTable<slots::ID3D12CommandQueue> table = [] {
+            FunctionTable<slots::ID3D12CommandQueue> t;
+            addObjectMethods<CommandQueueObj>(t);
+            t.impl<slots::ID3D12CommandQueue::ExecuteCommandLists, &queue_execute_command_lists>();
+            t.stub<slots::ID3D12CommandQueue::SetMarker, &queue_marker>();
+            t.stub<slots::ID3D12CommandQueue::BeginEvent, &queue_marker>();
+            t.stub<slots::ID3D12CommandQueue::EndEvent, &queue_end_event>();
+            t.impl<slots::ID3D12CommandQueue::Signal, &queue_signal>();
+            t.impl<slots::ID3D12CommandQueue::Wait, &queue_wait>();
+            t.impl<slots::ID3D12CommandQueue::GetTimestampFrequency, &queue_get_timestamp_frequency>();
+            t.stub<slots::ID3D12CommandQueue::SuspendX, &queue_suspend_x>();
+            t.stub<slots::ID3D12CommandQueue::ResumeX, &queue_resume_x>();
+            t.impl<slots::ID3D12CommandQueue::SignalX, &queue_signal_x>();
+            t.impl<slots::ID3D12CommandQueue::GetDesc, &queue_get_desc>();
+            t.impl<slots::ID3D12CommandQueue::ExecuteCommandLists2X, &queue_execute_command_lists_2x>();
+            t.impl<slots::ID3D12CommandQueue::CopyPageMappingsX, &queueCopyPageMappingsX>();
+            t.impl<slots::ID3D12CommandQueue::ClearPageMappingsX, &queueClearPageMappingsX>();
+            t.impl<slots::ID3D12CommandQueue::CopyPageMappingsBatchX, &queueCopyPageMappingsBatchX>();
+            t.impl<slots::ID3D12CommandQueue::PresentX, &queuePresentX>();
+            return t;
+        }();
+        return reinterpret_cast<const uint64_t*>(table.address());
+    }
+
+} // namespace ame::xbox::d3d12

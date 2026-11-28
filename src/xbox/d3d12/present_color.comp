@@ -1,0 +1,95 @@
+#version 460
+// Converts the presented image from the title's colour space to the swapchain's: the GPU side of
+// present_color.cpp convert_color, which documents the steps. Compiled to present_color.spv by
+// tools/shaders/compile_spirv.py; the push constants are present_color.hpp's color_conversion.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst;
+
+layout(push_constant, std430) uniform color_conversion
+{
+    vec4 matrix[3]; // rows, xyz used
+    uint src_transfer; // 0 sRGB, 1 PQ, 2 linear
+    uint dst_transfer;
+    float src_scale;
+    float dst_scale;
+    float peak;
+    float reference_white;
+    ivec2 src_origin;
+    uvec2 extent;
+} pc;
+
+const float kPqM1 = 2610.0 / 16384.0;
+const float kPqM2 = 2523.0 / 4096.0 * 128.0;
+const float kPqC1 = 3424.0 / 4096.0;
+const float kPqC2 = 2413.0 / 4096.0 * 32.0;
+const float kPqC3 = 2392.0 / 4096.0 * 32.0;
+const float kToneKnee = 0.6;
+
+vec3 decode(uint t, vec3 v)
+{
+    if (t == 0u)
+    {
+        return mix(pow((v + 0.055) / 1.055, vec3(2.4)), v / 12.92, lessThanEqual(v, vec3(0.04045)));
+    }
+    if (t == 1u)
+    {
+        vec3 p = pow(max(v, vec3(0.0)), vec3(1.0 / kPqM2));
+        return pow(max(p - kPqC1, vec3(0.0)) / (kPqC2 - kPqC3 * p), vec3(1.0 / kPqM1));
+    }
+    return v;
+}
+
+vec3 encode(uint t, vec3 v)
+{
+    if (t == 0u)
+    {
+        v = clamp(v, 0.0, 1.0);
+        return mix(1.055 * pow(v, vec3(1.0 / 2.4)) - 0.055, v * 12.92, lessThanEqual(v, vec3(0.0031308)));
+    }
+    if (t == 1u)
+    {
+        vec3 p = pow(clamp(v, 0.0, 1.0), vec3(kPqM1));
+        return pow((kPqC1 + kPqC2 * p) / (1.0 + kPqC3 * p), vec3(kPqM2));
+    }
+    return v;
+}
+
+float tone_map(float x, float peak)
+{
+    if (peak <= 1.0)
+    {
+        return min(x, 1.0);
+    }
+    if (x <= kToneKnee)
+    {
+        return x;
+    }
+    float u = (x - kToneKnee) / (1.0 - kToneKnee);
+    float w = (peak - kToneKnee) / (1.0 - kToneKnee);
+    return kToneKnee + (1.0 - kToneKnee) * (u * (1.0 + u / (w * w)) / (1.0 + u));
+}
+
+void main()
+{
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(p, pc.extent)))
+    {
+        return;
+    }
+    vec4 texel = texelFetch(src, pc.src_origin + ivec2(p), 0);
+    vec3 nits = decode(pc.src_transfer, texel.rgb) * pc.src_scale;
+    vec3 v = max(vec3(dot(pc.matrix[0].xyz, nits), dot(pc.matrix[1].xyz, nits), dot(pc.matrix[2].xyz, nits)),
+                 vec3(0.0));
+    if (pc.peak > 0.0)
+    {
+        float m = max(v.r, max(v.g, v.b)) / pc.reference_white;
+        if (m > 0.0)
+        {
+            v *= tone_map(m, pc.peak) / m;
+        }
+    }
+    imageStore(dst, ivec2(p), vec4(encode(pc.dst_transfer, v * pc.dst_scale), 1.0));
+}
