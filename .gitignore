@@ -1,0 +1,30 @@
+build/
+scratch/
+*.spv
+!src/xbox/d3d12/*.spv
+*.o
+*.a
+*.so
+*.dll
+!sysroot/**/*.dll
+*.exe
+compile_commands.json
+.cache/
+
+# IDA Pro
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+*.i64
+*.idb
+
+# Claude Code agent worktrees
+.claude/worktrees/
+
+# Python bytecode (SPIRV-Tools generators run from the source tree)
+__pycache__/
+*.pyc
+
+/Testing/Temporary
