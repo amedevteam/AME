@@ -14,6 +14,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -380,30 +381,46 @@ namespace ame::xbox::d3d12
         vkGetPhysicalDeviceProperties2(be->physical_, &props2);
         be->min_subgroup_ = p13.minSubgroupSize;
         be->radv_ = p12.driverID == VK_DRIVER_ID_MESA_RADV;
-        if (p12.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
+        const bool nvidia = p12.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+        const uint64_t memory = platform::vmMemoryLimit();
+        const uint32_t hw_threads = std::max(1u, std::thread::hardware_concurrency());
+        std::optional<MachineTier> tier_override;
+        if (const char* v = std::getenv("AME_COMPILE_TIER"); v && v[0] != '\0')
         {
-            // Measured on an Ada GPU: about 500-800 B of peak heap per SPIR-V word (about 430 for 1-3.4M-word
-            // modules). The budget admits most of the title's 12 PSO threads; modules over 2M words are refused.
-            be->compile_model_ = {640, ~uint64_t{0}, 6ull << 30, kNvidiaMaxCompileWords, 0};
+            tier_override = parseMachineTier(v);
+            if (!tier_override)
+            {
+                AME_LOG_WARN("d3d12_xs",
+                             "AME_COMPILE_TIER='%s' is unknown (expected low, standard, high or workstation); using auto",
+                             v);
+            }
         }
-        else
+        be->compile_policy_ = chooseCompilePolicy(nvidia, memory, hw_threads, tier_override);
+        if (const char* v = std::getenv("AME_COMPILE_BUDGET_MIB"); v && v[0] != '\0')
         {
-            // About 0.5 KiB of heap per SPIR-V word, levelling off around 0.7 GiB for 1-3M-word programs.
-            be->compile_model_ = {512, 768ull << 20, 2ull << 30, 0, kCompileGateWords};
+            const uint64_t mib = std::strtoull(v, nullptr, 0);
+            if (mib != 0)
+            {
+                be->compile_policy_.budget = mib << 20;
+                be->compile_policy_.exclusive_bytes = be->compile_policy_.budget / 2;
+            }
         }
-        // AME_COMPILE_MAX_WORDS: refuse larger modules on any driver (0 = no limit), e.g. to keep a RADV run from
-        // waiting on (or running out of memory in) the ScreenProbes compiles.
+        if (const char* v = std::getenv("AME_COMPILE_MAX_JOBS"); v && v[0] != '\0')
+        {
+            be->compile_policy_.max_jobs = static_cast<uint32_t>(std::strtoul(v, nullptr, 0));
+        }
+        // AME_COMPILE_MAX_WORDS: refuse larger modules on any driver (0 = no limit).
         if (const char* v = std::getenv("AME_COMPILE_MAX_WORDS"); v && v[0] != '\0')
         {
-            be->compile_model_.max_words = std::strtoull(v, nullptr, 0);
+            be->compile_policy_.max_words = std::strtoull(v, nullptr, 0);
         }
-        const uint64_t memory = platform::vmMemoryLimit();
-        be->compile_private_limit_ = memory > kCompilePrivateFloor + kCompilePrivateHeadroom
-                                         ? memory - kCompilePrivateHeadroom
-                                         : kCompilePrivateFloor;
-        AME_LOG_INFO("d3d12_xs", "driver compiles admitted up to %.1f GiB of private memory (memory limit %.1f GiB)",
-                     static_cast<double>(be->compile_private_limit_) / (1ull << 30),
-                     static_cast<double>(memory) / (1ull << 30));
+        AME_LOG_INFO("d3d12_xs",
+                     "driver compiles: tier %s (%u threads, %.1f GiB), budget %.1f GiB, max jobs %u, private limit %.1f "
+                     "GiB, max words %llu",
+                     machineTierName(be->compile_policy_.tier), hw_threads, static_cast<double>(memory) / (1ull << 30),
+                     static_cast<double>(be->compile_policy_.budget) / (1ull << 30), be->compile_policy_.max_jobs,
+                     static_cast<double>(be->compile_policy_.private_limit) / (1ull << 30),
+                     static_cast<unsigned long long>(be->compile_policy_.max_words));
         be->subgroup_size_stages_ = p13.requiredSubgroupSizeStages;
         be->max_subgroup_ = p13.maxSubgroupSize;
         be->host_pointer_alignment_ = std::max<VkDeviceSize>(4096, host_props.minImportedHostPointerAlignment);
@@ -480,16 +497,22 @@ namespace ame::xbox::d3d12
             dev_exts.push_back(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
             dev_exts.push_back(VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME);
         }
-        // Budget-aware residency: title memory stays in host RAM; future device-local copies are sized against
-        // the budget and prioritised, so oversubscription degrades to PCIe reads instead of failing.
+        // Budget-aware residency and paging: device-local memory is prioritized and marked pageable when the driver
+        // supports it, with host-memory overflow when VRAM approaches budget or fails to allocate.
         const bool has_budget = has_ext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
         if (has_budget)
         {
             dev_exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
         }
-        if (has_ext(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME))
+        const bool has_memory_priority = has_ext(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+        if (has_memory_priority)
         {
             dev_exts.push_back(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+        }
+        const bool has_pageable = has_memory_priority && has_ext(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
+        if (has_pageable)
+        {
+            dev_exts.push_back(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
         }
         be->dma_buf_import_ = has_ext(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
                               has_ext(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
@@ -577,6 +600,10 @@ namespace ame::xbox::d3d12
         fault.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
         VkPhysicalDeviceAddressBindingReportFeaturesEXT binding_report{};
         binding_report.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT;
+        VkPhysicalDeviceMemoryPriorityFeaturesEXT mem_priority{};
+        mem_priority.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+        VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable{};
+        pageable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
         void* gfx_chain = nullptr;
         auto chain = [&](auto& s, bool present) {
             if (present)
@@ -593,6 +620,8 @@ namespace ame::xbox::d3d12
         chain(atomic_float2, has_atomic_float2);
         chain(fault, has_fault);
         chain(binding_report, has_binding_report);
+        chain(mem_priority, has_memory_priority);
+        chain(pageable, has_pageable);
         VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR deriv{};
         deriv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
         deriv.pNext = gfx_chain;
@@ -644,6 +673,13 @@ namespace ame::xbox::d3d12
         be->depth_clip_ = has_clip && clip.depthClipEnable;
         fault.deviceFaultVendorBinary = VK_FALSE;
         be->device_fault_ = has_fault && fault.deviceFault;
+        be->memory_budget_ = has_budget;
+        be->memory_priority_ = has_memory_priority && mem_priority.memoryPriority;
+        be->pageable_memory_ = has_pageable && pageable.pageableDeviceLocalMemory && be->memory_priority_;
+        if (!be->memory_priority_)
+        {
+            pageable.pageableDeviceLocalMemory = VK_FALSE;
+        }
         // Only RADV is known to lower them to the RDNA2 instructions, whose NaN and denormal behaviour the translated
         // programs expect; elsewhere the translator's compare-exchange loop is exact.
         be->atomic_float32_min_max_ = has_atomic_float2 && atomic_float2.shaderBufferFloat32AtomicMinMax && be->radv_;
@@ -790,6 +826,10 @@ namespace ame::xbox::d3d12
         {
             AME_VK_LOAD(vkCmdWriteBufferMarkerAMD);
         }
+        if (be->pageable_memory_)
+        {
+            AME_VK_LOAD(vkSetDeviceMemoryPriorityEXT);
+        }
 #undef AME_VK_LOAD
 
         auto add_queue = [&](uint32_t family, uint32_t index) {
@@ -845,6 +885,16 @@ namespace ame::xbox::d3d12
         {
             AME_LOG_INFO("d3d12_xs", "shader cache: %s", be->shader_cache_dir_.string().c_str());
         }
+        if (const char* v = std::getenv("AME_VRAM_BUDGET_MIB"); v && v[0] != '\0')
+        {
+            const uint64_t mib = std::strtoull(v, nullptr, 0);
+            be->setDeviceBudgetCap(mib << 20);
+            AME_LOG_INFO("d3d12_xs", "device-local budget capped at %llu MiB (AME_VRAM_BUDGET_MIB)",
+                         static_cast<unsigned long long>(mib));
+        }
+        AME_LOG_INFO("d3d12_xs", "device memory residency: budget=%s, priority=%s, pageable=%s",
+                     be->memory_budget_ ? "on" : "off", be->memory_priority_ ? "on" : "off",
+                     be->pageable_memory_ ? "on" : "off");
         if (has_budget)
         {
             VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
@@ -953,15 +1003,14 @@ namespace ame::xbox::d3d12
         }
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(device_, marker_buffer_, &req);
-        const auto type =
-            findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        VkMemoryAllocateInfo ai{};
-        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        ai.allocationSize = req.size;
-        ai.memoryTypeIndex = type.value_or(0);
+        VkMemoryAllocRequest alloc_req{};
+        alloc_req.requirements = req;
+        alloc_req.required_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        alloc_req.avoid_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        alloc_req.priority = memory_priority::kCritical;
+        marker_memory_ = allocateMemory(alloc_req).memory;
         void* mapped = nullptr;
-        if (!type || vkAllocateMemory(device_, &ai, nullptr, &marker_memory_) != VK_SUCCESS ||
-            vkBindBufferMemory(device_, marker_buffer_, marker_memory_, 0) != VK_SUCCESS ||
+        if (marker_memory_ == VK_NULL_HANDLE || vkBindBufferMemory(device_, marker_buffer_, marker_memory_, 0) != VK_SUCCESS ||
             vkMapMemory(device_, marker_memory_, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
         {
             vkDestroyBuffer(device_, marker_buffer_, nullptr);
@@ -1046,16 +1095,266 @@ namespace ame::xbox::d3d12
         return *queues_[idx];
     }
 
-    std::optional<uint32_t> VkBackend::findMemoryType(uint32_t bits, VkMemoryPropertyFlags flags) const
+    std::optional<uint32_t> VkBackend::findMemoryType(uint32_t bits, VkMemoryPropertyFlags flags,
+                                                      VkMemoryPropertyFlags avoid) const
     {
         for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i)
         {
-            if ((bits & (1u << i)) && (mem_props_.memoryTypes[i].propertyFlags & flags) == flags)
+            const VkMemoryPropertyFlags prop = mem_props_.memoryTypes[i].propertyFlags;
+            if ((bits & (1u << i)) && (prop & flags) == flags && (prop & avoid) == 0)
             {
                 return i;
             }
         }
         return std::nullopt;
+    }
+
+    void VkBackend::setDeviceBudgetCap(std::optional<VkDeviceSize> bytes) noexcept
+    {
+        device_budget_cap_.store(bytes ? static_cast<uint64_t>(*bytes) : ~uint64_t{0}, std::memory_order_release);
+        std::lock_guard lock(budget_mutex_);
+        budget_time_ns_ = 0;
+        budget_delta_ = 0;
+    }
+
+    VkMemoryBudget VkBackend::queryMemoryBudget(bool refresh) const
+    {
+        constexpr uint64_t kBudgetCacheNs = 50'000'000ull; // 50 ms
+        constexpr VkDeviceSize kBudgetDeltaRefresh = 16ull << 20;
+        const uint64_t now = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        VkMemoryBudget out{};
+        {
+            std::lock_guard lock(budget_mutex_);
+            const bool stale = refresh || budget_time_ns_ == 0 || now - budget_time_ns_ >= kBudgetCacheNs ||
+                               budget_delta_ >= kBudgetDeltaRefresh;
+            if (stale)
+            {
+                VkMemoryBudget fresh{};
+                if (memory_budget_)
+                {
+                    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+                    budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+                    VkPhysicalDeviceMemoryProperties2 mp2{};
+                    mp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+                    mp2.pNext = &budget;
+                    vkGetPhysicalDeviceMemoryProperties2(physical_, &mp2);
+                    for (uint32_t h = 0; h < mp2.memoryProperties.memoryHeapCount; ++h)
+                    {
+                        const bool local =
+                            (mp2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+                        if (local)
+                        {
+                            fresh.device_size += mp2.memoryProperties.memoryHeaps[h].size;
+                            fresh.device_budget += budget.heapBudget[h];
+                            fresh.device_usage += budget.heapUsage[h];
+                        }
+                        else
+                        {
+                            fresh.host_size += mp2.memoryProperties.memoryHeaps[h].size;
+                            fresh.host_budget += budget.heapBudget[h];
+                            fresh.host_usage += budget.heapUsage[h];
+                        }
+                    }
+                }
+                else
+                {
+                    for (uint32_t h = 0; h < mem_props_.memoryHeapCount; ++h)
+                    {
+                        const bool local = (mem_props_.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+                        if (local)
+                        {
+                            fresh.device_size += mem_props_.memoryHeaps[h].size;
+                            fresh.device_budget += mem_props_.memoryHeaps[h].size;
+                        }
+                        else
+                        {
+                            fresh.host_size += mem_props_.memoryHeaps[h].size;
+                            fresh.host_budget += mem_props_.memoryHeaps[h].size;
+                        }
+                    }
+                }
+                cached_budget_ = fresh;
+                budget_time_ns_ = now;
+                budget_delta_ = 0;
+            }
+            out = cached_budget_;
+            out.device_usage += budget_delta_;
+        }
+        if (const uint64_t cap = device_budget_cap_.load(std::memory_order_acquire); cap != ~uint64_t{0})
+        {
+            out.device_budget = std::min<VkDeviceSize>(out.device_budget, cap);
+        }
+        return out;
+    }
+
+    void VkBackend::setMemoryPriority(VkDeviceMemory memory, float priority) const noexcept
+    {
+        if (!pageable_memory_ || !vkSetDeviceMemoryPriorityEXT || memory == VK_NULL_HANDLE)
+        {
+            return;
+        }
+        const float clamped = std::isfinite(priority) ? std::clamp(priority, 0.0f, 1.0f) : memory_priority::kSampled;
+        vkSetDeviceMemoryPriorityEXT(device_, memory, clamped);
+    }
+
+    VkMemoryAllocation VkBackend::allocateMemory(const VkMemoryAllocRequest& req)
+    {
+        VkMemoryAllocation out{};
+        if (req.requirements.size == 0)
+        {
+            return out;
+        }
+        const uint32_t bits = req.requirements.memoryTypeBits;
+        const VkDeviceSize size = req.requirements.size;
+        const bool wants_device_local = (req.preferred_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 &&
+                                        (req.required_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0;
+        const float base_priority =
+            std::isfinite(req.priority) ? std::clamp(req.priority, 0.0f, 1.0f) : memory_priority::kSampled;
+
+        std::array<uint32_t, 4> candidates{};
+        size_t candidate_count = 0;
+        auto add_candidate = [&](std::optional<uint32_t> t) {
+            if (!t)
+            {
+                return;
+            }
+            for (size_t i = 0; i < candidate_count; ++i)
+            {
+                if (candidates[i] == *t)
+                {
+                    return;
+                }
+            }
+            if (candidate_count < candidates.size())
+            {
+                candidates[candidate_count++] = *t;
+            }
+        };
+
+        const VkMemoryPropertyFlags host_preferred =
+            req.required_flags | (req.preferred_flags & ~VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+        const VkMemoryPropertyFlags host_avoid = req.avoid_flags | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        const auto host_fallback = [&]() {
+            if (auto t = findMemoryType(bits, host_preferred, host_avoid))
+            {
+                return t;
+            }
+            return findMemoryType(bits, req.required_flags, host_avoid);
+        }();
+
+        // Proactive budget-driven spill for non-target allocations (staging buffers, sampled textures) when a
+        // non-DEVICE_LOCAL host memory type is usable and VRAM usage is at or near budget. Render/depth targets
+        // and storage images still try DEVICE_LOCAL first (pageable when supported) and only fall back on OOM.
+        bool overflow_first = false;
+        if (wants_device_local && req.allow_host_overflow && host_fallback && base_priority < memory_priority::kStorage)
+        {
+            const uint64_t cap = device_budget_cap_.load(std::memory_order_acquire);
+            if (cap == 0)
+            {
+                overflow_first = true;
+            }
+            else
+            {
+                const VkMemoryBudget b = queryMemoryBudget(size >= (4ull << 20));
+                if (b.device_budget > 0)
+                {
+                    const VkDeviceSize headroom =
+                        base_priority <= memory_priority::kStaging
+                            ? std::min<VkDeviceSize>(256ull << 20, b.device_budget / 8)
+                            : 0;
+                    overflow_first = b.device_usage + size + headroom > b.device_budget;
+                }
+            }
+        }
+
+        if (overflow_first)
+        {
+            add_candidate(host_fallback);
+            add_candidate(findMemoryType(bits, req.required_flags | req.preferred_flags, req.avoid_flags));
+            add_candidate(findMemoryType(bits, req.required_flags, req.avoid_flags));
+            add_candidate(findMemoryType(bits, req.required_flags, 0));
+        }
+        else
+        {
+            add_candidate(findMemoryType(bits, req.required_flags | req.preferred_flags, req.avoid_flags));
+            add_candidate(findMemoryType(bits, req.required_flags | req.preferred_flags, 0));
+            if (req.allow_host_overflow || !wants_device_local)
+            {
+                add_candidate(host_fallback);
+                add_candidate(findMemoryType(bits, req.required_flags, req.avoid_flags));
+                add_candidate(findMemoryType(bits, req.required_flags, 0));
+            }
+            else if (candidate_count == 0)
+            {
+                // Device has no DEVICE_LOCAL type for this resource at all (e.g. software renderer).
+                add_candidate(findMemoryType(bits, req.required_flags, req.avoid_flags));
+                add_candidate(findMemoryType(bits, req.required_flags, 0));
+            }
+        }
+
+        for (size_t i = 0; i < candidate_count; ++i)
+        {
+            const uint32_t type_index = candidates[i];
+            const bool is_device_local =
+                (mem_props_.memoryTypes[type_index].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+            VkMemoryPriorityAllocateInfoEXT prio_info{};
+            prio_info.sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+            prio_info.pNext = req.next;
+            prio_info.priority =
+                (wants_device_local && !is_device_local) ? std::min(base_priority, memory_priority::kStaging) : base_priority;
+
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.pNext = memory_priority_ ? static_cast<const void*>(&prio_info) : req.next;
+            mai.allocationSize = size;
+            mai.memoryTypeIndex = type_index;
+
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            const VkResult r = vkAllocateMemory(device_, &mai, nullptr, &memory);
+            if (r == VK_SUCCESS)
+            {
+                out.memory = memory;
+                out.memory_type = type_index;
+                out.device_local = is_device_local;
+                out.overflowed = wants_device_local && !is_device_local;
+                if (is_device_local)
+                {
+                    std::lock_guard lock(budget_mutex_);
+                    budget_delta_ += size;
+                }
+                if (out.overflowed)
+                {
+                    const uint64_t count = overflow_allocs_.fetch_add(1, std::memory_order_relaxed) + 1;
+                    const uint64_t total_bytes = overflow_bytes_.fetch_add(size, std::memory_order_relaxed) + size;
+                    if (count == 1 || (count & (count - 1)) == 0)
+                    {
+                        const VkMemoryBudget b = queryMemoryBudget(false);
+                        AME_LOG_INFO("d3d12_xs",
+                                     "VRAM overflow to host memory: %llu allocations (%.1f MiB total); device-local "
+                                     "used %llu / budget %llu MiB",
+                                     static_cast<unsigned long long>(count), total_bytes / 1048576.0,
+                                     static_cast<unsigned long long>(b.device_usage >> 20),
+                                     static_cast<unsigned long long>(b.device_budget >> 20));
+                    }
+                }
+                return out;
+            }
+            if ((r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) && is_device_local)
+            {
+                std::lock_guard lock(budget_mutex_);
+                budget_time_ns_ = 0;
+                budget_delta_ = 0;
+                continue;
+            }
+            if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY)
+            {
+                continue;
+            }
+            break;
+        }
+        return out;
     }
 
     void VkBackend::destroyImport(VkImport& imp) noexcept
@@ -1695,19 +1994,18 @@ namespace ame::xbox::d3d12
             }
             VkMemoryRequirements req{};
             vkGetBufferMemoryRequirements(device_, next.buffer, &req);
-            const auto type = findMemoryType(req.memoryTypeBits,
-                                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
             VkMemoryAllocateFlagsInfo flags{};
             flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
             flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-            VkMemoryAllocateInfo mai{};
-            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-            mai.pNext = &flags;
-            mai.allocationSize = req.size;
-            mai.memoryTypeIndex = type.value_or(0);
+            VkMemoryAllocRequest alloc_req{};
+            alloc_req.requirements = req;
+            alloc_req.required_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            alloc_req.avoid_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            alloc_req.priority = memory_priority::kTable;
+            alloc_req.next = &flags;
+            next.memory = allocateMemory(alloc_req).memory;
             void* mapped = nullptr;
-            if (!type || vkAllocateMemory(device_, &mai, nullptr, &next.memory) != VK_SUCCESS ||
-                vkBindBufferMemory(device_, next.buffer, next.memory, 0) != VK_SUCCESS ||
+            if (next.memory == VK_NULL_HANDLE || vkBindBufferMemory(device_, next.buffer, next.memory, 0) != VK_SUCCESS ||
                 vkMapMemory(device_, next.memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
             {
                 destroyImport(next);
@@ -2178,9 +2476,116 @@ namespace ame::xbox::d3d12
         vkDestroyShaderEXT(device_, shader, nullptr);
     }
 
+    const char* machineTierName(MachineTier tier) noexcept
+    {
+        switch (tier)
+        {
+        case MachineTier::low: return "low";
+        case MachineTier::standard: return "standard";
+        case MachineTier::high: return "high";
+        case MachineTier::workstation: return "workstation";
+        }
+        return "standard";
+    }
+
+    std::optional<MachineTier> parseMachineTier(std::string_view name) noexcept
+    {
+        auto eq = [&](std::string_view want) {
+            return name.size() == want.size() && containsIcase(name, want);
+        };
+        if (eq("low")) return MachineTier::low;
+        if (eq("standard")) return MachineTier::standard;
+        if (eq("high")) return MachineTier::high;
+        if (eq("workstation")) return MachineTier::workstation;
+        return std::nullopt;
+    }
+
+    MachineTier classifyMachineTier(uint64_t memory_bytes, uint32_t hardware_threads) noexcept
+    {
+        constexpr uint64_t kGiB = 1ull << 30;
+        if (memory_bytes >= 80 * kGiB && hardware_threads >= 16)
+        {
+            return MachineTier::workstation;
+        }
+        if (memory_bytes >= 48 * kGiB && hardware_threads >= 12)
+        {
+            return MachineTier::high;
+        }
+        if (memory_bytes >= 20 * kGiB && hardware_threads >= 6)
+        {
+            return MachineTier::standard;
+        }
+        return MachineTier::low;
+    }
+
+    CompilePolicy chooseCompilePolicy(bool nvidia, uint64_t memory_bytes, uint32_t hardware_threads,
+                                      std::optional<MachineTier> tier_override) noexcept
+    {
+        constexpr uint64_t kMiB = 1ull << 20;
+        constexpr uint64_t kGiB = 1ull << 30;
+        const uint32_t threads = std::max(1u, hardware_threads);
+        const MachineTier tier = tier_override.value_or(classifyMachineTier(memory_bytes, threads));
+
+        CompilePolicy p{};
+        p.tier = tier;
+        p.private_limit = memory_bytes > kCompilePrivateFloor + kCompilePrivateHeadroom
+                              ? memory_bytes - kCompilePrivateHeadroom
+                              : kCompilePrivateFloor;
+        if (nvidia)
+        {
+            // Measured on Ada: ~500-800 B/word peak heap. Keep the 2M-word cap on every tier because >2M-word
+            // dual-banked ScreenProbes modules trigger pathological multi-tens-of-GB driver compiler blowups.
+            p.bytes_per_word = 640;
+            p.estimate_cap = ~uint64_t{0};
+            p.max_words = kNvidiaMaxCompileWords;
+            p.cache_min_words = 0;
+            switch (tier)
+            {
+            case MachineTier::low: p.budget = 3 * kGiB; break;
+            case MachineTier::standard: p.budget = 6 * kGiB; break;
+            case MachineTier::high: p.budget = 12 * kGiB; break;
+            case MachineTier::workstation: p.budget = 24 * kGiB; break;
+            }
+        }
+        else
+        {
+            // RADV/other: ~0.5 KiB/word levelling off around 768 MiB for 1-3M-word modules.
+            p.bytes_per_word = 512;
+            p.estimate_cap = 768 * kMiB;
+            p.max_words = 0;
+            p.cache_min_words = kCompileGateWords;
+            switch (tier)
+            {
+            case MachineTier::low: p.budget = 1536 * kMiB; break;
+            case MachineTier::standard: p.budget = 2 * kGiB; break;
+            case MachineTier::high: p.budget = 4 * kGiB; break;
+            case MachineTier::workstation: p.budget = 8 * kGiB; break;
+            }
+        }
+        switch (tier)
+        {
+        case MachineTier::low: p.max_jobs = std::clamp(threads / 2, 1u, 4u); break;
+        case MachineTier::standard: p.max_jobs = std::clamp(threads * 3 / 4, 2u, 8u); break;
+        case MachineTier::high: p.max_jobs = std::clamp(threads * 3 / 4, 4u, 16u); break;
+        case MachineTier::workstation: p.max_jobs = std::clamp(threads * 3 / 4, 8u, 24u); break;
+        }
+        // Any single compile whose estimated heap is at least half the budget drains other compiles and runs solo.
+        p.exclusive_bytes = p.budget / 2;
+        return p;
+    }
+
     VkResult VkBackend::compileShader(const VkShaderCreateInfoEXT& info, uint32_t dispatch_blocks, VkShaderEXT* out)
     {
         const uint64_t words = info.codeSize / sizeof(uint32_t);
+        std::filesystem::path cached;
+        if (!shader_cache_dir_.empty() && words >= compile_policy_.cache_min_words)
+        {
+            cached = shader_cache_dir_ / shaderCacheName(info);
+            if (loadCachedShader(info, cached, out))
+            {
+                return VK_SUCCESS;
+            }
+        }
         if (words * dispatch_blocks > kMaxCompileCost)
         {
             AME_LOG_WARN("d3d12_xs", "shader with %u dispatched blocks and %llu SPIR-V words is too costly for the "
@@ -2189,21 +2594,12 @@ namespace ame::xbox::d3d12
             *out = VK_NULL_HANDLE;
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
-        if (compile_model_.max_words != 0 && words > compile_model_.max_words)
+        if (compile_policy_.max_words != 0 && words > compile_policy_.max_words)
         {
             AME_LOG_WARN("d3d12_xs", "shader with %llu SPIR-V words is too large for the %s compiler; not compiled",
                          static_cast<unsigned long long>(words), device_name_.c_str());
             *out = VK_NULL_HANDLE;
             return VK_ERROR_OUT_OF_HOST_MEMORY;
-        }
-        std::filesystem::path cached;
-        if (!shader_cache_dir_.empty() && words >= compile_model_.cache_min_words)
-        {
-            cached = shader_cache_dir_ / shaderCacheName(info);
-            if (loadCachedShader(info, cached, out))
-            {
-                return VK_SUCCESS;
-            }
         }
         if (words < kCompileGateWords)
         {
@@ -2214,22 +2610,35 @@ namespace ame::xbox::d3d12
             }
             return r;
         }
-        const uint64_t estimate = std::min(words * compile_model_.bytes_per_word, compile_model_.estimate_cap);
+        const uint64_t estimate = std::min(words * compile_policy_.bytes_per_word, compile_policy_.estimate_cap);
+        const bool want_exclusive =
+            compile_policy_.exclusive_bytes != 0 && estimate >= compile_policy_.exclusive_bytes;
         const auto queued = std::chrono::steady_clock::now();
         {
-            // One compile always runs, whatever its estimate. The estimate is only an average (NVIDIA ranges from
-            // 400 to 800 B/word), so the process's resident private memory is checked too; it is re-read every
-            // second while waiting, as memory freed elsewhere does not notify.
+            // One compile always runs, whatever its estimate. Heavy shaders (estimate >= exclusive_bytes) drain other
+            // gated compiles and run solo so concurrent large compiles cannot spike memory past the budget.
             const auto admitted = [&] {
-                if (compile_bytes_in_flight_ == 0)
-                {
-                    return true;
-                }
-                if (compile_bytes_in_flight_ + estimate > compile_model_.budget)
+                if (compile_exclusive_active_)
                 {
                     return false;
                 }
-                return platform::vmPrivateResident() + estimate <= compile_private_limit_;
+                if (want_exclusive)
+                {
+                    return compile_jobs_in_flight_ == 0;
+                }
+                if (compile_jobs_in_flight_ == 0)
+                {
+                    return true;
+                }
+                if (compile_policy_.max_jobs != 0 && compile_jobs_in_flight_ >= compile_policy_.max_jobs)
+                {
+                    return false;
+                }
+                if (compile_bytes_in_flight_ + estimate > compile_policy_.budget)
+                {
+                    return false;
+                }
+                return platform::vmPrivateResident() + estimate <= compile_policy_.private_limit;
             };
             std::unique_lock lock(compile_mutex_);
             while (!admitted())
@@ -2237,13 +2646,19 @@ namespace ame::xbox::d3d12
                 compile_cv_.wait_for(lock, std::chrono::seconds(1));
             }
             compile_bytes_in_flight_ += estimate;
+            ++compile_jobs_in_flight_;
+            if (want_exclusive)
+            {
+                compile_exclusive_active_ = true;
+            }
         }
         mem_stats::add(mem_stats::Category::vk_compiles, static_cast<int64_t>(estimate));
         const auto start = std::chrono::steady_clock::now();
         const VkResult r = vkCreateShadersEXT(device_, 1, &info, nullptr, out);
         mem_stats::sub(mem_stats::Category::vk_compiles, static_cast<int64_t>(estimate));
-        AME_LOG_DEBUG("d3d12_xs", "driver compile of %llu SPIR-V words (%u blocks) took %.0f ms after %.0f ms in admission",
-                      static_cast<unsigned long long>(words), dispatch_blocks,
+        AME_LOG_DEBUG("d3d12_xs",
+                      "driver compile of %llu SPIR-V words (%u blocks%s) took %.0f ms after %.0f ms in admission",
+                      static_cast<unsigned long long>(words), dispatch_blocks, want_exclusive ? ", solo" : "",
                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
                       std::chrono::duration<double, std::milli>(start - queued).count());
         if (r == VK_SUCCESS && !cached.empty())
@@ -2255,6 +2670,11 @@ namespace ame::xbox::d3d12
         {
             std::lock_guard lock(compile_mutex_);
             compile_bytes_in_flight_ -= estimate;
+            --compile_jobs_in_flight_;
+            if (want_exclusive)
+            {
+                compile_exclusive_active_ = false;
+            }
         }
         compile_cv_.notify_all();
         return r;
@@ -2365,17 +2785,17 @@ namespace ame::xbox::d3d12
         }
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(device_, a->buffer, &req);
-        const auto type = findMemoryType(req.memoryTypeBits,
-                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         VkMemoryAllocateFlagsInfo flags{};
         flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
         flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-        VkMemoryAllocateInfo mai{};
-        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        mai.pNext = &flags;
-        mai.allocationSize = req.size;
-        mai.memoryTypeIndex = type.value_or(0);
-        if (!type || vkAllocateMemory(device_, &mai, nullptr, &a->memory) != VK_SUCCESS)
+        VkMemoryAllocRequest alloc_req{};
+        alloc_req.requirements = req;
+        alloc_req.required_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        alloc_req.avoid_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        alloc_req.priority = memory_priority::kCritical;
+        alloc_req.next = &flags;
+        a->memory = allocateMemory(alloc_req).memory;
+        if (a->memory == VK_NULL_HANDLE)
         {
             vkDestroyBuffer(device_, a->buffer, nullptr);
             return nullptr;

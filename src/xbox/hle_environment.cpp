@@ -41,6 +41,7 @@ namespace ame::xbox
     void hleShutdown() noexcept
     {
         gameinputShutdown();
+        audioShutdown();
         mmdevapiShutdown();
         xasyncShutdown();
         graphicsShutdown();

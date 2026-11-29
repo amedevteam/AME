@@ -159,21 +159,12 @@ namespace ame::xbox::d3d12
 
         VkDeviceMemory allocate(VkBackend& vk, const VkMemoryRequirements& req)
         {
-            auto type = vk.findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            if (!type)
-            {
-                type = vk.findMemoryType(req.memoryTypeBits, 0);
-            }
-            VkMemoryAllocateInfo mai{};
-            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-            mai.allocationSize = req.size;
-            mai.memoryTypeIndex = type.value_or(0);
-            VkDeviceMemory memory = VK_NULL_HANDLE;
-            if (!type || vkAllocateMemory(vk.device(), &mai, nullptr, &memory) != VK_SUCCESS)
-            {
-                return VK_NULL_HANDLE;
-            }
-            return memory;
+            VkMemoryAllocRequest alloc_req{};
+            alloc_req.requirements = req;
+            alloc_req.preferred_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            alloc_req.priority = memory_priority::kCritical;
+            alloc_req.allow_host_overflow = true;
+            return vk.allocateMemory(alloc_req).memory;
         }
     } // namespace
 

@@ -1394,6 +1394,17 @@ typedef struct
 typedef struct
 {
     XApuCommandId id;
+    uint32_t channel_count;
+    uint32_t initialize_data_length;
+    void* initialize_data;
+    float start_pitch;
+    uint32_t processing_buffer_length;
+    void* processing_buffer;
+} XApuDecodeConvertActivateCommand;
+
+typedef struct
+{
+    XApuCommandId id;
     uint32_t state;
     uint64_t state_data;
     uint64_t usec;
@@ -1535,34 +1546,43 @@ static uint32_t test_audio(void)
     {
         return 0x0E;
     }
-    XApuCommandId cmd = {1 /*Activate*/, 2, 0, 0, 0};
+    XApuDecodeConvertActivateCommand act_cmd;
+    memset(&act_cmd, 0, sizeof(act_cmd));
+    act_cmd.id.type = 1; /*Activate*/
+    act_cmd.id.stream_index = 2;
+    act_cmd.channel_count = 1;
     uint32_t total = 0;
-    if (XApuEnqueueCommand(apu, &cmd, &total) != (HRESULT)0x8AC81003)
+    if (XApuEnqueueCommand(apu, &act_cmd.id, &total) != (HRESULT)0x8AC81003)
     {
         return 0x0F;
     }
-    cmd.stream_index = 0;
-    cmd.type = 0;
-    if (XApuEnqueueCommand(apu, &cmd, &total) != (HRESULT)0x8AC81002)
+    act_cmd.id.stream_index = 0;
+    act_cmd.id.type = 0;
+    if (XApuEnqueueCommand(apu, &act_cmd.id, &total) != (HRESULT)0x8AC81002)
     {
         return 0x10;
     }
-    cmd.type = 1;
-    if (XApuEnqueueCommand(apu, &cmd, &total) != 0 || total != 1 || XApuEnqueueCommand(apu, &cmd, &total) != 0 ||
-        total != 2 || XApuEnqueueCommand(apu, &cmd, &total) != (HRESULT)0x8AC81000)
+    act_cmd.id.type = 1;
+    if (XApuEnqueueCommand(apu, &act_cmd.id, &total) != 0 || total != 1 ||
+        XApuEnqueueCommand(apu, &act_cmd.id, &total) != 0 || total != 2 ||
+        XApuEnqueueCommand(apu, &act_cmd.id, &total) != (HRESULT)0x8AC81000)
     {
         return 0x11;
     }
     XApuResult r;
     uint32_t results = 0;
+    for (uint32_t spins = 0; spins < 400000000u && XApuGetResultCount(apu, &results) < 2; ++spins)
+    {
+        __builtin_ia32_pause();
+    }
     if (XApuGetResultCount(apu, &results) != 2 || results != 2 || XApuDequeueResult(apu, &r) != 0 || r.error != 0 ||
         r.id.type != 1 || XApuDequeueResult(apu, &r) != 0 || r.error != (HRESULT)0x8AC81005 ||
         XApuDequeueResult(apu, &r) != (HRESULT)0x8AC81001)
     {
         return 0x12;
     }
-    cmd.type = 2; // Deactivate, left undequeued
-    if (XApuEnqueueCommand(apu, &cmd, &total) != 0 || total != 3 || XApuDisconnect(apu) != (HRESULT)0x8AC81001)
+    XApuCommandId deact = {2 /*Deactivate*/, 0, 0, 0, 0}; // left undequeued
+    if (XApuEnqueueCommand(apu, &deact, &total) != 0 || total != 3 || XApuDisconnect(apu) != (HRESULT)0x8AC81001)
     {
         return 0x13;
     }

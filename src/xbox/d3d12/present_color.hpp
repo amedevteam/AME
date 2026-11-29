@@ -98,6 +98,6 @@ namespace ame::xbox::d3d12
     // present_color.comp, compiled (present_color.spv).
     std::span<const uint32_t> presentColorSpirv() noexcept;
 
-    // An sRGB-encoded SDR colour (overlay text, test pattern) as `target` encodes it.
+    // An sRGB-encoded SDR colour (overlay text) as `target` encodes it.
     Rgb encodeSdrColor(PresentTarget target, Rgb srgb, float reference_white_nits) noexcept;
 } // namespace ame::xbox::d3d12

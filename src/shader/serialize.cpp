@@ -32,7 +32,7 @@ namespace ame::shader
         }
 
         // A field added to one of these structs must be added to its io() below as well (then update the count).
-        static_assert(fieldCount<ResourceBinding>() == 22, "update io(resource_binding)");
+        static_assert(fieldCount<ResourceBinding>() == 25, "update io(resource_binding)");
         static_assert(fieldCount<InstResourceInfo>() == 19, "update io(inst_resource_info)");
         static_assert(fieldCount<UserDataRead>() == 2, "update io(user_data_read)");
         static_assert(fieldCount<ResourcePlan>() == 8, "update io(resource_plan)");
@@ -183,7 +183,8 @@ namespace ame::shader
             fields(a, b.binding, b.kind, b.stride_bytes, b.user_data_dword, b.table_offset_bytes, b.descriptor_dwords,
                    b.is_oracle_builtin, b.is_fallback, b.fallback, b.is_root_descriptor, b.dim, b.stype, b.atomic_image,
                    b.is_array, b.array_stride_bytes, b.is_address_table, b.typed_table_slot, b.runtime_stride,
-                   b.is_typed_buffer_table, b.has_inline_desc, b.inline_desc, b.debug_name);
+                   b.is_typed_buffer_table, b.is_bindless_resource_indir, b.is_bindless_sampler_indir,
+                   b.uses_heap_typed_table, b.has_inline_desc, b.inline_desc, b.debug_name);
         }
 
         template <class A>

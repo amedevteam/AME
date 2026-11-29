@@ -18,6 +18,7 @@
 #include <cstring>
 #include <iterator>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -217,6 +218,62 @@ namespace ame::xbox
         void clockRemove(SpatialStream* s);
         bool staticObjectPosition(uint32_t type, float& x, float& y, float& z);
 
+        // ITU-R BS.775 / BS.2051 stereo downmix gains for static speaker bed channels.
+        void staticDownmixGains(uint32_t type, float& left, float& right)
+        {
+            constexpr float kInvSqrt2 = 0.7071067811865475f; // -3 dB
+            switch (type)
+            {
+            case 0x2: // FrontLeft
+                left = 1.0f;
+                right = 0.0f;
+                return;
+            case 0x4: // FrontRight
+                left = 0.0f;
+                right = 1.0f;
+                return;
+            case 0x8: // FrontCenter
+                left = kInvSqrt2;
+                right = kInvSqrt2;
+                return;
+            case 0x10: // LowFrequency (excluded per ITU-R BS.775)
+                left = 0.0f;
+                right = 0.0f;
+                return;
+            case 0x20:   // SideLeft
+            case 0x80:   // BackLeft
+            case 0x200:  // TopFrontLeft
+            case 0x800:  // TopBackLeft
+            case 0x2000: // BottomFrontLeft
+            case 0x8000: // BottomBackLeft
+                left = kInvSqrt2;
+                right = 0.0f;
+                return;
+            case 0x40:    // SideRight
+            case 0x100:   // BackRight
+            case 0x400:   // TopFrontRight
+            case 0x1000:  // TopBackRight
+            case 0x4000:  // BottomFrontRight
+            case 0x10000: // BottomBackRight
+                left = 0.0f;
+                right = kInvSqrt2;
+                return;
+            case 0x20000: // BackCenter
+                left = 0.5f;
+                right = 0.5f;
+                return;
+            default:
+                left = 0.0f;
+                right = 0.0f;
+                return;
+            }
+        }
+
+        float sanitizeSample(float s) noexcept
+        {
+            return std::isfinite(s) ? std::clamp(s, -1.0f, 1.0f) : 0.0f;
+        }
+
         struct SpatialObject;
 
         struct SpatialStream : Counted
@@ -244,6 +301,8 @@ namespace ame::xbox
             uint32_t type{};
             float gain_left{};
             float gain_right{};
+            float volume{1.0f};
+            uint32_t valid_frames{kFramesPerPass};
             bool written{false}; // GetBuffer was called this pass
             alignas(32) std::array<float, kFramesPerPass> buffer{};
 
@@ -270,13 +329,24 @@ namespace ame::xbox
                 return kHrSpatialOutOfOrder;
             }
             self->written = true;
+            self->valid_frames = kFramesPerPass;
             *buffer = reinterpret_cast<uint8_t*>(self->buffer.data());
             *bytes = static_cast<uint32_t>(sizeof(self->buffer));
             return kHrOk;
         }
 
-        Hresult AME_WINABI object_set_end_of_stream(SpatialObject* /*self*/, uint32_t /*frames*/)
+        Hresult AME_WINABI object_set_end_of_stream(SpatialObject* self, uint32_t frames)
         {
+            if (frames > kFramesPerPass)
+            {
+                return kHrInvalidArg;
+            }
+            std::lock_guard lock(self->stream->mutex);
+            if (!self->stream->updating)
+            {
+                return kHrSpatialOutOfOrder;
+            }
+            self->valid_frames = frames;
             return kHrOk;
         }
 
@@ -305,8 +375,14 @@ namespace ame::xbox
             return kHrOk;
         }
 
-        Hresult AME_WINABI object_set_volume(SpatialObject* /*self*/, float /*volume*/)
+        Hresult AME_WINABI object_set_volume(SpatialObject* self, float volume)
         {
+            if (!std::isfinite(volume) || volume < 0.0f || volume > 1.0f)
+            {
+                return kHrInvalidArg;
+            }
+            std::lock_guard lock(self->stream->mutex);
+            self->volume = volume;
             return kHrOk;
         }
 
@@ -463,6 +539,10 @@ namespace ame::xbox
             EndpointCapture* capture = EndpointCapture::get();
             if (!out && !capture)
             {
+                for (SpatialObject* o : s.objects)
+                {
+                    o->written = false;
+                }
                 return;
             }
             float* __restrict left = s.mix_left.data();
@@ -477,9 +557,14 @@ namespace ame::xbox
                 }
                 o->written = false;
                 const float* __restrict in = o->buffer.data();
-                const float gl = o->gain_left;
-                const float gr = o->gain_right;
-                for (uint32_t i = 0; i < kFramesPerPass; ++i)
+                const float gl = o->gain_left * o->volume;
+                const float gr = o->gain_right * o->volume;
+                const uint32_t n = std::min(o->valid_frames, kFramesPerPass);
+                if (gl == 0.0f && gr == 0.0f)
+                {
+                    continue;
+                }
+                for (uint32_t i = 0; i < n; ++i)
                 {
                     left[i] += in[i] * gl;
                     right[i] += in[i] * gr;
@@ -501,8 +586,8 @@ namespace ame::xbox
             {
                 for (uint32_t i = 0; i < kFramesPerPass; ++i)
                 {
-                    dst[2 * i] = std::clamp(left[i], -1.0f, 1.0f);
-                    dst[2 * i + 1] = std::clamp(right[i], -1.0f, 1.0f);
+                    dst[2 * i] = sanitizeSample(left[i]);
+                    dst[2 * i + 1] = sanitizeSample(right[i]);
                 }
             }
             else
@@ -513,12 +598,12 @@ namespace ame::xbox
                 {
                     if (channels == 1)
                     {
-                        dst[i] = std::clamp((left[i] + right[i]) * 0.5f, -1.0f, 1.0f);
+                        dst[i] = sanitizeSample((left[i] + right[i]) * 0.5f);
                     }
                     else
                     {
-                        dst[i * channels] = std::clamp(left[i], -1.0f, 1.0f);
-                        dst[i * channels + 1] = std::clamp(right[i], -1.0f, 1.0f);
+                        dst[i * channels] = sanitizeSample(left[i]);
+                        dst[i * channels + 1] = sanitizeSample(right[i]);
                     }
                 }
             }
@@ -564,14 +649,7 @@ namespace ame::xbox
             counted_add_ref(self);
             o->stream = self;
             o->type = type;
-            // Constant-power pan by the object's left/right position. LFE stays out, as in an ITU stereo downmix.
-            float x = 0, y = 0, z = 0;
-            if (type != 0x10 && staticObjectPosition(type, x, y, z))
-            {
-                const float pan = std::clamp(x, -1.0f, 1.0f);
-                o->gain_left = std::sqrt((1.0f - pan) * 0.5f);
-                o->gain_right = std::sqrt((1.0f + pan) * 0.5f);
-            }
+            staticDownmixGains(type, o->gain_left, o->gain_right);
             {
                 std::lock_guard lock(self->mutex);
                 self->objects.push_back(o);
@@ -978,8 +1056,13 @@ namespace ame::xbox
             }
             else if (*key == kPkeyFriendlyName)
             {
+                void* copy = coTaskCopy(kFriendlyName, sizeof(kFriendlyName));
+                if (!copy)
+                {
+                    return kHrOutOfMemory;
+                }
                 value->vt = nt::kVtLpwstr;
-                value->pointer = reinterpret_cast<uint64_t>(coTaskCopy(kFriendlyName, sizeof(kFriendlyName)));
+                value->pointer = reinterpret_cast<uint64_t>(copy);
             }
             // Unknown keys are VT_EMPTY with S_OK (IPropertyStore::GetValue).
             return kHrOk;
@@ -1154,7 +1237,7 @@ namespace ame::xbox
                 return kHrPointer;
             }
             *out = nullptr;
-            if (std::char_traits<char16_t>::compare(id, kDeviceId, std::size(kDeviceId)) != 0)
+            if (std::u16string_view(id) != kDeviceId)
             {
                 return kHrNotFound;
             }
@@ -1208,6 +1291,12 @@ namespace ame::xbox
         if (!c.cv.wait_for(lock, std::chrono::seconds(2), [&] { return c.exited; }))
         {
             AME_LOG_WARN(kLog, "audio clock thread did not stop within 2 s");
+            return;
         }
+        c.started = false;
+        c.stop = false;
+        c.exited = false;
+        c.set_event = nullptr;
+        c.streams.clear();
     }
 } // namespace ame::xbox

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <set>
 #include <type_traits>
+#include <unordered_set>
 
 namespace ame::xbox::d3d12
 {
@@ -309,7 +310,8 @@ namespace ame::xbox::d3d12
             return out;
         }
 
-        // Rewrites every DescriptorSet decoration to `set` (the stage's slot).
+        // Rewrites Set 0 DescriptorSet decorations to `set` (the stage's slot), and maps bindless heap sets (1/2)
+        // to the graphics bindless slots (kGraphicsSetResourceHeap / kGraphicsSetSamplerHeap).
         void setDescriptorSet(std::vector<uint32_t>& spirv, uint32_t set)
         {
             constexpr uint32_t kOpDecorate = 71;
@@ -323,7 +325,18 @@ namespace ame::xbox::d3d12
                 }
                 if ((spirv[i] & 0xFFFFu) == kOpDecorate && words >= 4 && spirv[i + 2] == kDecorationDescriptorSet)
                 {
-                    spirv[i + 3] = set;
+                    if (spirv[i + 3] == 0u)
+                    {
+                        spirv[i + 3] = set;
+                    }
+                    else if (spirv[i + 3] == shader::bindless_layout::kResourceSet)
+                    {
+                        spirv[i + 3] = kGraphicsSetResourceHeap;
+                    }
+                    else if (spirv[i + 3] == shader::bindless_layout::kSamplerSet)
+                    {
+                        spirv[i + 3] = kGraphicsSetSamplerHeap;
+                    }
                 }
                 i += words;
             }
@@ -458,29 +471,27 @@ namespace ame::xbox::d3d12
         {
             std::array<VkDescriptorSetLayout, kGraphicsSets> sets{};
             uint64_t key{0};
-            std::array<std::vector<uint32_t>, kGraphicsSets> bindings{};
+            std::array<std::vector<uint32_t>, kGraphicsStageSets> bindings{};
         };
 
         // Per-PSO arrays need one shader object per set-layout pairing, which roughly doubled GTA 6's graphics
-        // objects. Programs whose bindings fit share one layout per set instead, renumbered by class.
+        // objects. Programs whose Set 0 bindings fit share one layout per set instead, renumbered by class.
+        // Bindless descriptor arrays live in Sets 3 and 4, never in the per-stage set.
         struct SharedSetClass
         {
             VkDescriptorType type;
-            bool array;
-            uint32_t capacity; // the GTA 6 boot needs at most 33 / 45 / 10 / 6 singles and 2 / 1 / 1 / 1 arrays
+            uint32_t capacity; // the GTA 6 boot needs at most 33 / 45 / 10 / 6 singles
         };
         constexpr SharedSetClass kSharedSetClasses[] = {
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, false, 64},       {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, false, 64},
-            {VK_DESCRIPTOR_TYPE_SAMPLER, false, 16},              {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, false, 16},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, false, 32}, {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, false, 16},
-            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, true, 2},          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, true, 4},
-            {VK_DESCRIPTOR_TYPE_SAMPLER, true, 2},                {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, true, 2},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, true, 2},   {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, true, 2},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64},       {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 64},
+            {VK_DESCRIPTOR_TYPE_SAMPLER, 16},              {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 32}, {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 16},
         };
         // Marks shader objects made for the shared layout in the shader object key (in place of a definitions hash).
         constexpr uint64_t kSharedLayoutsKey = 0x5348415245444C59ull;
 
-        // The shared layout's binding number for each of the plan's bindings, or nothing when a class overflows.
+        // The shared layout's binding number for each non-array binding in `plan` (UINT32_MAX for bindless arrays),
+        // or nothing when a class overflows.
         std::optional<std::vector<uint32_t>> sharedSetBindings(const shader::ResourcePlan& plan)
         {
             std::array<uint32_t, std::size(kSharedSetClasses)> used{};
@@ -488,11 +499,15 @@ namespace ame::xbox::d3d12
             out.reserve(plan.bindings.size());
             for (const auto& b : plan.bindings)
             {
+                if (b.is_array)
+                {
+                    out.push_back(UINT32_MAX);
+                    continue;
+                }
                 const VkDescriptorType type = vkDescriptorType(b.kind);
                 uint32_t base = 0;
                 size_t c = 0;
-                while (c < std::size(kSharedSetClasses) &&
-                       (kSharedSetClasses[c].type != type || kSharedSetClasses[c].array != b.is_array))
+                while (c < std::size(kSharedSetClasses) && kSharedSetClasses[c].type != type)
                 {
                     base += kSharedSetClasses[c].capacity;
                     ++c;
@@ -522,7 +537,7 @@ namespace ame::xbox::d3d12
                     VkDescriptorSetLayoutBinding lb{};
                     lb.binding = binding++;
                     lb.descriptorType = c.type;
-                    lb.descriptorCount = c.array ? shader::kBindlessArrayDescriptors : 1;
+                    lb.descriptorCount = 1u;
                     lb.stageFlags = kAllStages;
                     bindings.push_back(lb);
                 }
@@ -539,16 +554,36 @@ namespace ame::xbox::d3d12
             return dev.shared_set_layout;
         }
 
-        // Rewrites the Binding decorations from the plan's numbers to `to` (per plan.bindings entry).
+        // Rewrites the Binding decorations on variables belonging to `stage_set` from the plan's numbers to `to`
+        // (leaving bindless heap set bindings in Sets 3/4 untouched).
         void renumberBindings(std::vector<uint32_t>& spirv, const shader::ResourcePlan& plan,
-                               std::span<const uint32_t> to)
+                               std::span<const uint32_t> to, uint32_t stage_set)
         {
             constexpr uint32_t kOpDecorate = 71;
             constexpr uint32_t kDecorationBinding = 33;
+            constexpr uint32_t kDecorationDescriptorSet = 34;
+            std::unordered_set<uint32_t> stage_vars;
+            for (size_t i = 5; i < spirv.size();)
+            {
+                const uint32_t words = spirv[i] >> 16;
+                if (words == 0)
+                {
+                    break;
+                }
+                if ((spirv[i] & 0xFFFFu) == kOpDecorate && words >= 4 && spirv[i + 2] == kDecorationDescriptorSet &&
+                    spirv[i + 3] == stage_set)
+                {
+                    stage_vars.insert(spirv[i + 1]);
+                }
+                i += words;
+            }
             std::unordered_map<uint32_t, uint32_t> map;
             for (size_t i = 0; i < plan.bindings.size(); ++i)
             {
-                map.emplace(plan.bindings[i].binding, to[i]);
+                if (!plan.bindings[i].is_array && to[i] != UINT32_MAX)
+                {
+                    map.emplace(plan.bindings[i].binding, to[i]);
+                }
             }
             for (size_t i = 5; i < spirv.size();)
             {
@@ -557,7 +592,8 @@ namespace ame::xbox::d3d12
                 {
                     break;
                 }
-                if ((spirv[i] & 0xFFFFu) == kOpDecorate && words >= 4 && spirv[i + 2] == kDecorationBinding)
+                if ((spirv[i] & 0xFFFFu) == kOpDecorate && words >= 4 && spirv[i + 2] == kDecorationBinding &&
+                    stage_vars.count(spirv[i + 1]) != 0)
                 {
                     if (auto it = map.find(spirv[i + 3]); it != map.end())
                     {
@@ -568,17 +604,21 @@ namespace ame::xbox::d3d12
             }
         }
 
-        // The set layout for a stage's bindings, shared by every stage with the same definitions.
+        // The set layout for a stage's Set 0 bindings, shared by every stage with the same definitions.
         VkDescriptorSetLayout stageSetLayout(Device& dev, const shader::ResourcePlan& plan, uint64_t& key)
         {
             std::vector<VkDescriptorSetLayoutBinding> bindings;
             key = kFnv1aSeed;
             for (const auto& b : plan.bindings)
             {
+                if (b.is_array)
+                {
+                    continue;
+                }
                 VkDescriptorSetLayoutBinding lb{};
                 lb.binding = b.binding;
                 lb.descriptorType = vkDescriptorType(b.kind);
-                lb.descriptorCount = b.is_array ? shader::kBindlessArrayDescriptors : 1;
+                lb.descriptorCount = 1u;
                 lb.stageFlags = kAllStages;
                 bindings.push_back(lb);
                 const uint32_t def[3] = {lb.binding, static_cast<uint32_t>(lb.descriptorType), lb.descriptorCount};
@@ -639,7 +679,7 @@ namespace ame::xbox::d3d12
             const std::vector<uint32_t>& shared = layouts.bindings[set];
             if (!shared.empty())
             {
-                renumberBindings(spirv, sh->plan, shared);
+                renumberBindings(spirv, sh->plan, shared, set);
             }
             if (stage == VK_SHADER_STAGE_FRAGMENT_BIT && vk.helperInvocationWorkaround())
             {
@@ -651,14 +691,19 @@ namespace ame::xbox::d3d12
             for (size_t i = 0; i < sh->plan.bindings.size(); ++i)
             {
                 const auto& b = sh->plan.bindings[i];
-                const uint32_t count = b.is_array ? shader::kBindlessArrayDescriptors : 1;
+                if (b.is_array)
+                {
+                    sh->binding_offsets.push_back(0u);
+                    sh->binding_counts.push_back(0u);
+                    continue;
+                }
                 VkDeviceSize off = 0;
                 vk.vkGetDescriptorSetLayoutBindingOffsetEXT(vk.device(), sh->set_layout,
                                                             shared.empty() ? b.binding : shared[i], &off);
                 sh->binding_offsets.push_back(off);
-                sh->binding_counts.push_back(count);
+                sh->binding_counts.push_back(1u);
                 sh->set_extent = std::max<VkDeviceSize>(
-                    sh->set_extent, off + count * vk.descriptorSizes().of(vkDescriptorType(b.kind)));
+                    sh->set_extent, off + vk.descriptorSizes().of(vkDescriptorType(b.kind)));
             }
             if (shared.empty())
             {
@@ -871,6 +916,18 @@ namespace ame::xbox::d3d12
                 return;
             }
             const auto remap = linkLocations(geo->compiled.interface, ps ? &ps->compiled.interface : nullptr);
+            auto stage_has_storage_images = [](const shader::ResourcePlan& pl) {
+                return std::any_of(pl.bindings.begin(), pl.bindings.end(), [](const auto& b) {
+                    return b.is_array && b.kind == shader::ResourceKind::storage_image;
+                });
+            };
+            g.has_bindless_resources =
+                geo->compiled.resources.hasBindlessResources() || (ps && ps->compiled.resources.hasBindlessResources());
+            g.has_bindless_samplers =
+                geo->compiled.resources.hasBindlessSamplers() || (ps && ps->compiled.resources.hasBindlessSamplers());
+            g.has_bindless_storage_images = stage_has_storage_images(geo->compiled.resources) ||
+                                            (ps && stage_has_storage_images(ps->compiled.resources));
+
             PsoSetLayouts layouts{};
             layouts.sets.fill(dev.empty_set_layout);
             auto geo_shared = sharedSetBindings(geo->compiled.resources);
@@ -897,7 +954,23 @@ namespace ame::xbox::d3d12
                 }
                 layouts.key = fnv1a(&ps_key, sizeof(ps_key), fnv1a(&geo_key, sizeof(geo_key)));
             }
-            if (layouts.sets[kGraphicsSetVertex] == VK_NULL_HANDLE || layouts.sets[kGraphicsSetFragment] == VK_NULL_HANDLE)
+            if (g.has_bindless_resources)
+            {
+                layouts.sets[kGraphicsSetResourceHeap] = dev.bindless->resourceSetLayout();
+            }
+            if (g.has_bindless_samplers)
+            {
+                layouts.sets[kGraphicsSetSamplerHeap] = dev.bindless->samplerSetLayout();
+            }
+            const uint8_t bl_flags = (g.has_bindless_resources ? 1u : 0u) | (g.has_bindless_samplers ? 2u : 0u);
+            if (bl_flags != 0u)
+            {
+                layouts.key = fnv1a(&bl_flags, sizeof(bl_flags), layouts.key);
+            }
+            if (layouts.sets[kGraphicsSetVertex] == VK_NULL_HANDLE ||
+                layouts.sets[kGraphicsSetFragment] == VK_NULL_HANDLE ||
+                layouts.sets[kGraphicsSetResourceHeap] == VK_NULL_HANDLE ||
+                layouts.sets[kGraphicsSetSamplerHeap] == VK_NULL_HANDLE)
             {
                 return;
             }

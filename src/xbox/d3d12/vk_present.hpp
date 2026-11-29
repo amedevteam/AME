@@ -70,15 +70,9 @@ namespace ame::xbox::d3d12
         VkPresenter(const VkPresenter&) = delete;
         VkPresenter& operator=(const VkPresenter&) = delete;
 
-        // Shows `source` letterboxed in the window once everything submitted to `after` so far has completed. With
-        // `test_pattern` a colour cycling with `frame` and a moving bar are drawn instead; with neither it is black.
-        // Non-empty fields of `overlays` are drawn on top of the frame.
-        bool present(const PresentSource* source, VkQueueState& after, uint64_t frame, bool test_pattern,
-                     const PresentOverlays& overlays = {});
-
-        // Whether a 32 x 32 grid of texels of the shadow image `source.image` holds any nonzero byte, once the work
-        // submitted to `after` so far has completed (AME_PRESENT_DEBUG; reads back synchronously). Nullopt on failure.
-        std::optional<bool> imageHasContent(const PresentSource& source, VkQueueState& after);
+        // Shows `source` letterboxed in the window once everything submitted to `after` so far has completed; without
+        // a source the frame is black. Non-empty fields of `overlays` are drawn on top of the frame.
+        bool present(const PresentSource* source, VkQueueState& after, const PresentOverlays& overlays = {});
 
         // HDR output for a title that enabled HDR, mastered for `hdr->max_tone_map_luminance`; nullopt = SDR. The
         // swapchain is recreated before the next present when this changes what it should be.
@@ -166,7 +160,7 @@ namespace ame::xbox::d3d12
         void waitSlot(const FrameSlot& slot);
         void waitDisplayIdle();
         void compose(VkCommandBuffer cb, VkImage target, const PresentSource* source,
-                     const std::optional<VkGpuRange>& range, uint64_t frame, bool test_pattern, uint32_t slot);
+                     const std::optional<VkGpuRange>& range, uint32_t slot);
         bool createConvertPass();
         void destroyConvertPass();
         // Converts `src` (of `src_format`, in `src_layout`) inside `rect` from `encoding` to the swapchain's into
@@ -195,9 +189,7 @@ namespace ame::xbox::d3d12
         std::vector<VkSemaphore> rendered_{}; // per swapchain image
         FrameSlot slots_[2]{};
         uint32_t next_slot_{0};
-        Image staging_{}; // the source copied out of guest memory
-        Image white_{};   // 1x1 texel blitted as the test pattern's bar
-        bool white_ready_{false};
+        Image staging_{};   // the source copied out of guest memory
         Image converted_{}; // RGBA16F output of the conversion pass
         ConvertPass convert_{};
         uint32_t unconvertible_logged_{0}; // DXGI colour space + 1 of the last plane that could not be converted

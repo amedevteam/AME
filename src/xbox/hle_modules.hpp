@@ -80,6 +80,8 @@ namespace ame::xbox
     Hresult mmdevapiCreateInstance(const Guid& clsid, const Guid& iid, void** out);
     // Stops the audio endpoint clock thread.
     void mmdevapiShutdown() noexcept;
+    // Stops the ACP audio clock and any open XApu worker threads.
+    void audioShutdown() noexcept;
 
     void xasyncShutdown() noexcept;
     // Stops the d3d12_xs fence waiter and drains the GPU.

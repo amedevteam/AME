@@ -138,8 +138,8 @@ namespace ame::shader
         uint32_t to{0};
     };
 
-    // Rewrites Location decorations of a compiled module, e.g. to link a VS output location to the PS input
-    // location carrying the same semantic. Unlisted locations are kept.
+    // Rewrites output Location decorations of a compiled module (leaving input variables untouched), e.g. to link a
+    // VS/MS output location to the PS input location carrying the same semantic. Unlisted locations are kept.
     bool remapLocations(std::vector<uint32_t>& spirv, std::span<const LocationRemap> remap,
                          std::string* error = nullptr);
 } // namespace ame::shader

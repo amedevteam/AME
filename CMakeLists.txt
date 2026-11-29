@@ -210,6 +210,7 @@ add_library(ame_xbox STATIC
     src/xbox/gameinput.cpp
     src/xbox/mmdevapi.cpp
     src/xbox/shape_xma.cpp
+    src/xbox/d3d12/bindless_heap.cpp
     src/xbox/d3d12/command_execute.cpp
     src/xbox/d3d12/command_list.cpp
     src/xbox/d3d12/descriptors.cpp
@@ -439,6 +440,12 @@ if(AME_BUILD_TESTS)
         set_tests_properties(xapu_opus PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
+    # MMDevice API / SpatialAudioClient COM lifecycle, ITU stereo downmix, volume/EOS, clipping and clock.
+    add_executable(test_mmdevapi tests/test_mmdevapi.cpp)
+    target_link_libraries(test_mmdevapi PRIVATE ame_xbox)
+    ame_configure_warnings(test_mmdevapi)
+    add_test(NAME mmdevapi COMMAND test_mmdevapi)
+
     add_executable(test_native_exec tests/test_native_exec.cpp)
     target_link_libraries(test_native_exec PRIVATE ame_xbox)
     ame_configure_warnings(test_native_exec)
@@ -471,6 +478,18 @@ if(AME_BUILD_TESTS)
     ame_configure_warnings(test_vk_address_table)
     add_test(NAME vk_address_table COMMAND test_vk_address_table)
     set_tests_properties(vk_address_table PROPERTIES SKIP_RETURN_CODE 77)
+
+    # Vulkan VRAM residency: memory budget, priority, pageable device-local memory, and host-memory overflow fallback.
+    add_executable(test_vk_memory_residency tests/test_vk_memory_residency.cpp)
+    target_link_libraries(test_vk_memory_residency PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_memory_residency)
+    add_test(NAME vk_memory_residency COMMAND test_vk_memory_residency)
+    add_test(NAME vk_memory_residency_amd COMMAND test_vk_memory_residency)
+    add_test(NAME vk_memory_residency_vvl COMMAND test_vk_memory_residency)
+    set_tests_properties(vk_memory_residency vk_memory_residency_amd vk_memory_residency_vvl PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_memory_residency_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+    set_tests_properties(vk_memory_residency_vvl PROPERTIES ENVIRONMENT
+        "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
 
     # Runtime-format typed buffers as storage buffers (as on NVIDIA) against the static-format path, on the default
     # device and on an AMD one when present; skipped (77) without a usable device.
@@ -680,6 +699,28 @@ if(AME_BUILD_TESTS)
         set_tests_properties(d3d12_memory_wait d3d12_memory_wait_amd PROPERTIES SKIP_RETURN_CODE 77)
         set_tests_properties(d3d12_memory_wait PROPERTIES ENVIRONMENT AME_GPU_WAIT_TIMEOUT_MS=1000)
         set_tests_properties(d3d12_memory_wait_amd PROPERTIES ENVIRONMENT "AME_VK_DEVICE=AMD;AME_GPU_WAIT_TIMEOUT_MS=1000")
+
+        # Whole-heap bindless descriptor arrays past slot 256 (SSBO, typed/texel buffer, UAV image, sampled image,
+        # sampler, OOB null, CopyDescriptorsSimple, direct guest writes); skipped (77) without Vulkan.
+        ame_fixture_object(D3D12_BINDLESS_OBJ "${CMAKE_C_COMPILER}" d3d12_bindless_win64.c
+            d3d12_bindless_win64.obj)
+        ame_fixture_link(D3D12_BINDLESS_EXE d3d12_bindless_win64.exe
+            FLAGS /subsystem:console /entry:main_entry
+            INPUTS "${D3D12_BINDLESS_OBJ}" "${D3D12XS_LIB}")
+        add_custom_target(d3d12_bindless_win64_fixture DEPENDS "${D3D12_BINDLESS_EXE}")
+        add_executable(test_d3d12_bindless tests/test_d3d12_bindless.cpp)
+        add_dependencies(test_d3d12_bindless d3d12_bindless_win64_fixture)
+        target_link_libraries(test_d3d12_bindless PRIVATE ame_xbox ZLIB::ZLIB)
+        target_compile_definitions(test_d3d12_bindless PRIVATE
+            "AME_D3D12_BINDLESS_EXE=\"${D3D12_BINDLESS_EXE}\"")
+        ame_configure_warnings(test_d3d12_bindless)
+        add_test(NAME d3d12_bindless COMMAND test_d3d12_bindless)
+        add_test(NAME d3d12_bindless_amd COMMAND test_d3d12_bindless)
+        add_test(NAME d3d12_bindless_vvl COMMAND test_d3d12_bindless)
+        set_tests_properties(d3d12_bindless d3d12_bindless_amd d3d12_bindless_vvl PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(d3d12_bindless_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+        set_tests_properties(d3d12_bindless_vvl PROPERTIES ENVIRONMENT
+            "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
 
         # d3d12_xs compute end to end on Vulkan with a real shaders.rpf program; skipped (77) without
         # AME_SHADERS_RPF or a usable Vulkan device.

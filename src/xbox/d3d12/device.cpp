@@ -95,6 +95,10 @@ namespace ame::xbox::d3d12
             return;
         }
         const uint64_t bytes = alignUp(std::max<uint64_t>(size, 1), kAllocGranularity);
+        if (g_device && g_device->bindless)
+        {
+            g_device->bindless->onForgetRange(reinterpret_cast<uint64_t>(p), bytes);
+        }
         if (g_device && g_device->vk)
         {
             g_device->vk->forget(reinterpret_cast<uint64_t>(p), bytes);
@@ -342,6 +346,10 @@ namespace ame::xbox::d3d12
     {
         if (dev)
         {
+            if (dev->bindless)
+            {
+                dev->bindless->unregisterHeap(*this);
+            }
             std::lock_guard lock(dev->mutex);
             std::erase_if(dev->descriptor_heaps,
                           [&](const auto& r) { return r.first == reinterpret_cast<uint64_t>(base); });
@@ -384,6 +392,10 @@ namespace ame::xbox::d3d12
                 std::lock_guard il(dev->images->mutex());
                 dev->images->forget(va, std::max<uint64_t>(size, 1));
             }
+        }
+        if (dev && dev->bindless && va)
+        {
+            dev->bindless->onForgetRange(va, std::max<uint64_t>(size, 1));
         }
         if (owns_memory)
         {
@@ -993,6 +1005,17 @@ namespace ame::xbox::d3d12
                 self->descriptor_heaps.emplace_back(reinterpret_cast<uint64_t>(h->base), h->bytes);
                 ++self->memory_generation;
             }
+            if (self->bindless)
+            {
+                self->bindless->registerHeap(*h);
+            }
+            if (desc->flags & kDescriptorHeapFlagShaderVisible)
+            {
+                AME_LOG_DEBUG("d3d12_xs", "CreateDescriptorHeap(shader-visible): type=%u num=%u base=0x%llX bytes=%llu",
+                              desc->type, desc->num_descriptors,
+                              static_cast<unsigned long long>(reinterpret_cast<uint64_t>(h->base)),
+                              static_cast<unsigned long long>(h->bytes));
+            }
             return returnObject(h, riid, out);
         }
 
@@ -1217,19 +1240,27 @@ namespace ame::xbox::d3d12
             writeTargetView(d, res, desc ? desc->format : 0, mip, first, slices, true);
         }
 
-        void AME_WINABI dev_create_sampler(Device* /*self*/, const SamplerDesc* desc, CpuDescriptorHandle dst)
+        void AME_WINABI dev_create_sampler(Device* self, const SamplerDesc* desc, CpuDescriptorHandle dst)
         {
             if (auto* d = descriptorPtr(dst); d && desc)
             {
                 encodeSamplerDescriptor(d, *desc);
+                if (self->bindless)
+                {
+                    self->bindless->markDirty(dst.ptr, 1u);
+                }
             }
         }
 
-        void AME_WINABI dev_create_sampler_x(Device* /*self*/, const XboxSamplerDesc* desc, CpuDescriptorHandle dst)
+        void AME_WINABI dev_create_sampler_x(Device* self, const XboxSamplerDesc* desc, CpuDescriptorHandle dst)
         {
             if (auto* d = descriptorPtr(dst); d && desc)
             {
                 encodeXboxSamplerDescriptor(d, *desc);
+                if (self->bindless)
+                {
+                    self->bindless->markDirty(dst.ptr, 1u);
+                }
             }
         }
 
@@ -1252,9 +1283,13 @@ namespace ame::xbox::d3d12
                 q[0] = self->g.null_constant_buffer_address + kCbvNativeStride;
                 q[1] = 1 + kCbvNativeFormat;
             }
+            if (self->bindless)
+            {
+                self->bindless->markDirty(dst.ptr, 1u);
+            }
         }
 
-        void AME_WINABI dev_create_shader_resource_view(Device* /*self*/, ResourceObj* res,
+        void AME_WINABI dev_create_shader_resource_view(Device* self, ResourceObj* res,
                                                         const ShaderResourceViewDesc* desc, CpuDescriptorHandle dst)
         {
             uint32_t* d = descriptorPtr(dst);
@@ -1263,27 +1298,32 @@ namespace ame::xbox::d3d12
                 return;
             }
             std::memset(d, 0, kSrvUavCbvDescriptorBytes);
-            if (!res)
+            if (res)
             {
-                return;
-            }
-            if (res->desc.dimension == kResourceDimensionBuffer)
-            {
-                if (desc && desc->view_dimension == kSrvDimensionBuffer)
+                if (res->desc.dimension == kResourceDimensionBuffer)
                 {
-                    writeBufferView(d, res->va, desc->buffer.first_element, desc->buffer.num_elements,
-                                      desc->buffer.structure_byte_stride, desc->format, desc->buffer.flags);
+                    if (desc && desc->view_dimension == kSrvDimensionBuffer)
+                    {
+                        writeBufferView(d, res->va, desc->buffer.first_element, desc->buffer.num_elements,
+                                          desc->buffer.structure_byte_stride, desc->format, desc->buffer.flags);
+                    }
+                    else
+                    {
+                        encodeBufferDescriptor(d, res->va, static_cast<uint32_t>(res->size), 0, 0, true);
+                    }
                 }
                 else
                 {
-                    encodeBufferDescriptor(d, res->va, static_cast<uint32_t>(res->size), 0, 0, true);
+                    writeTextureSrv(d, res->va, res->desc, desc);
                 }
-                return;
             }
-            writeTextureSrv(d, res->va, res->desc, desc);
+            if (self->bindless)
+            {
+                self->bindless->markDirty(dst.ptr, 1u);
+            }
         }
 
-        void AME_WINABI dev_create_unordered_access_view(Device* /*self*/, ResourceObj* res, ResourceObj* counter,
+        void AME_WINABI dev_create_unordered_access_view(Device* self, ResourceObj* res, ResourceObj* counter,
                                                          const UnorderedAccessViewDesc* desc,
                                                          CpuDescriptorHandle dst)
         {
@@ -1293,33 +1333,39 @@ namespace ame::xbox::d3d12
                 return;
             }
             std::memset(d, 0, kSrvUavCbvDescriptorBytes);
-            if (!res)
+            if (res)
             {
-                return;
-            }
-            if (counter)
-            {
-                static std::atomic<bool> logged{false};
-                logOnce(logged, "CreateUnorderedAccessView: UAV counters are ignored (%p)", static_cast<void*>(counter));
-            }
-            if (res->desc.dimension == kResourceDimensionBuffer)
-            {
-                if (desc && desc->view_dimension == kUavDimensionBuffer)
+                if (counter)
                 {
-                    writeBufferView(d, res->va, desc->buffer.first_element, desc->buffer.num_elements,
-                                      desc->buffer.structure_byte_stride, desc->format, desc->buffer.flags);
+                    static std::atomic<bool> logged{false};
+                    logOnce(logged, "CreateUnorderedAccessView: UAV counters are ignored (%p)",
+                            static_cast<void*>(counter));
+                }
+                if (res->desc.dimension == kResourceDimensionBuffer)
+                {
+                    if (desc && desc->view_dimension == kUavDimensionBuffer)
+                    {
+                        writeBufferView(d, res->va, desc->buffer.first_element, desc->buffer.num_elements,
+                                          desc->buffer.structure_byte_stride, desc->format, desc->buffer.flags);
+                    }
+                    else
+                    {
+                        encodeBufferDescriptor(d, res->va, static_cast<uint32_t>(res->size), 0, 0, true);
+                    }
                 }
                 else
                 {
-                    encodeBufferDescriptor(d, res->va, static_cast<uint32_t>(res->size), 0, 0, true);
+                    writeTextureUav(d, res->va, res->desc, desc ? desc->format : 0, desc ? desc->view_dimension : 0,
+                                      desc ? desc->raw : nullptr);
                 }
-                return;
             }
-            writeTextureUav(d, res->va, res->desc, desc ? desc->format : 0, desc ? desc->view_dimension : 0,
-                              desc ? desc->raw : nullptr);
+            if (self->bindless)
+            {
+                self->bindless->markDirty(dst.ptr, 1u, res != nullptr);
+            }
         }
 
-        void AME_WINABI dev_create_placed_raw_srv_x(Device* /*self*/, const ResourceDesc* rdesc,
+        void AME_WINABI dev_create_placed_raw_srv_x(Device* self, const ResourceDesc* rdesc,
                                                     const XboxShaderResourceViewDesc* desc, CpuDescriptorHandle dst)
         {
             uint32_t* d = descriptorPtr(dst);
@@ -1328,29 +1374,31 @@ namespace ame::xbox::d3d12
                 return;
             }
             std::memset(d, 0, kSrvUavCbvDescriptorBytes);
-            if (!desc)
+            if (desc)
             {
-                return;
+                if ((rdesc && rdesc->dimension == kResourceDimensionBuffer) ||
+                    desc->view_dimension == kSrvDimensionBuffer)
+                {
+                    writeBufferView(d, desc->resource_location, desc->buffer.first_element, desc->buffer.num_elements,
+                                      desc->buffer.structure_byte_stride, desc->format, desc->buffer.flags);
+                }
+                else if (rdesc)
+                {
+                    ShaderResourceViewDesc view{};
+                    view.format = desc->format;
+                    view.view_dimension = desc->view_dimension;
+                    view.shader_4_component_mapping = desc->shader_4_component_mapping;
+                    std::copy(std::begin(desc->raw), std::end(desc->raw), view.raw);
+                    writeTextureSrv(d, desc->resource_location, *rdesc, &view);
+                }
             }
-            if ((rdesc && rdesc->dimension == kResourceDimensionBuffer) || desc->view_dimension == kSrvDimensionBuffer)
+            if (self->bindless)
             {
-                writeBufferView(d, desc->resource_location, desc->buffer.first_element, desc->buffer.num_elements,
-                                  desc->buffer.structure_byte_stride, desc->format, desc->buffer.flags);
-                return;
+                self->bindless->markDirty(dst.ptr, 1u);
             }
-            if (!rdesc)
-            {
-                return;
-            }
-            ShaderResourceViewDesc view{};
-            view.format = desc->format;
-            view.view_dimension = desc->view_dimension;
-            view.shader_4_component_mapping = desc->shader_4_component_mapping;
-            std::copy(std::begin(desc->raw), std::end(desc->raw), view.raw);
-            writeTextureSrv(d, desc->resource_location, *rdesc, &view);
         }
 
-        void AME_WINABI dev_create_placed_raw_uav_x(Device* /*self*/, const ResourceDesc* rdesc,
+        void AME_WINABI dev_create_placed_raw_uav_x(Device* self, const ResourceDesc* rdesc,
                                                     const XboxUnorderedAccessViewDesc* desc,
                                                     CpuDescriptorHandle dst)
         {
@@ -1360,33 +1408,41 @@ namespace ame::xbox::d3d12
                 return;
             }
             std::memset(d, 0, kSrvUavCbvDescriptorBytes);
-            if (!desc)
+            if (desc)
             {
-                return;
+                if ((rdesc && rdesc->dimension == kResourceDimensionBuffer) ||
+                    desc->view_dimension == kUavDimensionBuffer)
+                {
+                    writeBufferView(d, desc->resource_location, desc->buffer.first_element, desc->buffer.num_elements,
+                                      desc->buffer.structure_byte_stride, desc->format, desc->buffer.flags);
+                }
+                else if (rdesc)
+                {
+                    writeTextureUav(d, desc->resource_location, *rdesc, desc->format, desc->view_dimension, desc->raw);
+                }
             }
-            if ((rdesc && rdesc->dimension == kResourceDimensionBuffer) || desc->view_dimension == kUavDimensionBuffer)
+            if (self->bindless)
             {
-                writeBufferView(d, desc->resource_location, desc->buffer.first_element, desc->buffer.num_elements,
-                                  desc->buffer.structure_byte_stride, desc->format, desc->buffer.flags);
-                return;
-            }
-            if (rdesc)
-            {
-                writeTextureUav(d, desc->resource_location, *rdesc, desc->format, desc->view_dimension, desc->raw);
+                self->bindless->markDirty(dst.ptr, 1u, desc != nullptr);
             }
         }
 
-        void AME_WINABI dev_copy_descriptors_simple(Device* /*self*/, uint32_t count, CpuDescriptorHandle dst,
+        void AME_WINABI dev_copy_descriptors_simple(Device* self, uint32_t count, CpuDescriptorHandle dst,
                                                     CpuDescriptorHandle src, uint32_t type)
         {
             if (count && dst.ptr && src.ptr)
             {
+                const uint32_t inc = incrementSize(type);
                 std::memmove(reinterpret_cast<void*>(dst.ptr), reinterpret_cast<const void*>(src.ptr),
-                             size_t(count) * incrementSize(type));
+                             size_t(count) * inc);
+                if (self->bindless)
+                {
+                    self->bindless->noteCopy(dst.ptr, src.ptr, count, inc);
+                }
             }
         }
 
-        void AME_WINABI dev_copy_descriptors(Device* /*self*/, uint32_t num_dst, const CpuDescriptorHandle* dst_starts,
+        void AME_WINABI dev_copy_descriptors(Device* self, uint32_t num_dst, const CpuDescriptorHandle* dst_starts,
                                              const uint32_t* dst_sizes, uint32_t num_src,
                                              const CpuDescriptorHandle* src_starts, const uint32_t* src_sizes,
                                              uint32_t type)
@@ -1399,8 +1455,13 @@ namespace ame::xbox::d3d12
                 const uint32_t scount = src_sizes ? src_sizes[si] : 1;
                 for (uint32_t s = 0; s < scount && di < num_dst; ++s)
                 {
-                    std::memmove(reinterpret_cast<void*>(dst_starts[di].ptr + uint64_t(doff) * inc),
-                                 reinterpret_cast<const void*>(src_starts[si].ptr + uint64_t(s) * inc), inc);
+                    const uint64_t d_addr = dst_starts[di].ptr + uint64_t(doff) * inc;
+                    const uint64_t s_addr = src_starts[si].ptr + uint64_t(s) * inc;
+                    std::memmove(reinterpret_cast<void*>(d_addr), reinterpret_cast<const void*>(s_addr), inc);
+                    if (self->bindless)
+                    {
+                        self->bindless->noteCopy(d_addr, s_addr, 1u, inc);
+                    }
                     if (++doff >= (dst_sizes ? dst_sizes[di] : 1))
                     {
                         ++di;
@@ -1796,25 +1857,57 @@ namespace ame::xbox::d3d12
                 return;
             }
 
+            pso.has_bindless_resources = pso.plan.hasBindlessResources();
+            pso.has_bindless_samplers = pso.plan.hasBindlessSamplers();
+            pso.has_bindless_storage_images =
+                std::any_of(pso.plan.bindings.begin(), pso.plan.bindings.end(), [](const auto& b) {
+                    return b.is_array && b.kind == shader::ResourceKind::storage_image;
+                });
+            const bool any_bindless = pso.has_bindless_resources || pso.has_bindless_samplers;
+
             std::vector<VkDescriptorSetLayoutBinding> bindings;
             // Compute layouts differ from graphics ones in their stage flags, so they get their own key space.
             uint64_t layout_key = fnv1a("compute", 7);
             for (const auto& b : pso.plan.bindings)
             {
+                if (b.is_array)
+                {
+                    pso.binding_counts.push_back(0u);
+                    continue;
+                }
                 VkDescriptorSetLayoutBinding lb{};
                 lb.binding = b.binding;
                 lb.descriptorType = vkDescriptorType(b.kind);
-                lb.descriptorCount = b.is_array ? shader::kBindlessArrayDescriptors : 1;
+                lb.descriptorCount = 1u;
                 lb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
                 bindings.push_back(lb);
-                pso.binding_counts.push_back(lb.descriptorCount);
+                pso.binding_counts.push_back(1u);
                 const uint32_t def[3] = {lb.binding, static_cast<uint32_t>(lb.descriptorType), lb.descriptorCount};
                 layout_key = fnv1a(def, sizeof(def), layout_key);
             }
+            const uint8_t bindless_flags =
+                (pso.has_bindless_resources ? 1u : 0u) | (pso.has_bindless_samplers ? 2u : 0u);
+            if (any_bindless)
+            {
+                layout_key = fnv1a(&bindless_flags, sizeof(bindless_flags), layout_key);
+            }
+            const VkDescriptorSetLayout res_heap_layout =
+                pso.has_bindless_resources ? dev.bindless->resourceSetLayout() : VK_NULL_HANDLE;
+            const VkDescriptorSetLayout smp_heap_layout =
+                pso.has_bindless_samplers ? dev.bindless->samplerSetLayout() : VK_NULL_HANDLE;
             // User SGPR values (root tables, constants) are pushed for every dispatch; see command_list.cpp.
             VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, kUserDataDwords * 4};
+            std::array<VkDescriptorSetLayout, kComputeSets> pipeline_sets{};
+            const uint32_t pipeline_set_count = any_bindless ? kComputeSets : 1u;
             {
                 std::lock_guard lock(dev.shader_mutex);
+                if (any_bindless && dev.empty_set_layout == VK_NULL_HANDLE)
+                {
+                    VkDescriptorSetLayoutCreateInfo edl{};
+                    edl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+                    edl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+                    vkCreateDescriptorSetLayout(vk.device(), &edl, nullptr, &dev.empty_set_layout);
+                }
                 if (auto it = dev.set_layouts.find(layout_key); it != dev.set_layouts.end())
                 {
                     pso.set_layout = it->second;
@@ -1833,10 +1926,13 @@ namespace ame::xbox::d3d12
                         AME_LOG_WARN("d3d12_xs", "CreateComputePipelineState: descriptor set layout creation failed");
                         return;
                     }
+                    pipeline_sets = {set_layout,
+                                     pso.has_bindless_resources ? res_heap_layout : dev.empty_set_layout,
+                                     pso.has_bindless_samplers ? smp_heap_layout : dev.empty_set_layout};
                     VkPipelineLayoutCreateInfo pl{};
                     pl.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-                    pl.setLayoutCount = 1;
-                    pl.pSetLayouts = &set_layout;
+                    pl.setLayoutCount = pipeline_set_count;
+                    pl.pSetLayouts = pipeline_sets.data();
                     pl.pushConstantRangeCount = 1;
                     pl.pPushConstantRanges = &pc;
                     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
@@ -1850,12 +1946,18 @@ namespace ame::xbox::d3d12
                     pso.set_layout = set_layout;
                     pso.pipeline_layout = pipeline_layout;
                 }
+                pipeline_sets = {pso.set_layout,
+                                 pso.has_bindless_resources ? res_heap_layout : dev.empty_set_layout,
+                                 pso.has_bindless_samplers ? smp_heap_layout : dev.empty_set_layout};
             }
             vk.vkGetDescriptorSetLayoutSizeEXT(vk.device(), pso.set_layout, &pso.set_layout_size);
             for (const auto& b : pso.plan.bindings)
             {
                 VkDeviceSize off = 0;
-                vk.vkGetDescriptorSetLayoutBindingOffsetEXT(vk.device(), pso.set_layout, b.binding, &off);
+                if (!b.is_array)
+                {
+                    vk.vkGetDescriptorSetLayoutBindingOffsetEXT(vk.device(), pso.set_layout, b.binding, &off);
+                }
                 pso.binding_offsets.push_back(off);
             }
 
@@ -1877,8 +1979,8 @@ namespace ame::xbox::d3d12
             si.codeSize = spirv->words.size() * sizeof(uint32_t);
             si.pCode = spirv->words.data();
             si.pName = "main";
-            si.setLayoutCount = 1;
-            si.pSetLayouts = &pso.set_layout;
+            si.setLayoutCount = pipeline_set_count;
+            si.pSetLayouts = pipeline_sets.data();
             si.pushConstantRangeCount = 1;
             si.pPushConstantRanges = &pc;
 
@@ -1886,6 +1988,7 @@ namespace ame::xbox::d3d12
             uint64_t shader_key = fnv1a(spirv->words.data(), spirv->words.size() * sizeof(uint32_t));
             shader_key = fnv1a(&si.flags, sizeof(si.flags), shader_key);
             shader_key = fnv1a(&pso.wave_size, sizeof(pso.wave_size), shader_key);
+            shader_key = fnv1a(&bindless_flags, sizeof(bindless_flags), shader_key);
             for (const auto& lb : bindings)
             {
                 const uint32_t def[3] = {lb.binding, static_cast<uint32_t>(lb.descriptorType), lb.descriptorCount};
@@ -2156,6 +2259,7 @@ namespace ame::xbox::d3d12
             dev->translation_store.open(dev->vk->shaderCacheDir() / "translations", shader::translatorBuildId());
         }
         dev->images = std::make_unique<VkImageCache>(*dev->vk);
+        dev->bindless = std::make_unique<BindlessHeapSystem>(*dev);
         dev->vk->setPageSource([](uint64_t va, size_t pages, VkHostPage* out) {
             std::vector<XmemPageView> views(pages);
             if (!xmemPageViews(va, pages, views.data()))
@@ -2189,6 +2293,10 @@ namespace ame::xbox::d3d12
             }
         });
         xmemSetMappingChangeHook([](uint64_t va, uint64_t size) {
+            if (g_device && g_device->bindless)
+            {
+                g_device->bindless->onForgetRange(va, size);
+            }
             if (g_device && g_device->vk)
             {
                 g_device->vk->forget(va, size);

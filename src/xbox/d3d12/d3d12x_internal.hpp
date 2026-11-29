@@ -5,6 +5,7 @@
 #include "shader/graphics.hpp"
 #include "shader/resource_tracker.hpp"
 #include "shader/xbox_container.hpp"
+#include "xbox/d3d12/bindless_heap.hpp"
 #include "xbox/d3d12/d3d12x_slots.hpp"
 #include "xbox/d3d12/d3d12x_types.hpp"
 #include "xbox/d3d12/translation_cache.hpp"
@@ -309,6 +310,7 @@ namespace ame::xbox::d3d12
         uint32_t fence_slots_used{0};
         uint64_t* allocateFenceSlot();
         std::unique_ptr<VkImageCache> images{}; // shadow images of textures / targets (vk_images.hpp)
+        std::unique_ptr<BindlessHeapSystem> bindless{}; // whole-heap bindless descriptor pools & indirection tables
         std::map<uint64_t, ResourceDesc> textures{}; // live texture resources by VA (mutex), for T# decoding
         // Live buffer resources by VA (mutex): what raw global addresses may reach, imported before a program with
         // an address table runs. One whose import failed is not retried (its memory is likely not committed).
@@ -423,10 +425,19 @@ namespace ame::xbox::d3d12
 
     // One translated graphics stage as a shader object, shared by every PSO that links it the same way.
     // Descriptor set index = the stage's slot (kGraphicsSet*), so stages of different PSOs combine freely.
+    // Sets 3 and 4 hold the persistent device-wide bindless resource and sampler descriptor pools.
     constexpr uint32_t kGraphicsSetVertex = 0; // VS or MS
     constexpr uint32_t kGraphicsSetFragment = 1;
     constexpr uint32_t kGraphicsSetGeometry = 2;
-    constexpr uint32_t kGraphicsSets = 3;
+    constexpr uint32_t kGraphicsStageSets = 3;
+    constexpr uint32_t kGraphicsSetResourceHeap = 3;
+    constexpr uint32_t kGraphicsSetSamplerHeap = 4;
+    constexpr uint32_t kGraphicsSets = 5;
+
+    constexpr uint32_t kComputeSetLocal = 0;
+    constexpr uint32_t kComputeSetResourceHeap = 1;
+    constexpr uint32_t kComputeSetSamplerHeap = 2;
+    constexpr uint32_t kComputeSets = 3;
     // Graphics user data pushed per draw: one block of 32 dwords per hardware user-data register set, the geometry
     // front end (VS / MS / ES+GS) at dword 0 and PS at dword 32 (shader::graphicsUserDataOffsetDwords).
     constexpr uint32_t kGraphicsUserDataDwords = shader::kGraphicsUserDataDwords;
@@ -468,6 +479,9 @@ namespace ame::xbox::d3d12
         std::shared_ptr<GraphicsShader> rect_vs{};
         std::shared_ptr<GraphicsShader> rect_gs{};
         bool mesh{false};
+        bool has_bindless_resources{false};
+        bool has_bindless_samplers{false};
+        bool has_bindless_storage_images{false};
         VkPipelineLayout layout{VK_NULL_HANDLE};
         BlendDesc blend{};
         uint32_t sample_mask{0xFFFFFFFFu};
@@ -507,6 +521,9 @@ namespace ame::xbox::d3d12
         VkDescriptorSetLayout set_layout{VK_NULL_HANDLE};    // compute: shared (device::set_layouts)
         VkPipelineLayout pipeline_layout{VK_NULL_HANDLE}; // compute: shared (device::pipeline_layouts)
         VkDeviceSize set_layout_size{0};
+        bool has_bindless_resources{false};
+        bool has_bindless_samplers{false};
+        bool has_bindless_storage_images{false};
         std::vector<VkDeviceSize> binding_offsets{}; // per plan.bindings entry
         std::vector<uint32_t> binding_counts{};
         ~PipelineStateObj();

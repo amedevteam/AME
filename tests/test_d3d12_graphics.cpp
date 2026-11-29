@@ -25,6 +25,7 @@ namespace
     constexpr int kSkip = 77;
     constexpr const char* kVsName = "VS_TrailIntersect_FullScreen_071514dd_Wrapped";
     constexpr const char* kPsName = "PS_PuddleDetect_Zero_4b73ea93_Wrapped";
+    constexpr const char* kA8PsName = "PS_OutputZeroes_a250f417_Wrapped"; // exports RGBA (0, 0, 0, 0) including alpha
     constexpr const char* kRootVsName = "VS_ImGui_BANK_ONLY_522e5928_Wrapped"; // root SRV + root constant + table CBV
     constexpr uint32_t kClearRed = 0xFF0000FFu; // R8G8B8A8_UNORM (1, 0, 0, 1)
 
@@ -55,11 +56,16 @@ namespace
         uint32_t width, height;
         const void* root_vs;
         uint64_t root_vs_size;
+        const void* a8_ps;
+        uint64_t a8_ps_size;
         uint32_t dev_create_cbv, heap_gpu_start, res_gpu_va;
         uint32_t list_set_heaps, list_set_root_table, list_set_root_srv, list_set_root_constant;
+        uint32_t list_blend_factor;
         uint32_t left_pixel, right_pixel, root_pixel;
         uint32_t left_mismatches, right_mismatches, root_mismatches;
         uint32_t rect_pixel, rect_mismatches;
+        uint32_t a8_tl, a8_tr, a8_br, a8_bl;
+        uint32_t a8_mismatches;
     };
 
     template <class I>
@@ -83,10 +89,12 @@ int main()
     auto archive = ame::dev::readWholeFile(rpf, &err);
     auto vs = archive ? ame::dev::findNamedDxbc(*archive, kVsName) : std::nullopt;
     auto ps = archive ? ame::dev::findNamedDxbc(*archive, kPsName) : std::nullopt;
+    auto a8_ps = archive ? ame::dev::findNamedDxbc(*archive, kA8PsName) : std::nullopt;
     auto root_vs = archive ? ame::dev::findNamedDxbc(*archive, kRootVsName) : std::nullopt;
-    if (!vs || !ps || !root_vs)
+    if (!vs || !ps || !a8_ps || !root_vs)
     {
-        std::fprintf(stderr, "[FAIL] %s / %s / %s not found in %s %s\n", kVsName, kPsName, kRootVsName, rpf, err.c_str());
+        std::fprintf(stderr, "[FAIL] %s / %s / %s / %s not found in %s %s\n", kVsName, kPsName, kA8PsName, kRootVsName,
+                     rpf, err.c_str());
         return 1;
     }
     archive.reset();
@@ -160,6 +168,8 @@ int main()
     ctx.height = 64;
     ctx.root_vs = root_vs->dxbc.data();
     ctx.root_vs_size = root_vs->dxbc.size();
+    ctx.a8_ps = a8_ps->dxbc.data();
+    ctx.a8_ps_size = a8_ps->dxbc.size();
     ctx.dev_create_cbv = slots::ID3D12Device::CreateConstantBufferView;
     ctx.heap_gpu_start = slots::ID3D12DescriptorHeap::GetGPUDescriptorHandleForHeapStart;
     ctx.res_gpu_va = slots::ID3D12Resource::GetGPUVirtualAddress;
@@ -167,6 +177,7 @@ int main()
     ctx.list_set_root_table = L::SetGraphicsRootDescriptorTable;
     ctx.list_set_root_srv = L::SetGraphicsRootShaderResourceView;
     ctx.list_set_root_constant = L::SetGraphicsRoot32BitConstant;
+    ctx.list_blend_factor = L::OMSetBlendFactor;
 
     const uint64_t ret = rt.executeEntry(mod->entry_point_va, reinterpret_cast<uint64_t>(&ctx), 0, 0, 0);
     ame::xbox::hleShutdown();
@@ -182,9 +193,10 @@ int main()
         return 1;
     }
     std::printf("left 0x%08X (%u mismatches), top right 0x%08X (%u mismatches), bottom right 0x%08X (%u mismatches), "
-                "rectangle 0x%08X (%u mismatches)\n",
+                "rectangle 0x%08X (%u mismatches), a8 (%u, %u, %u, %u; %u mismatches)\n",
                 ctx.left_pixel, ctx.left_mismatches, ctx.right_pixel, ctx.right_mismatches, ctx.root_pixel,
-                ctx.root_mismatches, ctx.rect_pixel, ctx.rect_mismatches);
+                ctx.root_mismatches, ctx.rect_pixel, ctx.rect_mismatches, ctx.a8_tl, ctx.a8_tr, ctx.a8_br, ctx.a8_bl,
+                ctx.a8_mismatches);
     if (ctx.right_pixel != kClearRed || ctx.right_mismatches != 0)
     {
         std::fprintf(stderr, "[FAIL] the unscissored half lost the clear colour\n");
@@ -206,8 +218,20 @@ int main()
         std::fprintf(stderr, "[FAIL] the RECTLIST draw did not cover its whole rectangle\n");
         return 1;
     }
+    auto nearByte = [](uint32_t got, uint32_t want) {
+        return got + 1u >= want && want + 1u >= got;
+    };
+    if (!nearByte(ctx.a8_tl, 255u) || !nearByte(ctx.a8_tr, 128u) || !nearByte(ctx.a8_br, 96u) ||
+        !nearByte(ctx.a8_bl, 143u) || ctx.a8_mismatches != 0)
+    {
+        std::fprintf(stderr,
+                     "[FAIL] A8_UNORM clear/blend mismatch: got (%u, %u, %u, %u), want (255, 128, 96, 143) +/-1\n",
+                     ctx.a8_tl, ctx.a8_tr, ctx.a8_br, ctx.a8_bl);
+        return 1;
+    }
     std::printf("[PASS] %s + %s: Clear -> stream PSO -> DrawInstanced -> CopyTextureRegion on Vulkan; %s reads a "
-                "root SRV, a root constant and a table CBV; RECTLIST draws whole rectangles\n",
+                "root SRV, a root constant and a table CBV; RECTLIST draws whole rectangles; A8_UNORM clear and "
+                "alpha-remapped blend match\n",
                 kVsName, kPsName, kRootVsName);
     return 0;
 }

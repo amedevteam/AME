@@ -1296,6 +1296,24 @@ namespace ame::xbox::xma2
         return Status::ok;
     }
 
+    Status SubstreamDecoder::decodeSingleFrame(std::span<const uint8_t> frame_bits, uint32_t bit_len,
+                                               bool& more_frames, const FrameCallback& on_frame)
+    {
+        State& s = *st_;
+        more_frames = false;
+        if (bit_len <= kFrameLenBits || (size_t{bit_len} + 7) / 8 > frame_bits.size())
+        {
+            return Status::malformed;
+        }
+        BitReader r{frame_bits.data(), frame_bits.size(), 0, bit_len};
+        const uint32_t len = r.peek(kFrameLenBits);
+        if (len != bit_len)
+        {
+            return Status::malformed;
+        }
+        return s.decodeFrame(r, len, more_frames, on_frame);
+    }
+
     bool parseRiff(std::span<const uint8_t> file, StreamFormat& format, std::span<const uint8_t>& data)
     {
         const ByteReader br(file);

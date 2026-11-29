@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <ctime>
 #include <deque>
 #include <cstdio>
 #include <cstdlib>
@@ -334,6 +335,111 @@ namespace ame::xbox::d3d12
             return c;
         }
 
+        std::optional<Rgba8Image> toneMapToSdr(const Rgba8Image& img, uint32_t color_space)
+        {
+            const std::optional<ColorEncoding> e = encodingOfDxgiColorSpace(color_space);
+            if (!e || !e->hdr())
+            {
+                return std::nullopt;
+            }
+            const HdrLuminance l = wantedHdr().value_or(kDefaultHdrLuminance);
+            const ColorConversion conv =
+                makeColorConversion(*e, encodingOfTarget(PresentTarget::sdr), kHdrReferenceWhiteNits,
+                                    l.max_tone_map_luminance);
+            Rgba8Image sdr = img;
+            for (size_t i = 0; i + 3 < sdr.pixels.size(); i += 4)
+            {
+                const Rgb v = convertColor(conv, {sdr.pixels[i] / 255.0f, sdr.pixels[i + 1] / 255.0f,
+                                                   sdr.pixels[i + 2] / 255.0f});
+                for (int k = 0; k < 3; ++k)
+                {
+                    sdr.pixels[i + k] = static_cast<uint8_t>(std::lround(std::clamp(v[k], 0.0f, 1.0f) * 255.0f));
+                }
+            }
+            return sdr;
+        }
+
+        // Saves one F10 screenshot of the presented image to AME_SCREENSHOT_DIR (default ./ame-screenshots) and posts
+        // a toast notification. Requires presentation::mutex.
+        void saveScreenshot(Device& dev, VkQueueState& after, uint64_t frame,
+                            const std::optional<PresentSource>& source, bool notify)
+        {
+            if (!source || source->image == VK_NULL_HANDLE)
+            {
+                AME_LOG_WARN("d3d12_xs", "screenshot: frame %llu has no GPU-written image",
+                             static_cast<unsigned long long>(frame));
+                if (notify)
+                {
+                    overlayNotify("Screenshot failed: no image");
+                }
+                return;
+            }
+            if (dev.images)
+            {
+                dev.images->pin();
+            }
+            struct UnpinOnExit
+            {
+                Device& dev;
+                ~UnpinOnExit()
+                {
+                    if (dev.images)
+                    {
+                        dev.images->unpin();
+                    }
+                }
+            } unpin{dev};
+            auto img = readImageRgba8(*dev.vk, source->image, source->format, source->width, source->height, after);
+            if (!img)
+            {
+                AME_LOG_WARN("d3d12_xs", "screenshot: could not read frame %llu (format %d)",
+                             static_cast<unsigned long long>(frame), source->format);
+                if (notify)
+                {
+                    overlayNotify("Screenshot failed");
+                }
+                return;
+            }
+            if (auto sdr = toneMapToSdr(*img, source->color_space))
+            {
+                img = std::move(*sdr);
+            }
+            const char* env_dir = std::getenv("AME_SCREENSHOT_DIR");
+            const std::filesystem::path dir = (env_dir && *env_dir) ? std::filesystem::path(env_dir)
+                                                                     : std::filesystem::path("ame-screenshots");
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            const std::time_t now_t = std::time(nullptr);
+            std::tm tm_now{};
+#if defined(_WIN32)
+            localtime_s(&tm_now, &now_t);
+#else
+            localtime_r(&now_t, &tm_now);
+#endif
+            char stamp[32];
+            std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm_now);
+            char name[96];
+            std::snprintf(name, sizeof(name), "ame_%s_f%llu.png", stamp, static_cast<unsigned long long>(frame));
+            const std::filesystem::path path = dir / name;
+            if (writePng(path, *img))
+            {
+                AME_LOG_INFO("d3d12_xs", "screenshot saved: %s (%ux%u)", path.string().c_str(), img->width,
+                             img->height);
+                if (notify)
+                {
+                    overlayNotify(std::string("Screenshot saved: ") + name);
+                }
+            }
+            else
+            {
+                AME_LOG_WARN("d3d12_xs", "screenshot: failed to write %s", path.string().c_str());
+                if (notify)
+                {
+                    overlayNotify("Screenshot failed: write error");
+                }
+            }
+        }
+
         // Requires presentation::mutex.
         void dumpFrame(FrameDumpConfig& c, Device& dev, VkQueueState& after, uint64_t frame,
                         const std::optional<PresentSource>& source)
@@ -397,26 +503,10 @@ namespace ame::xbox::d3d12
                 }
                 writeDump(c.dir / name, *img, "presented");
                 // An HDR frame's raw PNG shows signal values (washed out for PQ); also write it as SDR shows it.
-                const std::optional<ColorEncoding> e = encodingOfDxgiColorSpace(source->color_space);
-                if (e && e->hdr())
+                if (const auto sdr = toneMapToSdr(*img, source->color_space))
                 {
-                    const HdrLuminance l = wantedHdr().value_or(kDefaultHdrLuminance);
-                    const ColorConversion conv = makeColorConversion(*e, encodingOfTarget(PresentTarget::sdr),
-                                                                        kHdrReferenceWhiteNits,
-                                                                        l.max_tone_map_luminance);
-                    Rgba8Image sdr = *img;
-                    for (size_t i = 0; i + 3 < sdr.pixels.size(); i += 4)
-                    {
-                        const Rgb v = convertColor(conv, {sdr.pixels[i] / 255.0f, sdr.pixels[i + 1] / 255.0f,
-                                                           sdr.pixels[i + 2] / 255.0f});
-                        for (int k = 0; k < 3; ++k)
-                        {
-                            sdr.pixels[i + k] =
-                                static_cast<uint8_t>(std::lround(std::clamp(v[k], 0.0f, 1.0f) * 255.0f));
-                        }
-                    }
                     std::snprintf(name, sizeof(name), "frame%06llu_sdr.png", static_cast<unsigned long long>(frame));
-                    writeDump(c.dir / name, sdr, "presented, tone-mapped to SDR");
+                    writeDump(c.dir / name, *sdr, "presented, tone-mapped to SDR");
                 }
             }
             else
@@ -460,7 +550,6 @@ namespace ame::xbox::d3d12
         {
             std::mutex mutex{};
             std::unique_ptr<VkPresenter> presenter{};
-            int debug{0}; // AME_PRESENT_DEBUG: 1 = test pattern when the image is blank, 2 = always
             uint64_t frames{0};
             uint32_t presents_in_window{0};
             Clock::time_point window_start{Clock::now()};
@@ -639,32 +728,6 @@ namespace ame::xbox::d3d12
             }
         }
 
-        // Cheap "has anything been drawn" check for the debug pattern: samples a grid of texels from guest memory.
-        bool looksBlank(const PresentSource& s)
-        {
-            const uint32_t bpp = s.format == VK_FORMAT_R16G16B16A16_SFLOAT   ? 8
-                                 : s.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16
-                                                                             : 4;
-            const uint64_t row_bytes = uint64_t(std::max(s.row_texels, s.width)) * bpp;
-            for (uint32_t gy = 0; gy < 32; ++gy)
-            {
-                for (uint32_t gx = 0; gx < 32; ++gx)
-                {
-                    const uint64_t off = uint64_t(gy * s.height / 32) * row_bytes + uint64_t(gx * s.width / 32) * bpp;
-                    if (off + bpp > s.size)
-                    {
-                        continue;
-                    }
-                    const auto* p = reinterpret_cast<const uint8_t*>(s.va + off);
-                    if (std::any_of(p, p + bpp, [](uint8_t b) { return b != 0; }))
-                    {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-
         VkExtent2D windowExtent()
         {
             int w = 0;
@@ -681,10 +744,6 @@ namespace ame::xbox::d3d12
     {
         auto& p = presenting();
         std::lock_guard lock(p.mutex);
-        if (const char* v = std::getenv("AME_PRESENT_DEBUG"))
-        {
-            p.debug = std::atoi(v);
-        }
         if (const char* v = std::getenv("AME_PRESENT_DUMP"); v && *v)
         {
             p.dump = parseFrameDump(v);
@@ -708,16 +767,14 @@ namespace ame::xbox::d3d12
             return;
         }
         const VkExtent2D e = p.presenter->extent();
-        AME_LOG_INFO("d3d12_xs", "present: title window HWND 0x%llX is the host window (%ux%u)%s",
-                     static_cast<unsigned long long>(user32MainWindow()), e.width, e.height,
-                     p.debug ? ", AME_PRESENT_DEBUG test pattern on" : "");
+        AME_LOG_INFO("d3d12_xs", "present: title window HWND 0x%llX is the host window (%ux%u)",
+                     static_cast<unsigned long long>(user32MainWindow()), e.width, e.height);
         // Wayland maps the window only once something is presented; show a first frame (with the startup logo) right
         // away so it stays visible through the initial shader compilation period before the first PresentX.
         syncControllers(p);
         const std::string notifications = p.overlay_on ? overlayNotifications().update(Clock::now()) : std::string{};
         const std::string_view logo = p.overlay_on ? runtimeVersion() : std::string_view{};
-        p.presenter->present(nullptr, dev.vk->universalQueue(), 0, p.debug != 0,
-                             {.logo_version = logo, .notifications = notifications});
+        p.presenter->present(nullptr, dev.vk->universalQueue(), {.logo_version = logo, .notifications = notifications});
     }
 
     Hresult AME_WINABI queuePresentX(CommandQueueObj* self, uint32_t plane_count,
@@ -791,16 +848,6 @@ namespace ame::xbox::d3d12
             c.cv.notify_all();
         }
 
-        bool blank = !source;
-        if (source && p.debug == 1)
-        {
-            // A rendered target lives in its shadow image; guest memory is not written back.
-            const std::optional<bool> content =
-                source->image != VK_NULL_HANDLE && p.presenter ? p.presenter->imageHasContent(*source, *self->queue)
-                                                               : std::nullopt;
-            blank = content ? !*content : looksBlank(*source);
-        }
-        const bool pattern = p.debug >= 2 || (p.debug == 1 && blank);
         if (p.logged_color_space != plane.color_space + 1)
         {
             p.logged_color_space = plane.color_space + 1;
@@ -858,7 +905,7 @@ namespace ame::xbox::d3d12
             const bool show_debug = win ? win->debugOverlay() : p.debug_overlay_headless;
             const std::string debug_text = show_debug ? buildDebugOverlay(p, *self->dev, source) : std::string{};
             p.presenter->setHdr(wantedHdr());
-            p.presenter->present(source ? &*source : nullptr, *self->queue, p.frames, pattern,
+            p.presenter->present(source ? &*source : nullptr, *self->queue,
                                  {.bottom_left = p.overlay_shown,
                                   .logo_version = logo,
                                   .debug_info = debug_text,
@@ -870,6 +917,10 @@ namespace ame::xbox::d3d12
             self->dev->images->nextFrame();
         }
         dumpFrame(p.dump, *self->dev, *self->queue, p.frames, source);
+        if (platform::HostWindow* win = environment().window; win && win->takeScreenshotRequest())
+        {
+            saveScreenshot(*self->dev, *self->queue, p.frames, source, p.overlay_on);
+        }
         renderdocFrameBoundary(self->dev->vk->instance(), p.frames);
         if (p.frames == 1)
         {
@@ -892,15 +943,16 @@ namespace ame::xbox::d3d12
             p.last_skipped_per_frame = p.presents_in_window ? (skipped_window / p.presents_in_window) : 0;
             const VkImageCache::WriteStats ws =
                 self->dev->images ? self->dev->images->takeWriteStats() : VkImageCache::WriteStats{};
-            AME_LOG_INFO("d3d12_xs",
-                         "PresentX: %.1f fps, %ux%u fmt %u, flags %X, %llu draws, %llu skipped, %llu clears, %llu "
-                         "re-uploads (%llu watch checks, %.1f MiB hashed)",
-                         p.presents_in_window / secs, res ? static_cast<uint32_t>(res->desc.width) : 0,
-                         res ? res->desc.height : 0, res ? res->desc.format : 0, params ? params->flags : 0,
-                         static_cast<unsigned long long>(draws_window), static_cast<unsigned long long>(skipped_window),
-                         static_cast<unsigned long long>(clears_window),
-                         static_cast<unsigned long long>(ws.reuploads), static_cast<unsigned long long>(ws.watch_checks),
-                         ws.hashed_bytes / 1048576.0);
+            const auto level = p.presenter ? log::Level::debug : log::Level::info;
+            log::write(level, "d3d12_xs",
+                       "PresentX: %.1f fps, %ux%u fmt %u, flags %X, %llu draws, %llu skipped, %llu clears, %llu "
+                       "re-uploads (%llu watch checks, %.1f MiB hashed)",
+                       p.presents_in_window / secs, res ? static_cast<uint32_t>(res->desc.width) : 0,
+                       res ? res->desc.height : 0, res ? res->desc.format : 0, params ? params->flags : 0,
+                       static_cast<unsigned long long>(draws_window), static_cast<unsigned long long>(skipped_window),
+                       static_cast<unsigned long long>(clears_window),
+                       static_cast<unsigned long long>(ws.reuploads), static_cast<unsigned long long>(ws.watch_checks),
+                       ws.hashed_bytes / 1048576.0);
             p.presents_in_window = 0;
             p.window_start = now;
         }

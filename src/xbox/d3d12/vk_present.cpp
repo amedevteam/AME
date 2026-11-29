@@ -551,7 +551,7 @@ namespace ame::xbox::d3d12
         const VkPresentModeKHR want = wantedPresentMode();
         p->present_mode_ = std::find(modes.begin(), modes.end(), want) != modes.end() ? want : VK_PRESENT_MODE_FIFO_KHR;
 
-        if (!p->makeImage(p->white_, VK_FORMAT_R8G8B8A8_UNORM, 1, 1) || !p->createSwapchain())
+        if (!p->createSwapchain())
         {
             return nullptr;
         }
@@ -664,7 +664,6 @@ namespace ame::xbox::d3d12
             vkDestroySemaphore(disp_.device, s.acquired, nullptr);
         }
         destroyImage(staging_);
-        destroyImage(white_);
         destroyConvertPass();
         destroyImage(converted_);
         overlay_.reset();
@@ -757,7 +756,6 @@ namespace ame::xbox::d3d12
                          vkColorSpaceName(choice.format.colorSpace), presentTargetName(choice.target));
             surface_format_ = choice.format;
             target_ = choice.target;
-            white_ready_ = false;
         }
         VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
         if (!(caps.supportedCompositeAlpha & alpha))
@@ -890,16 +888,13 @@ namespace ame::xbox::d3d12
         }
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(vk_.device(), img.image, &req);
-        auto type = vk_.findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (!type)
-        {
-            type = vk_.findMemoryType(req.memoryTypeBits, 0);
-        }
-        VkMemoryAllocateInfo mai{};
-        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        mai.allocationSize = req.size;
-        mai.memoryTypeIndex = type.value_or(0);
-        if (!type || vkAllocateMemory(vk_.device(), &mai, nullptr, &img.memory) != VK_SUCCESS)
+        VkMemoryAllocRequest alloc_req{};
+        alloc_req.requirements = req;
+        alloc_req.preferred_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        alloc_req.priority = memory_priority::kTarget;
+        alloc_req.allow_host_overflow = true;
+        img.memory = vk_.allocateMemory(alloc_req).memory;
+        if (img.memory == VK_NULL_HANDLE)
         {
             destroyImage(img);
             return false;
@@ -1189,11 +1184,10 @@ namespace ame::xbox::d3d12
     }
 
     void VkPresenter::compose(VkCommandBuffer cb, VkImage target, const PresentSource* source,
-                               const std::optional<VkGpuRange>& range, uint64_t frame, bool test_pattern,
-                               uint32_t slot)
+                               const std::optional<VkGpuRange>& range, uint32_t slot)
     {
         toTransferDst(cb, target, VK_IMAGE_LAYOUT_UNDEFINED);
-        const bool shadow = source && source->image != VK_NULL_HANDLE && !test_pattern;
+        const bool shadow = source && source->image != VK_NULL_HANDLE;
         if (shadow || range)
         {
             VkFormatProperties fp{};
@@ -1280,114 +1274,10 @@ namespace ame::xbox::d3d12
             }
             return;
         }
-        if (!test_pattern)
-        {
-            clear(cb, target, 0.0f, 0.0f, 0.0f);
-            return;
-        }
-        // Test pattern: a hue that cycles every 360 frames and a bar sweeping across the window.
-        const float h = static_cast<float>(frame % 360) / 60.0f;
-        const float x = 1.0f - std::fabs(std::fmod(h, 2.0f) - 1.0f);
-        const float rgb_cycle[6][3] = {{1, x, 0}, {x, 1, 0}, {0, 1, x}, {0, x, 1}, {x, 0, 1}, {1, 0, x}};
-        const auto* c = rgb_cycle[static_cast<int>(h) % 6];
-        const Rgb bg = targetColor({0.25f + 0.5f * c[0], 0.25f + 0.5f * c[1], 0.25f + 0.5f * c[2]});
-        clear(cb, target, bg[0], bg[1], bg[2]);
-        if (white_.image == VK_NULL_HANDLE)
-        {
-            return;
-        }
-        if (!white_ready_)
-        {
-            const Rgb white = targetColor({1.0f, 1.0f, 1.0f});
-            toTransferDst(cb, white_.image, VK_IMAGE_LAYOUT_UNDEFINED);
-            clear(cb, white_.image, white[0], white[1], white[2]);
-            toTransferSrc(cb, white_.image);
-            white_ready_ = true;
-        }
-        toTransferDst(cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        const uint32_t bar = std::max(8u, extent_.width / 64);
-        const auto pos = static_cast<int32_t>((frame * bar / 2) % std::max(1u, extent_.width - bar));
-        blit(cb, white_.image, {{0, 0}, {1, 1}}, target, {{pos, 0}, {bar, extent_.height}}, VK_FILTER_NEAREST);
+        clear(cb, target, 0.0f, 0.0f, 0.0f);
     }
 
-    std::optional<bool> VkPresenter::imageHasContent(const PresentSource& source, VkQueueState& after)
-    {
-        const uint32_t bpp = texelBytes(source.format);
-        if (source.image == VK_NULL_HANDLE || !source.width || !source.height || bpp == 0)
-        {
-            return std::nullopt;
-        }
-        constexpr uint32_t kGrid = 32;
-        const VkDevice dev = vk_.device();
-        VkBufferCreateInfo bi{};
-        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bi.size = VkDeviceSize{kGrid} * kGrid * bpp;
-        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        VkBuffer buffer = VK_NULL_HANDLE;
-        if (vkCreateBuffer(dev, &bi, nullptr, &buffer) != VK_SUCCESS)
-        {
-            return std::nullopt;
-        }
-        VkMemoryRequirements req{};
-        vkGetBufferMemoryRequirements(dev, buffer, &req);
-        const auto type = vk_.findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        VkMemoryAllocateInfo ai{};
-        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        ai.allocationSize = req.size;
-        ai.memoryTypeIndex = type.value_or(0);
-        void* mapped = nullptr;
-        std::optional<bool> result;
-        if (type && vkAllocateMemory(dev, &ai, nullptr, &memory) == VK_SUCCESS &&
-            vkBindBufferMemory(dev, buffer, memory, 0) == VK_SUCCESS && vkMapMemory(dev, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS)
-        {
-            std::vector<VkBufferImageCopy> regions;
-            for (uint32_t gy = 0; gy < kGrid; ++gy)
-            {
-                for (uint32_t gx = 0; gx < kGrid; ++gx)
-                {
-                    VkBufferImageCopy r{};
-                    r.bufferOffset = VkDeviceSize{gy * kGrid + gx} * bpp;
-                    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                    r.imageOffset = {static_cast<int32_t>(gx * source.width / kGrid), static_cast<int32_t>(gy * source.height / kGrid), 0};
-                    r.imageExtent = {1, 1, 1};
-                    regions.push_back(r);
-                }
-            }
-            VkQueueState& q = vk_.universalQueue();
-            const std::pair<VkSemaphore, uint64_t> wait{after.progress, after.last_submitted.load(std::memory_order_acquire)};
-            uint64_t done = 0;
-            {
-                std::lock_guard lock(q.submit_mutex);
-                VkCommandBuffer cb = vk_.beginCommands(q);
-                if (cb != VK_NULL_HANDLE)
-                {
-                    // Shadow images stay in VK_IMAGE_LAYOUT_GENERAL.
-                    vkCmdCopyImageToBuffer(cb, source.image, VK_IMAGE_LAYOUT_GENERAL, buffer,
-                                           static_cast<uint32_t>(regions.size()), regions.data());
-                    vkEndCommandBuffer(cb);
-                    VkBackend& vk = vk_;
-                    done = vk_.submit(q, std::span(&cb, 1), std::span(&wait, 1), {}, [&vk, &q, cb] { vk.freeCommands(q, cb); });
-                }
-            }
-            if (done && vk_.waitValue(q, done, kSecondNs))
-            {
-                const auto* bytes = static_cast<const uint8_t*>(mapped);
-                result = std::any_of(bytes, bytes + bi.size, [](uint8_t b) { return b != 0; });
-            }
-        }
-        // The submission has completed (or the wait failed, in which case the device is lost anyway).
-        vkDestroyBuffer(dev, buffer, nullptr);
-        if (memory != VK_NULL_HANDLE)
-        {
-            vkFreeMemory(dev, memory, nullptr);
-        }
-        return result;
-    }
-
-    bool VkPresenter::present(const PresentSource* source, VkQueueState& after, uint64_t frame, bool test_pattern,
-                               const PresentOverlays& overlays)
+    bool VkPresenter::present(const PresentSource* source, VkQueueState& after, const PresentOverlays& overlays)
     {
         if (++frames_since_size_check_ >= kSizeCheckInterval)
         {
@@ -1424,7 +1314,7 @@ namespace ame::xbox::d3d12
         stale_ = acquired == VK_SUBOPTIMAL_KHR;
 
         std::optional<VkGpuRange> range;
-        if (source && !test_pattern && source->width && source->height && source->image == VK_NULL_HANDLE)
+        if (source && source->width && source->height && source->image == VK_NULL_HANDLE)
         {
             VkFormatProperties fp{};
             vkGetPhysicalDeviceFormatProperties(vk_.physicalDevice(), source->format, &fp);
@@ -1452,7 +1342,7 @@ namespace ame::xbox::d3d12
         }
         // The conversion pass writes the source rectangle into converted_, sized here because a resize waits for
         // the queue (compose runs under its submit lock).
-        if (source && !test_pattern && (source->image != VK_NULL_HANDLE || range) &&
+        if (source && (source->image != VK_NULL_HANDLE || range) &&
             encodingOfDxgiColorSpace(source->color_space).value_or(encodingOfTarget(PresentTarget::sdr)) !=
                 encodingOfTarget(target_))
         {
@@ -1497,7 +1387,7 @@ namespace ame::xbox::d3d12
                 return false;
             }
             const VkImage target = disp_.owned ? relay_.composed.image : images_[index];
-            compose(cb, target, source, range, frame, test_pattern, slot_index);
+            compose(cb, target, source, range, slot_index);
             // Drawn on the render device in both routes, so relay mode ships them with the frame.
             const bool has_text =
                 !overlays.bottom_left.empty() || !overlays.debug_info.empty() || !overlays.notifications.empty();

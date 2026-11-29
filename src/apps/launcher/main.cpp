@@ -507,6 +507,10 @@ static int runTitle(const LaunchOptions& options, ame::nt::WindowsRuntime& rt, a
         return rt.findGuestExport(dll, symbol);
     };
     ame::xbox::hleConfigure(std::move(hle_env));
+    // GDK's inline XSystemGetDeviceType reads HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM\ConsoleMode:
+    // 0x60 = XboxScarlettLockhart (Series S), 0x64 = XboxScarlettAnaconda (Series X).
+    rt.registry().seedDword(u"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\OEM",
+                            u"ConsoleMode", console == ame::xbox::ConsoleModel::series_x ? 0x64u : 0x60u);
 
     std::printf("Mapped %s at 0x%016" PRIX64 " (size=0x%" PRIX64 ", entry=0x%016" PRIX64 ", modules=%zu)\n",
                 mod->name.c_str(), mod->base_va, mod->size, mod->entry_point_va, rt.loader().loadedModules().size());

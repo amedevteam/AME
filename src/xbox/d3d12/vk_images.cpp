@@ -46,9 +46,33 @@ namespace ame::xbox::d3d12
         static_assert(offsetof(DetileParams, shape) == 56);
         static_assert(offsetof(DetileParams, offsets) == 60);
 
-        constexpr uint32_t kDetileGroup = 8;              // detile.comp local_size_x/y
+        constexpr uint32_t kDetileGroup = 8;                     // detile.comp local_size_x/y
         constexpr VkDeviceSize kStagingPoolBytes = 256ull << 20; // free staging kept for reuse
         constexpr VkDeviceSize kStagingGranule = 1ull << 20;
+        constexpr uint64_t kResidencyUpdateFrames = 30;
+        constexpr uint64_t kColdImageFrames = 60;
+
+        float priorityFor(ImageRole role) noexcept
+        {
+            switch (role)
+            {
+            case ImageRole::target: return memory_priority::kTarget;
+            case ImageRole::storage: return memory_priority::kStorage;
+            case ImageRole::sampled: return memory_priority::kSampled;
+            }
+            return memory_priority::kSampled;
+        }
+
+        bool deviceBudgetTight(const VkBackend& vk, VkDeviceSize extra = 0)
+        {
+            const VkMemoryBudget b = vk.queryMemoryBudget(false);
+            if (b.device_budget == 0)
+            {
+                return false;
+            }
+            const VkDeviceSize headroom = std::min<VkDeviceSize>(256ull << 20, b.device_budget / 8);
+            return b.device_usage + extra + headroom > b.device_budget;
+        }
 
         constexpr uint64_t alignUp(uint64_t v, uint64_t a) noexcept
         {
@@ -122,11 +146,6 @@ namespace ame::xbox::d3d12
             return detile_shader_ != VK_NULL_HANDLE;
         }
         detile_tried_ = true;
-        if (const char* v = std::getenv("AME_DETILE"); v && std::strcmp(v, "0") == 0)
-        {
-            AME_LOG_INFO("d3d12_xs", "detile pass off (AME_DETILE=0); tiled textures upload as rows");
-            return false;
-        }
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(vk_.physicalDevice(), &props);
         if (props.limits.maxPushConstantsSize < sizeof(DetileParams))
@@ -199,23 +218,21 @@ namespace ame::xbox::d3d12
         }
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(dev, s.buffer, &req);
-        auto type = vk_.findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (!type)
-        {
-            type = vk_.findMemoryType(req.memoryTypeBits, 0);
-        }
         VkMemoryAllocateFlagsInfo flags{};
         flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
         flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-        VkMemoryAllocateInfo mai{};
-        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        mai.pNext = &flags;
-        mai.allocationSize = req.size;
-        mai.memoryTypeIndex = type.value_or(0);
-        if (!type || vkAllocateMemory(dev, &mai, nullptr, &s.memory) != VK_SUCCESS ||
-            vkBindBufferMemory(dev, s.buffer, s.memory, 0) != VK_SUCCESS)
+        VkMemoryAllocRequest alloc_req{};
+        alloc_req.requirements = req;
+        alloc_req.preferred_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        alloc_req.priority = memory_priority::kStaging;
+        alloc_req.allow_host_overflow = true;
+        alloc_req.next = &flags;
+        const VkMemoryAllocation alloc = vk_.allocateMemory(alloc_req);
+        s.memory = alloc.memory;
+        s.device_local = alloc.device_local;
+        if (s.memory == VK_NULL_HANDLE || vkBindBufferMemory(dev, s.buffer, s.memory, 0) != VK_SUCCESS)
         {
-            AME_LOG_WARN("d3d12_xs", "detile staging: out of device memory (%llu bytes)",
+            AME_LOG_WARN("d3d12_xs", "detile staging: out of device and host memory (%llu bytes)",
                          static_cast<unsigned long long>(s.size));
             destroyStaging(s);
             return std::nullopt;
@@ -230,6 +247,7 @@ namespace ame::xbox::d3d12
 
     void VkImageCache::releaseStaging(const StagingBuffer& s)
     {
+        if (!s.device_local || !deviceBudgetTight(vk_))
         {
             std::lock_guard lock(staging_mutex_);
             if (staging_free_bytes_ + s.size <= kStagingPoolBytes)
@@ -240,6 +258,31 @@ namespace ame::xbox::d3d12
             }
         }
         destroyStaging(s);
+    }
+
+    void VkImageCache::trimDeviceLocalStaging()
+    {
+        std::vector<StagingBuffer> drop;
+        {
+            std::lock_guard lock(staging_mutex_);
+            for (auto it = staging_free_.begin(); it != staging_free_.end();)
+            {
+                if (it->device_local)
+                {
+                    staging_free_bytes_ -= it->size;
+                    drop.push_back(*it);
+                    it = staging_free_.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+        for (const StagingBuffer& s : drop)
+        {
+            destroyStaging(s);
+        }
     }
 
     void VkImageCache::destroyStaging(const StagingBuffer& s) noexcept
@@ -319,12 +362,32 @@ namespace ame::xbox::d3d12
         return nullptr;
     }
 
-    VkGuestImage* VkImageCache::acquire(const VkImageDesc& want)
+    VkGuestImage* VkImageCache::acquire(const VkImageDesc& want, ImageRole role)
     {
         if (want.va == 0 || want.format == VK_FORMAT_UNDEFINED)
         {
             return nullptr;
         }
+        const uint64_t cur_frame = frame_.load(std::memory_order_relaxed);
+        const ImageRole effective_role = isDepth(want.format) ? ImageRole::target : role;
+        auto touch = [&](VkGuestImage& img) {
+            img.last_used_frame = cur_frame;
+            if (static_cast<uint8_t>(effective_role) > static_cast<uint8_t>(img.role))
+            {
+                img.role = effective_role;
+                const float prio = priorityFor(img.role);
+                if (img.device_local && prio > img.memory_priority)
+                {
+                    img.memory_priority = prio;
+                    vk_.setMemoryPriority(img.memory, prio);
+                }
+            }
+            else if (img.device_local && img.role == ImageRole::sampled && img.memory_priority < memory_priority::kSampled)
+            {
+                img.memory_priority = memory_priority::kSampled;
+                vk_.setMemoryPriority(img.memory, memory_priority::kSampled);
+            }
+        };
         auto [lo, hi] = images_.equal_range(want.va);
         for (auto it = lo; it != hi; ++it)
         {
@@ -339,6 +402,7 @@ namespace ame::xbox::d3d12
             if (same_class && d.mips >= want.mips && d.layers >= want.layers && d.depth >= want.depth &&
                 d.samples == want.samples)
             {
+                touch(img);
                 return &img;
             }
             if (same_class || isDepth(d.format))
@@ -347,6 +411,7 @@ namespace ame::xbox::d3d12
                 // too-small image, keep a depth image for its colour aliases.
                 if (!same_class)
                 {
+                    touch(img);
                     return &img;
                 }
                 Retired r{};
@@ -425,10 +490,9 @@ namespace ame::xbox::d3d12
         }
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(dev, img->image, &req);
-        auto type = vk_.findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (!type)
+        if (effective_role == ImageRole::target && deviceBudgetTight(vk_, req.size))
         {
-            type = vk_.findMemoryType(req.memoryTypeBits, 0);
+            trimDeviceLocalStaging();
         }
         VkMemoryDedicatedAllocateInfo dedicated{};
         dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
@@ -440,15 +504,23 @@ namespace ame::xbox::d3d12
         {
             dedicated.pNext = &replay;
         }
-        VkMemoryAllocateInfo mai{};
-        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        mai.pNext = &dedicated;
-        mai.allocationSize = req.size;
-        mai.memoryTypeIndex = type.value_or(0);
-        if (!type || vkAllocateMemory(dev, &mai, nullptr, &img->memory) != VK_SUCCESS)
+        const float prio = priorityFor(effective_role);
+        VkMemoryAllocRequest alloc_req{};
+        alloc_req.requirements = req;
+        alloc_req.preferred_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        alloc_req.priority = prio;
+        alloc_req.allow_host_overflow = true;
+        alloc_req.next = &dedicated;
+        const VkMemoryAllocation alloc = vk_.allocateMemory(alloc_req);
+        img->memory = alloc.memory;
+        img->device_local = alloc.device_local;
+        img->role = effective_role;
+        img->memory_priority = alloc.device_local ? prio : std::min(prio, memory_priority::kStaging);
+        img->last_used_frame = cur_frame;
+        if (img->memory == VK_NULL_HANDLE)
         {
-            AME_LOG_WARN("d3d12_xs", "image %ux%u at 0x%llX: out of device memory (%llu bytes)", want.width, want.height,
-                         static_cast<unsigned long long>(want.va), static_cast<unsigned long long>(req.size));
+            AME_LOG_WARN("d3d12_xs", "image %ux%u at 0x%llX: out of device and host memory (%llu bytes)", want.width,
+                         want.height, static_cast<unsigned long long>(want.va), static_cast<unsigned long long>(req.size));
             destroy(*img);
             return nullptr;
         }
@@ -627,10 +699,35 @@ namespace ame::xbox::d3d12
         }
     } // namespace
 
-    void VkImageCache::nextFrame() noexcept
+    void VkImageCache::nextFrame()
     {
-        frame_.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t cur_frame = frame_.fetch_add(1, std::memory_order_relaxed) + 1;
         platform::WriteTracker::instance().nextEpoch();
+        if (cur_frame % kResidencyUpdateFrames != 0)
+        {
+            return;
+        }
+        {
+            std::lock_guard lock(mutex_);
+            reapLocked();
+            if (vk_.pageableDeviceLocalMemory())
+            {
+                for (auto& [va, img] : images_)
+                {
+                    if (img->device_local && img->role == ImageRole::sampled && !img->gpu_written &&
+                        img->memory_priority > memory_priority::kCold &&
+                        cur_frame > img->last_used_frame + kColdImageFrames)
+                    {
+                        img->memory_priority = memory_priority::kCold;
+                        vk_.setMemoryPriority(img->memory, memory_priority::kCold);
+                    }
+                }
+            }
+        }
+        if (deviceBudgetTight(vk_))
+        {
+            trimDeviceLocalStaging();
+        }
     }
 
     VkImageCache::WriteStats VkImageCache::takeWriteStats() noexcept

@@ -79,12 +79,48 @@ namespace ame::shader
         root_pointer,     // a root VA / table address combined with a non-constant offset
     };
 
-    // A bindless array (ResourceBinding::is_array) binds the first kBindlessArrayElements elements of its table or
-    // heap, then one null descriptor. The translated code clamps element indices to that null element: a console
-    // heap index past the window would otherwise read descriptors from beyond the set, and the GPU faults on the
-    // addresses in them.
-    constexpr uint32_t kBindlessArrayElements = 256;
-    constexpr uint32_t kBindlessArrayDescriptors = kBindlessArrayElements + 1;
+    // Whole-heap bindless layout: bindless arrays live in dedicated persistent descriptor sets backed by an interned
+    // device-wide descriptor pool, indexed through a per-heap uint32 indirection SSBO in Set 0 (element 0 = permanent
+    // null descriptor). Compute keeps sets 1 and 2; graphics remaps them to sets 3 and 4 behind the per-stage sets.
+    namespace bindless_layout
+    {
+        constexpr uint32_t kResourceSet = 1;
+        constexpr uint32_t kSamplerSet = 2;
+
+        // Bindings inside kResourceSet (multiple SPIR-V image dims / numeric classes alias the same binding).
+        constexpr uint32_t kBindingSampledImage = 0;
+        constexpr uint32_t kBindingStorageImage = 1;
+        constexpr uint32_t kBindingStorageBuffer = 2;
+        constexpr uint32_t kBindingUniformTexelBuffer = 3;
+        constexpr uint32_t kBindingStorageTexelBuffer = 4;
+        constexpr uint32_t kBindingTypedTable = 5; // 4-dword V# metadata per interned resource pool slot
+
+        // Binding inside kSamplerSet.
+        constexpr uint32_t kBindingSampler = 0;
+
+        // Per-heap indirection SSBO (Set 0): 4-word header [base_va, num_descriptors, pool_max_index, 0], followed by
+        // one uint32 interned pool slot per guest heap slot (0 = permanent null descriptor).
+        constexpr uint32_t kIndirHeaderWords = 4;
+        constexpr uint32_t kResourceSlotShift = 5; // 32-byte CBV/SRV/UAV heap slot
+        constexpr uint32_t kSamplerSlotShift = 4;  // 16-byte sampler heap slot
+
+        // Default interned pool capacities (well within Vulkan descriptor set limits on RTX and Radeon).
+        constexpr uint32_t kDefaultResourcePoolSlots = 131072;
+        constexpr uint32_t kDefaultSamplerPoolSlots = 2048;
+
+        constexpr uint32_t bindingForKind(ResourceKind k) noexcept
+        {
+            switch (k)
+            {
+            case ResourceKind::sampled_image: return kBindingSampledImage;
+            case ResourceKind::storage_image: return kBindingStorageImage;
+            case ResourceKind::uniform_texel_buffer: return kBindingUniformTexelBuffer;
+            case ResourceKind::storage_texel_buffer: return kBindingStorageTexelBuffer;
+            case ResourceKind::sampler: return kBindingSampler;
+            default: return kBindingStorageBuffer;
+            }
+        }
+    } // namespace bindless_layout
 
     struct ResourceBinding
     {
@@ -119,7 +155,10 @@ namespace ame::shader
         // runtime binds the V# base as is.
         bool runtime_stride{false};
         bool is_typed_buffer_table{false};
-        bool has_inline_desc{false};    // Descriptor built from compile-time constants (e.g. static sampler)
+        bool is_bindless_resource_indir{false}; // Set 0 SSBO: resource heap slot -> interned pool slot table
+        bool is_bindless_sampler_indir{false};  // Set 0 SSBO: sampler heap slot -> interned pool slot table
+        bool uses_heap_typed_table{false};      // Bindless typed / runtime-stride buffer reading kBindingTypedTable
+        bool has_inline_desc{false};            // Descriptor built from compile-time constants (e.g. static sampler)
         std::array<uint32_t, 8> inline_desc{};
         std::string debug_name{};
     };
@@ -182,7 +221,6 @@ namespace ame::shader
     namespace typed_buffer_table_layout
     {
         constexpr uint32_t kEntryWords = 4;
-        constexpr uint32_t kArrayEntries = kBindlessArrayElements;
         // The GFX10 buffer formats the in-shader conversion handles: those of D3D12 typed buffer views (every DXGI
         // format d3d12_xs maps to a V# format). Others read 0 and drop stores; each extra format costs code in
         // every module with such an access.
@@ -211,7 +249,12 @@ namespace ame::shader
         const ResourceBinding* findBinding(uint32_t binding) const noexcept;
         const ResourceBinding* addressTable() const noexcept;
         const ResourceBinding* typedBufferTable() const noexcept;
-        // Entries of the typed buffer table (0 without one).
+        const ResourceBinding* bindlessResourceIndir() const noexcept;
+        const ResourceBinding* bindlessSamplerIndir() const noexcept;
+        bool hasBindlessResources() const noexcept;
+        bool hasBindlessSamplers() const noexcept;
+        bool usesHeapTypedTable() const noexcept;
+        // Entries of the per-draw typed buffer table (0 without one; bindless arrays use the heap typed table).
         uint32_t typedTableEntries() const noexcept;
         bool isWaterfallReadfirstlane(size_t offset_bytes) const noexcept;
     };

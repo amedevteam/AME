@@ -1,0 +1,232 @@
+#pragma once
+
+// Persistent whole-heap bindless descriptor pool and per-heap indirection tables.
+//
+// Console shader-visible CBV/SRV/UAV heaps can exceed 1M slots (exceeding discrete GPU per-set limits) while being
+// largely sparse. Each shader-visible guest heap therefore owns a compact uint32 indirection SSBO (header + one pool
+// index per guest slot), mapping live non-zero descriptors into a fixed-capacity interned Vulkan descriptor buffer
+// pool where slot 0 is permanently null.
+
+#include "platform/host_write_tracker.hpp"
+
+#include <vulkan/vulkan.h>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace ame::xbox::d3d12
+{
+    struct Device;
+    struct DescriptorHeapObj;
+    struct VkGuestImage;
+
+    struct BindlessHostBuffer
+    {
+        VkBuffer buffer{VK_NULL_HANDLE};
+        VkDeviceMemory memory{VK_NULL_HANDLE};
+        VkDeviceAddress address{0};
+        uint8_t* mapped{nullptr};
+        VkDeviceSize size{0};
+    };
+
+    class BindlessHeapSystem
+    {
+      public:
+        explicit BindlessHeapSystem(Device& dev);
+        ~BindlessHeapSystem();
+
+        BindlessHeapSystem(const BindlessHeapSystem&) = delete;
+        BindlessHeapSystem& operator=(const BindlessHeapSystem&) = delete;
+
+        // Shared descriptor set layouts for bindless sets (kResourceSet / kSamplerSet in shader::bindless_layout).
+        VkDescriptorSetLayout resourceSetLayout();
+        VkDescriptorSetLayout samplerSetLayout();
+
+        // Descriptor buffer device addresses (valid once ensureResourcePool / ensureSamplerPool has run).
+        VkDeviceAddress resourceBufferAddress() const noexcept { return res_desc_buf_.address; }
+        VkDeviceAddress samplerBufferAddress() const noexcept { return smp_desc_buf_.address; }
+
+        // Registers / unregisters a shader-visible CBV_SRV_UAV or SAMPLER guest descriptor heap.
+        void registerHeap(DescriptorHeapObj& heap);
+        void unregisterHeap(DescriptorHeapObj& heap);
+
+        // Marks slots written through D3D12 API calls (Create*View, CreateSampler) dirty and tracks UAV handles.
+        void markDirty(uint64_t cpu_va, uint32_t count, bool is_uav = false);
+
+        // Propagates dirty state and UAV handle metadata across CopyDescriptors / CopyDescriptorsSimple.
+        void noteCopy(uint64_t dst_va, uint64_t src_va, uint32_t count, uint32_t increment);
+
+        // Invalidates any pool slot referencing guest memory overlapping [va, va + size).
+        void onForgetRange(uint64_t va, uint64_t size);
+
+        // Allocates a unique per-submission token so each heap scans page write-tracking at most once per submission.
+        uint64_t nextSyncToken() noexcept;
+
+        struct SyncResult
+        {
+            VkDeviceAddress indir_address{0};
+            VkDeviceSize indir_size{0};
+            VkDeviceAddress pool_address{0};
+        };
+
+        // Syncs dirty slots of the shader-visible heap at `heap_base_va` (0 = unbound -> returns null indirection),
+        // appends any live images needing prepare() to `pending_images`, and marks UAV-flagged images in `uav_images`
+        // when `has_storage_writes` is true. Caller MUST hold `dev.images->mutex()`.
+        SyncResult syncResourceHeap(uint64_t heap_base_va, uint64_t sync_token, bool has_storage_writes,
+                                    std::vector<std::pair<VkGuestImage*, bool>>& pending_images,
+                                    std::vector<VkGuestImage*>& uav_images,
+                                    std::vector<std::function<void()>>& completions);
+
+        // Same for the bound shader-visible SAMPLER heap. Caller MUST hold `dev.images->mutex()`.
+        SyncResult syncSamplerHeap(uint64_t heap_base_va, uint64_t sync_token,
+                                   std::vector<std::function<void()>>& completions);
+
+      private:
+        struct ResourceKey
+        {
+            std::array<uint32_t, 8> words{};
+            uint8_t kind{0}; // 1 = buffer (V#), 2 = image (T#)
+            bool operator==(const ResourceKey&) const noexcept = default;
+        };
+
+        struct ResourceKeyHash
+        {
+            size_t operator()(const ResourceKey& k) const noexcept;
+        };
+
+        struct SamplerKey
+        {
+            std::array<uint32_t, 4> words{};
+            bool operator==(const SamplerKey&) const noexcept = default;
+        };
+
+        struct SamplerKeyHash
+        {
+            size_t operator()(const SamplerKey& k) const noexcept;
+        };
+
+        struct ResourcePoolSlot
+        {
+            uint32_t refcount{0};
+            ResourceKey key{};
+            uint64_t resource_va{0};
+            uint64_t resource_end{0};
+            // Image identity (never caches a raw VkGuestImage* across image-cache mutex unlocks).
+            uint64_t image_va{0};
+            uint32_t image_width{0};
+            uint32_t image_height{0};
+            VkImage image_handle{VK_NULL_HANDLE};
+            bool allow_uav{false};
+            bool stale{false};
+        };
+
+        struct SamplerPoolSlot
+        {
+            uint32_t refcount{0};
+            SamplerKey key{};
+        };
+
+        struct HeapChunk
+        {
+            uint32_t first_slot{0};
+            uint32_t slot_count{0};
+            platform::WriteTracker::WatchId watch{0};
+            bool initialized{false};
+        };
+
+        struct HeapMirror
+        {
+            DescriptorHeapObj* heap{nullptr};
+            uint64_t base_va{0};
+            uint64_t bytes{0};
+            uint32_t count{0};
+            uint32_t increment{0};
+            bool is_sampler{false};
+            BindlessHostBuffer indir_buf{};
+            std::vector<uint32_t> slot_pool{};
+            std::vector<uint32_t> shadow{};
+            std::unordered_set<uint32_t> uav_slots{};
+            std::vector<uint64_t> dirty_bits{};
+            uint32_t dirty_word_lo{UINT32_MAX};
+            uint32_t dirty_word_hi{0};
+            std::vector<HeapChunk> chunks{};
+            uint64_t last_scanned_token{0};
+        };
+
+        bool allocHostBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, BindlessHostBuffer& out);
+        void freeHostBuffer(BindlessHostBuffer& buf) noexcept;
+        void ensureLayoutsLocked();
+        bool ensureNullIndirLocked();
+        bool ensureResourcePoolLocked();
+        bool ensureSamplerPoolLocked();
+        void writeNullResourceSlotLocked(uint32_t pool_slot);
+        void writeNullSamplerSlotLocked(uint32_t pool_slot);
+        bool populateResourceSlotLocked(uint32_t pool_slot, const ResourceKey& key);
+        bool populateSamplerSlotLocked(uint32_t pool_slot, const SamplerKey& key);
+        uint32_t acquireResourceSlotLocked(const uint32_t* hw);
+        void releaseResourceSlotLocked(uint32_t pool_slot, std::vector<uint32_t>& retired);
+        uint32_t acquireSamplerSlotLocked(const uint32_t* hw);
+        void releaseSamplerSlotLocked(uint32_t pool_slot, std::vector<uint32_t>& retired);
+        void setDirtyBitLocked(HeapMirror& m, uint32_t slot) noexcept;
+        void markDirtyLocked(uint64_t cpu_va, uint32_t count, bool is_uav);
+        void scanHeapWritesLocked(HeapMirror& m);
+        void refreshStaleResourceSlotsLocked();
+        void destroyHeapMirrorLocked(HeapMirror& m);
+
+        Device& dev_;
+        std::mutex mutex_{};
+        uint32_t res_pool_slots_{0};
+        uint32_t smp_pool_slots_{0};
+        bool texel_buffers_{false};
+        std::array<uint8_t, 256> storage_image_formats_{};
+        std::atomic<uint64_t> next_sync_token_{1};
+
+        VkDescriptorSetLayout res_set_layout_{VK_NULL_HANDLE};
+        VkDescriptorSetLayout smp_set_layout_{VK_NULL_HANDLE};
+        VkDeviceSize res_layout_size_{0};
+        VkDeviceSize smp_layout_size_{0};
+        std::array<VkDeviceSize, 6> res_binding_offsets_{};
+        VkDeviceSize smp_binding_offset_{0};
+
+        BindlessHostBuffer null_indir_buf_{};
+        BindlessHostBuffer res_desc_buf_{};
+        BindlessHostBuffer res_typed_table_buf_{};
+        BindlessHostBuffer smp_desc_buf_{};
+        VkSampler default_sampler_{VK_NULL_HANDLE};
+
+        std::vector<uint8_t> null_sampled_image_{};
+        std::vector<uint8_t> null_storage_image_{};
+        std::vector<uint8_t> null_storage_buffer_{};
+        std::vector<uint8_t> null_uniform_texel_{};
+        std::vector<uint8_t> null_storage_texel_{};
+        std::vector<uint8_t> default_sampler_desc_{};
+
+        std::vector<ResourcePoolSlot> res_slots_{};
+        std::unordered_map<ResourceKey, uint32_t, ResourceKeyHash> res_by_key_{};
+        std::vector<uint32_t> res_free_{};
+        uint32_t next_res_slot_{1};
+        std::unordered_set<uint32_t> active_image_slots_{};
+        uint64_t last_pool_import_gen_{0};
+        bool has_stale_slots_{false};
+
+        std::vector<SamplerPoolSlot> smp_slots_{};
+        std::unordered_map<SamplerKey, uint32_t, SamplerKeyHash> smp_by_key_{};
+        std::vector<uint32_t> smp_free_{};
+        uint32_t next_smp_slot_{1};
+
+        // CPU descriptor addresses known to hold UAVs (including staging heaps, so CopyDescriptors propagates UAV-ness).
+        std::unordered_set<uint64_t> uav_cpu_handles_{};
+
+        // Registered shader-visible heaps keyed by guest base VA.
+        std::map<uint64_t, std::unique_ptr<HeapMirror>> heaps_{};
+    };
+} // namespace ame::xbox::d3d12

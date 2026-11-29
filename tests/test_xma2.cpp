@@ -785,6 +785,324 @@ namespace
         CHECK(std::equal(got.begin(), got.end(), expected.begin(), expected.begin() + std::min(got.size(), expected.size())));
     }
 
+    // Walks an XMA2 single-substream packet array and returns the exact bit offset of each frame (matching
+    // xma2defs.h GetXmaFrameBitPosition).
+    std::vector<uint32_t> collectFrameBitOffsets(std::span<const uint8_t> data)
+    {
+        std::vector<uint32_t> offsets;
+        const size_t packets = data.size() / xma2::kPacketBytes;
+        for (size_t pkt = 0; pkt < packets;)
+        {
+            const uint8_t* p = data.data() + pkt * xma2::kPacketBytes;
+            const xma2::PacketHeader h = xma2::readPacketHeader(p);
+            uint32_t bit = 32 + h.num_bits_prev_frame;
+            for (uint32_t f = 0; f < h.frame_count && bit + 15 <= xma2::kPacketBytes * 8; ++f)
+            {
+                const uint32_t byte_off = bit >> 3;
+                const uint32_t bit_rem = bit & 7;
+                uint32_t len = 0;
+                if (bit_rem < 2)
+                {
+                    len = (((uint32_t{p[byte_off]} << 8) | p[byte_off + 1]) >> (1 - bit_rem)) & 0x7FFFu;
+                }
+                else
+                {
+                    len = (((uint32_t{p[byte_off]} << 16) | (uint32_t{p[byte_off + 1]} << 8) | p[byte_off + 2]) >>
+                           (9 - bit_rem)) &
+                          0x7FFFu;
+                }
+                if (len <= 15 || len == 0x7FFF)
+                {
+                    break;
+                }
+                offsets.push_back(static_cast<uint32_t>(pkt) * xma2::kPacketBytes * 8 + bit);
+                bit += len;
+            }
+            pkt += 1 + h.packet_skip;
+        }
+        return offsets;
+    }
+
+    // Drains all available 256-byte output blocks from `ctx` into `out` (in int16_t units).
+    void drainShapeRing(ame::xbox::shape::XmaEngine& engine, ame::xbox::shape::XmaContext& ctx,
+                        const std::vector<uint8_t>& mem, uint32_t out_base, std::vector<int16_t>& out,
+                        uint32_t max_blocks)
+    {
+        for (uint32_t k = 0; k < max_blocks; ++k)
+        {
+            const bool full = ctx.offset_write == ctx.write_buffer_offset_read && !ctx.valid_write;
+            if (ctx.offset_write == ctx.write_buffer_offset_read && !full)
+            {
+                break;
+            }
+            const int16_t* blk =
+                reinterpret_cast<const int16_t*>(mem.data() + out_base + ctx.write_buffer_offset_read * 256);
+            out.insert(out.end(), blk, blk + 128);
+            engine.incrementOutputRead(0, 1);
+            ctx.valid_write = 1;
+        }
+    }
+
+    // Stereo output layout (interleaved L/R 16-bit samples across 2-block stereo subframes, including ring wrap)
+    // and split-frame recovery across an initially-invalid buffer 1 boundary.
+    void testShapeStereoAndSplitRecovery()
+    {
+        namespace shape = ame::xbox::shape;
+        const auto file = ame::readFile(std::filesystem::path(AME_XMA2_FIXTURES) / "stereo48_b2.xma");
+        xma2::StreamFormat fmt;
+        std::span<const uint8_t> data;
+        CHECK(file && xma2::parseRiff(*file, fmt, data));
+        if (!file)
+        {
+            return;
+        }
+        std::vector<int16_t> expected;
+        {
+            xma2::SubstreamDecoder dec(fmt.sample_rate, 2);
+            for (size_t i = 0; i < data.size() / 2048; ++i)
+            {
+                dec.decodePacket(std::span<const uint8_t, 2048>(data.data() + i * 2048, 2048), [&](const xma2::Frame& f) {
+                    for (uint32_t k = 0; k < 512; ++k)
+                    {
+                        expected.push_back(xma2::toPcm16(f.samples[0][k]));
+                        expected.push_back(xma2::toPcm16(f.samples[1][k]));
+                    }
+                });
+            }
+        }
+        const uint32_t packets = static_cast<uint32_t>(data.size() / 2048);
+        std::vector<uint8_t> mem(0x40000 + data.size(), 0);
+        std::memcpy(mem.data() + 0x10000, data.data(), data.size());
+
+        shape::XmaContext ctx{};
+        ctx.ptr_read0 = 0x10000;
+        ctx.size_read0 = 2; // intentionally split mid-stream across buffer 0 -> buffer 1
+        ctx.ptr_read1 = 0x10000 + 2 * 2048;
+        ctx.size_read1 = packets - 2;
+        ctx.valid_buffer = 1; // buffer 1 starts invalid to exercise boundary error + resume
+        ctx.ptr_write = 0x4000;
+        ctx.size_write = 7; // odd number of 256-byte blocks forces stereo 2-block wrap-around
+        ctx.valid_write = 1;
+        ctx.num_subframes_to_decode = 2;
+        ctx.sample_rate = 3; // 48 kHz
+        ctx.num_channels = 1; // stereo
+
+        shape::XmaEngine engine(&ctx, 1, [&](uint32_t a, uint32_t n) -> uint8_t* {
+            return a + uint64_t{n} <= mem.size() ? mem.data() + a : nullptr;
+        });
+        engine.setEnabled(0, true);
+        std::vector<int16_t> got;
+        bool saw_boundary_stall = false;
+        for (int frame = 0; frame < 4000; ++frame)
+        {
+            engine.processFrame();
+            drainShapeRing(engine, ctx, mem, 0x4000, got, 4);
+            if (!saw_boundary_stall && ctx.error_set)
+            {
+                saw_boundary_stall = true;
+                CHECK(ctx.error_status == shape::kXmaErrorFrameCrossesInvalidReadBuffer ||
+                      ctx.error_status == shape::kXmaErrorReadBufferInvalid);
+                ctx.error_set = 0;
+                ctx.error_status = 0;
+                ctx.valid_buffer = ctx.valid_buffer | 2u; // supply buffer 1
+            }
+        }
+        CHECK(saw_boundary_stall);
+        CHECK(ctx.valid_buffer == 0);
+        CHECK(got.size() == expected.size());
+        CHECK(std::equal(got.begin(), got.end(), expected.begin(),
+                         expected.begin() + std::min(got.size(), expected.size())));
+    }
+
+    // SHAPE XMA hardware loops: finite loop count with loopSubframeSkip and loopSubframeEnd, infinite loop (255)
+    // with priming skip=4 and dynamic exit by clearing numLoops, single-frame loop, and 0-output infinite guard.
+    void testShapeLoops()
+    {
+        namespace shape = ame::xbox::shape;
+        const auto file = ame::readFile(std::filesystem::path(AME_XMA2_FIXTURES) / "mono22.xma");
+        xma2::StreamFormat fmt;
+        std::span<const uint8_t> data;
+        CHECK(file && xma2::parseRiff(*file, fmt, data));
+        if (!file)
+        {
+            return;
+        }
+        const auto offsets = collectFrameBitOffsets(data);
+        CHECK(offsets.size() >= 12);
+        if (offsets.size() < 12)
+        {
+            return;
+        }
+        const uint32_t packets = static_cast<uint32_t>(data.size() / 2048);
+        std::vector<uint8_t> mem(0x40000 + data.size(), 0);
+        std::memcpy(mem.data() + 0x10000, data.data(), data.size());
+        auto map = [&](uint32_t a, uint32_t n) -> uint8_t* {
+            return a + uint64_t{n} <= mem.size() ? mem.data() + a : nullptr;
+        };
+
+        // 1. Finite loop: numLoops = 2, frames [2..5], loopSubframeSkip = 1, loopSubframeEnd = 2.
+        {
+            const uint32_t loop_start_frame = 2;
+            const uint32_t loop_end_frame = 5;
+            const uint32_t skip = 1;
+            const uint32_t sf_end = 2; // inclusive -> 3 subframes on loop-end frame
+            const uint32_t loops = 2;
+
+            shape::XmaContext ctx{};
+            ctx.ptr_read0 = 0x10000;
+            ctx.size_read0 = packets;
+            ctx.valid_buffer = 1;
+            ctx.ptr_write = 0x4000;
+            ctx.size_write = 8;
+            ctx.valid_write = 1;
+            ctx.num_subframes_to_decode = 4;
+            ctx.num_loops = loops;
+            ctx.loop_start_offset = offsets[loop_start_frame];
+            ctx.loop_end_offset = offsets[loop_end_frame];
+            ctx.loop_subframe_skip = skip;
+            ctx.loop_subframe_end = sf_end;
+
+            shape::XmaEngine engine(&ctx, 1, map);
+            engine.setEnabled(0, true);
+            std::vector<int16_t> got;
+            for (int frame = 0; frame < 4000; ++frame)
+            {
+                engine.processFrame();
+                drainShapeRing(engine, ctx, mem, 0x4000, got, 4);
+            }
+            CHECK(ctx.num_loops == 0);
+            CHECK(ctx.valid_buffer == 0);
+
+            // Expected subframes:
+            //   Initial pass: frames 0..4 (5*4=20 sf) + frame 5 truncated to sf 0..2 (3 sf) = 23 sf
+            //   Loop rep 1:   frame 2 (4-1=3 sf) + frames 3..4 (8 sf) + frame 5 truncated (3 sf) = 14 sf
+            //   Loop rep 2 (numLoops==0 at end): frame 2 (3 sf) + frames 3..end (full, including all 4 sf of frame 5)
+            const uint32_t total_frames = static_cast<uint32_t>(offsets.size());
+            const uint32_t expected_subframes =
+                (loop_end_frame * 4 + (sf_end + 1)) +
+                (loops - 1) * ((loop_end_frame - loop_start_frame) * 4 - skip + (sf_end + 1)) +
+                ((total_frames - loop_start_frame) * 4 - skip);
+            CHECK(got.size() == size_t{expected_subframes} * 128);
+        }
+
+        // 2. Infinite loop (255) with priming skip = 4, loopSubframeEnd = 3: repeated iterations must match
+        //    bit-for-bit after priming, and clearing numLoops to 0 via update() must exit cleanly.
+        {
+            const uint32_t prime_frame = 1;
+            const uint32_t loop_end_frame = 4;
+            const uint32_t body_subframes = (loop_end_frame - prime_frame) * 4; // 3 frames = 12 subframes
+
+            shape::XmaContext ctx{};
+            ctx.ptr_read0 = 0x10000;
+            ctx.size_read0 = packets;
+            ctx.valid_buffer = 1;
+            ctx.ptr_write = 0x4000;
+            ctx.size_write = 8;
+            ctx.valid_write = 1;
+            ctx.num_subframes_to_decode = 4;
+            ctx.num_loops = shape::kXmaInfiniteLoopCount;
+            ctx.loop_start_offset = offsets[prime_frame];
+            ctx.loop_end_offset = offsets[loop_end_frame];
+            ctx.loop_subframe_skip = 4; // skip priming frame completely
+            ctx.loop_subframe_end = 3;  // all 4 subframes of loop_end_frame
+
+            shape::XmaEngine engine(&ctx, 1, map);
+            engine.setEnabled(0, true);
+            std::vector<int16_t> got;
+            // Decode initial intro (frames 0..4 = 20 subframes) plus 5 full loop iterations (60 subframes).
+            const size_t target_samples = size_t{20 + 5 * body_subframes} * 128;
+            for (int frame = 0; frame < 400 && got.size() < target_samples; ++frame)
+            {
+                engine.processFrame();
+                drainShapeRing(engine, ctx, mem, 0x4000, got, 4);
+            }
+            CHECK(ctx.num_loops == shape::kXmaInfiniteLoopCount);
+            CHECK(ctx.valid_buffer == 1);
+            CHECK(got.size() >= target_samples);
+            // Because skip=4 primes the overlap-add tail identically every iteration, loop iterations 1..4 must
+            // be bit-identical to each other!
+            if (got.size() >= target_samples)
+            {
+                const size_t intro = 20 * 128;
+                const size_t body = size_t{body_subframes} * 128;
+                CHECK(std::equal(got.begin() + static_cast<ptrdiff_t>(intro),
+                                 got.begin() + static_cast<ptrdiff_t>(intro + body),
+                                 got.begin() + static_cast<ptrdiff_t>(intro + body)));
+                CHECK(std::equal(got.begin() + static_cast<ptrdiff_t>(intro),
+                                 got.begin() + static_cast<ptrdiff_t>(intro + body),
+                                 got.begin() + static_cast<ptrdiff_t>(intro + 2 * body)));
+            }
+            // Dynamically clear num_loops = 0: the stream must leave the loop and consume the buffer.
+            shape::XmaContext stop_loop{};
+            stop_loop.num_loops = 0;
+            engine.update(0, shape::kXmaUpdateNumLoops, stop_loop);
+            for (int frame = 0; frame < 4000; ++frame)
+            {
+                engine.processFrame();
+                drainShapeRing(engine, ctx, mem, 0x4000, got, 4);
+            }
+            CHECK(ctx.num_loops == 0);
+            CHECK(ctx.valid_buffer == 0);
+        }
+
+        // 3. Single-frame loop (loopStartOffset == loopEndOffset) with skip = 1, end = 2 (2 subframes/iter).
+        {
+            const uint32_t f = 3;
+            shape::XmaContext ctx{};
+            ctx.ptr_read0 = 0x10000;
+            ctx.size_read0 = packets;
+            ctx.valid_buffer = 1;
+            ctx.ptr_write = 0x4000;
+            ctx.size_write = 8;
+            ctx.valid_write = 1;
+            ctx.num_subframes_to_decode = 4;
+            ctx.num_loops = 3;
+            ctx.loop_start_offset = offsets[f];
+            ctx.loop_end_offset = offsets[f];
+            ctx.loop_subframe_skip = 1;
+            ctx.loop_subframe_end = 2;
+
+            shape::XmaEngine engine(&ctx, 1, map);
+            engine.setEnabled(0, true);
+            std::vector<int16_t> got;
+            for (int frame = 0; frame < 4000; ++frame)
+            {
+                engine.processFrame();
+                drainShapeRing(engine, ctx, mem, 0x4000, got, 4);
+            }
+            CHECK(ctx.num_loops == 0);
+            CHECK(ctx.valid_buffer == 0);
+            // Initial: frames 0..2 (12 sf) + frame 3 sf 0..2 (3 sf) = 15 sf
+            // Rep 1 & Rep 2: frame 3 sf 1..2 (2 sf each) = 4 sf
+            // Rep 3 (numLoops==0): frame 3 sf 1..3 (3 sf) + frames 4..end
+            const uint32_t total_frames = static_cast<uint32_t>(offsets.size());
+            const uint32_t expected_subframes = (f * 4 + 3) + 2 * 2 + (3 + (total_frames - f - 1) * 4);
+            CHECK(got.size() == size_t{expected_subframes} * 128);
+        }
+
+        // 4. Pathological 0-output infinite loop must not hang processFrame().
+        {
+            shape::XmaContext ctx{};
+            ctx.ptr_read0 = 0x10000;
+            ctx.size_read0 = packets;
+            ctx.valid_buffer = 1;
+            ctx.ptr_write = 0x4000;
+            ctx.size_write = 8;
+            ctx.valid_write = 1;
+            ctx.num_subframes_to_decode = 4;
+            ctx.num_loops = shape::kXmaInfiniteLoopCount;
+            ctx.loop_start_offset = offsets[0];
+            ctx.loop_end_offset = offsets[0];
+            ctx.loop_subframe_skip = 4;
+            ctx.loop_subframe_end = 0;
+
+            shape::XmaEngine engine(&ctx, 1, map);
+            engine.setEnabled(0, true);
+            engine.processFrame();
+            CHECK(ctx.num_loops == shape::kXmaInfiniteLoopCount);
+        }
+    }
+
     struct PcmWav
     {
         uint32_t channels{};
@@ -1021,6 +1339,8 @@ int main()
     testCraftedCarry();
     testShapeLayout();
     testShapeEngine();
+    testShapeStereoAndSplitRecovery();
+    testShapeLoops();
     testFixtures();
     testFuzz();
     testTitleAssets();

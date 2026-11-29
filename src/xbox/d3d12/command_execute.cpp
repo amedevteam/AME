@@ -188,7 +188,25 @@ namespace ame::xbox::d3d12
             case 17: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
             case 18: return VK_BLEND_FACTOR_SRC1_ALPHA;
             case 19: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+            case 20: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+            case 21: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
             default: return VK_BLEND_FACTOR_ONE;
+            }
+        }
+
+        // An A8_UNORM target is backed by R8_UNORM (the PS exports alpha into both .r and .a). When moving the alpha
+        // blend equation into the color slot, destination alpha lives in .r (attachment alpha is always 1) and
+        // D3D12_BLEND_BLEND_FACTOR / SRC_ALPHA_SATURATE keep their alpha-slot semantics.
+        VkBlendFactor a8ColorBlendFactor(VkBlendFactor f) noexcept
+        {
+            switch (f)
+            {
+            case VK_BLEND_FACTOR_DST_ALPHA: return VK_BLEND_FACTOR_DST_COLOR;
+            case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+            case VK_BLEND_FACTOR_CONSTANT_COLOR: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+            case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+            case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return VK_BLEND_FACTOR_ONE;
+            default: return f;
             }
         }
 
@@ -282,6 +300,16 @@ namespace ame::xbox::d3d12
             std::vector<VkDescriptorArena*> arenas{};
             VkDescriptorArena* arena{nullptr};
             VkDescriptorArena* data_arena{nullptr};
+            // Persistent bindless heap pool buffers and current heap indirection SSBOs for this submission.
+            uint64_t bindless_sync_token{0};
+            VkDeviceAddress bound_res_pool{0};
+            VkDeviceAddress bound_smp_pool{0};
+            uint32_t res_pool_buf_index{0};
+            uint32_t smp_pool_buf_index{0};
+            VkDeviceAddress cur_res_indir_addr{0};
+            VkDeviceSize cur_res_indir_size{0};
+            VkDeviceAddress cur_smp_indir_addr{0};
+            VkDeviceSize cur_smp_indir_size{0};
             // The open dynamic rendering scope, if any.
             bool rendering{false};
             std::vector<Attachment> colors{};
@@ -442,7 +470,7 @@ namespace ame::xbox::d3d12
                 cb = next;
                 if (arena)
                 {
-                    bindArena(*arena);
+                    bindDescriptorBuffers();
                 }
                 // As at the start of a list: the work after a memory wait reads what other queues wrote.
                 recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -528,13 +556,83 @@ namespace ame::xbox::d3d12
                 vkCmdPipelineBarrier2(cb, &di);
             }
 
-            void bindArena(const VkDescriptorArena& a)
+            void bindDescriptorBuffers()
             {
-                VkDescriptorBufferBindingInfoEXT bi{};
-                bi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
-                bi.address = a.address;
-                bi.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
-                vk.vkCmdBindDescriptorBuffersEXT(cb, 1, &bi);
+                if (!arena)
+                {
+                    return;
+                }
+                std::array<VkDescriptorBufferBindingInfoEXT, 3> bis{};
+                uint32_t n = 0;
+                bis[n].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
+                bis[n].address = arena->address;
+                bis[n].usage =
+                    VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+                ++n;
+                res_pool_buf_index = 0;
+                if (bound_res_pool != 0)
+                {
+                    res_pool_buf_index = n;
+                    bis[n].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
+                    bis[n].address = bound_res_pool;
+                    bis[n].usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+                    ++n;
+                }
+                smp_pool_buf_index = 0;
+                if (bound_smp_pool != 0)
+                {
+                    smp_pool_buf_index = n;
+                    bis[n].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
+                    bis[n].address = bound_smp_pool;
+                    bis[n].usage = VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+                    ++n;
+                }
+                vk.vkCmdBindDescriptorBuffersEXT(cb, n, bis.data());
+            }
+
+            bool prepareBindless(const ExecState& st, bool need_res, bool need_smp, bool has_storage_writes)
+            {
+                if (!dev.bindless)
+                {
+                    return false;
+                }
+                bool rebind = false;
+                if (need_res)
+                {
+                    const auto sr = dev.bindless->syncResourceHeap(st.resource_heap, bindless_sync_token,
+                                                                   has_storage_writes, pending, written, completions);
+                    if (sr.pool_address == 0)
+                    {
+                        return false;
+                    }
+                    cur_res_indir_addr = sr.indir_address;
+                    cur_res_indir_size = sr.indir_size;
+                    if (bound_res_pool != sr.pool_address)
+                    {
+                        bound_res_pool = sr.pool_address;
+                        rebind = true;
+                    }
+                }
+                if (need_smp)
+                {
+                    const auto sr = dev.bindless->syncSamplerHeap(st.sampler_heap, bindless_sync_token, completions);
+                    if (sr.pool_address == 0)
+                    {
+                        return false;
+                    }
+                    cur_smp_indir_addr = sr.indir_address;
+                    cur_smp_indir_size = sr.indir_size;
+                    if (bound_smp_pool != sr.pool_address)
+                    {
+                        bound_smp_pool = sr.pool_address;
+                        rebind = true;
+                    }
+                }
+                if (rebind && arena)
+                {
+                    bindDescriptorBuffers();
+                }
+                return true;
             }
 
             // Ensures every set of a draw ({size, layout_size}) fits consecutively in the current descriptor arena so a
@@ -563,7 +661,7 @@ namespace ame::xbox::d3d12
                     return false;
                 }
                 arenas.push_back(arena);
-                bindArena(*arena);
+                bindDescriptorBuffers();
                 return true;
             }
 
@@ -589,7 +687,7 @@ namespace ame::xbox::d3d12
                     return nullptr;
                 }
                 arenas.push_back(arena);
-                bindArena(*arena);
+                bindDescriptorBuffers();
                 offset = 0;
                 arena->used = size;
                 return arena->mapped;
@@ -628,13 +726,13 @@ namespace ame::xbox::d3d12
                 {
                     return VK_NULL_HANDLE;
                 }
+                const bool storage = b.kind == shader::ResourceKind::storage_image;
                 const VkImageDesc want = dev.imageDescAt(t.va, &t);
-                VkGuestImage* img = dev.images->acquire(want);
+                VkGuestImage* img = dev.images->acquire(want, storage ? ImageRole::storage : ImageRole::sampled);
                 if (!img)
                 {
                     return VK_NULL_HANDLE;
                 }
-                const bool storage = b.kind == shader::ResourceKind::storage_image;
                 pending.emplace_back(img, !storage || !img->gpu_written);
                 if (trace_draws)
                 {
@@ -1004,6 +1102,28 @@ namespace ame::xbox::d3d12
                 vk.vkGetDescriptorEXT(vk.device(), &gi, descriptorSize(gi.type), dst);
             }
 
+            void writeStorageBufferAt(uint8_t* dst, VkDeviceAddress address, VkDeviceSize range)
+            {
+                const size_t size = descriptorSize(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                VkDescriptorGetInfoEXT gi{};
+                gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+                gi.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                VkDescriptorAddressInfoEXT addr{};
+                addr.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+                if (address != 0 && range != 0)
+                {
+                    addr.address = address;
+                    addr.range = range;
+                    gi.data.pStorageBuffer = &addr;
+                }
+                else if (!vk.nullDescriptors())
+                {
+                    std::memset(dst, 0, size);
+                    return;
+                }
+                vk.vkGetDescriptorEXT(vk.device(), &gi, size, dst);
+            }
+
             // Fills a descriptor set for `plan` and returns its offset in the bound arena (false when out of memory).
             bool writeSet(const ExecState& st, const RootState& roots, const shader::NativeProgram& program,
                            const shader::ResourcePlan& plan, VkDeviceSize extent,
@@ -1026,6 +1146,20 @@ namespace ame::xbox::d3d12
                 for (size_t i = 0; i < plan.bindings.size(); ++i)
                 {
                     const auto& b = plan.bindings[i];
+                    if (b.is_array)
+                    {
+                        continue;
+                    }
+                    if (b.is_bindless_resource_indir)
+                    {
+                        writeStorageBufferAt(set + offsets[i], cur_res_indir_addr, cur_res_indir_size);
+                        continue;
+                    }
+                    if (b.is_bindless_sampler_indir)
+                    {
+                        writeStorageBufferAt(set + offsets[i], cur_smp_indir_addr, cur_smp_indir_size);
+                        continue;
+                    }
                     const size_t stride = descriptorSize(vkDescriptorType(b.kind));
                     if (b.is_address_table)
                     {
@@ -1044,12 +1178,11 @@ namespace ame::xbox::d3d12
                     }
                     for (uint32_t e = 0; e < counts[i]; ++e)
                     {
-                        uint32_t* entry = b.typed_table_slot != UINT32_MAX && e < kArrayEntries
+                        uint32_t* entry = b.typed_table_slot != UINT32_MAX
                                               ? &typed_table[size_t{b.typed_table_slot + e} * kEntryWords]
                                               : nullptr;
-                        const bool past_window = b.is_array && e >= shader::kBindlessArrayElements;
-                        writeDescriptor(set + offsets[i] + e * stride, b,
-                                         past_window ? nullptr : tableDescriptor(st, roots, program, b, e), entry);
+                        writeDescriptor(set + offsets[i] + e * stride, b, tableDescriptor(st, roots, program, b, e),
+                                        entry);
                     }
                 }
                 if (table_index < plan.bindings.size())
@@ -1193,6 +1326,12 @@ namespace ame::xbox::d3d12
                 }
                 endRendering();
                 std::lock_guard il(dev.images->mutex());
+                const bool any_bindless = pso->has_bindless_resources || pso->has_bindless_samplers;
+                if (any_bindless && !prepareBindless(st, pso->has_bindless_resources, pso->has_bindless_samplers,
+                                                     pso->has_bindless_storage_images))
+                {
+                    return;
+                }
                 VkDeviceSize offset = 0;
                 if (!writeSet(st, st.compute, pso->program, pso->plan, pso->set_layout_size, pso->set_layout_size,
                                pso->binding_offsets,
@@ -1201,9 +1340,21 @@ namespace ame::xbox::d3d12
                     return;
                 }
                 flushPending();
-                const uint32_t buffer_index = 0;
-                vk.vkCmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pso->pipeline_layout, 0, 1,
-                                                      &buffer_index, &offset);
+                if (any_bindless)
+                {
+                    const std::array<uint32_t, kComputeSets> buf_indices{
+                        0u, pso->has_bindless_resources ? res_pool_buf_index : 0u,
+                        pso->has_bindless_samplers ? smp_pool_buf_index : 0u};
+                    const std::array<VkDeviceSize, kComputeSets> buf_offsets{offset, 0u, 0u};
+                    vk.vkCmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pso->pipeline_layout, 0,
+                                                          kComputeSets, buf_indices.data(), buf_offsets.data());
+                }
+                else
+                {
+                    const uint32_t buffer_index = 0;
+                    vk.vkCmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pso->pipeline_layout, 0,
+                                                          1, &buffer_index, &offset);
+                }
                 std::array<uint32_t, kUserDataDwords> user{};
                 userData(st, st.compute, pso->program, user.data(), kUserDataDwords);
                 vkCmdPushConstants(cb, pso->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -1244,7 +1395,7 @@ namespace ame::xbox::d3d12
                         want.format = depthFormatFor(v.format);
                     }
                 }
-                a.image = dev.images->acquire(want);
+                a.image = dev.images->acquire(want, ImageRole::target);
                 if (!a.image)
                 {
                     return a;
@@ -1457,8 +1608,8 @@ namespace ame::xbox::d3d12
                         if (p.rt_formats.formats[std::min(i, kMaxRenderTargets - 1)] == kDxgiFormatA8Unorm)
                         {
                             // The alpha channel lives in the attachment's red channel (the PS exports it there).
-                            eqs[i].srcColorBlendFactor = eqs[i].srcAlphaBlendFactor;
-                            eqs[i].dstColorBlendFactor = eqs[i].dstAlphaBlendFactor;
+                            eqs[i].srcColorBlendFactor = a8ColorBlendFactor(eqs[i].srcAlphaBlendFactor);
+                            eqs[i].dstColorBlendFactor = a8ColorBlendFactor(eqs[i].dstAlphaBlendFactor);
                             eqs[i].colorBlendOp = eqs[i].alphaBlendOp;
                             masks[i] = (masks[i] & VK_COLOR_COMPONENT_A_BIT) ? VK_COLOR_COMPONENT_R_BIT : 0u;
                         }
@@ -1533,7 +1684,13 @@ namespace ame::xbox::d3d12
                     return;
                 }
                 std::lock_guard il(dev.images->mutex());
-                std::array<std::pair<VkDeviceSize, VkDeviceSize>, kGraphicsSets> set_sizes{};
+                if ((p.has_bindless_resources || p.has_bindless_samplers) &&
+                    !prepareBindless(st, p.has_bindless_resources, p.has_bindless_samplers,
+                                     p.has_bindless_storage_images))
+                {
+                    return;
+                }
+                std::array<std::pair<VkDeviceSize, VkDeviceSize>, kGraphicsStageSets> set_sizes{};
                 size_t set_count = 0;
                 for (const auto& sh : p.shaders)
                 {
@@ -1573,8 +1730,10 @@ namespace ame::xbox::d3d12
                 ++dev.draws_total;
                 setGraphicsState(st, p);
 
-                // Sets without shaders use the empty layout; their offsets only need to be valid.
-                const std::array<uint32_t, kGraphicsSets> buffers{};
+                // Sets without shaders use the empty layout; sets 3/4 bind the persistent bindless heap pools.
+                const std::array<uint32_t, kGraphicsSets> buffers{
+                    0u, 0u, 0u, p.has_bindless_resources ? res_pool_buf_index : 0u,
+                    p.has_bindless_samplers ? smp_pool_buf_index : 0u};
                 vk.vkCmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, kGraphicsSets,
                                                       buffers.data(), offsets.data());
                 vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_MESH_BIT_EXT, 0,
@@ -1756,12 +1915,19 @@ namespace ame::xbox::d3d12
                 }
                 dev.images->prepare(cb, *a.image, false);
                 VkClearColorValue value{};
-                std::copy(color, color + 4, value.float32);
-                if (dxgiFormat(v.format).cls != FormatClass::fp)
+                if (v.format == kDxgiFormatA8Unorm)
                 {
-                    for (int i = 0; i < 4; ++i)
+                    std::fill_n(value.float32, 4, color[3]);
+                }
+                else
+                {
+                    std::copy(color, color + 4, value.float32);
+                    if (dxgiFormat(v.format).cls != FormatClass::fp)
                     {
-                        value.uint32[i] = static_cast<uint32_t>(color[i]);
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            value.uint32[i] = static_cast<uint32_t>(color[i]);
+                        }
                     }
                 }
                 const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, v.mip, 1, v.first_slice, v.slices};
@@ -2030,7 +2196,7 @@ namespace ame::xbox::d3d12
                         return e;
                     }
                     const VkImageDesc want = dev.imageDescAt(s.va, nullptr);
-                    e.image = dev.images->acquire(want);
+                    e.image = dev.images->acquire(want, source ? ImageRole::sampled : ImageRole::storage);
                     if (e.image)
                     {
                         const uint32_t mips = std::max<uint32_t>(1, s.resource.mip_levels);
@@ -2579,6 +2745,10 @@ namespace ame::xbox::d3d12
         VkQueueState& q = *queue.queue;
         std::unique_lock lock(q.submit_mutex);
         Translation tr{*queue.dev, vk};
+        if (queue.dev->bindless)
+        {
+            tr.bindless_sync_token = queue.dev->bindless->nextSyncToken();
+        }
         if (queue.dev->images)
         {
             queue.dev->images->nextSubmission();

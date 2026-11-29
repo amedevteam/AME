@@ -1715,19 +1715,31 @@ namespace
             }
         }
 
-        // 5. remapLocations rewrites only Location decorations.
+        // 5. remapLocations rewrites only output Location decorations, leaving vertex inputs intact.
         {
             NativeProgram p{};
             p.stage = HwStage::vs;
+            p.wave32 = false;
             p.graphics.d3d_shader_kind = 1;
-            p.graphics.outputs = {{6, 1, 0, 1, 0, 0}};
-            p.code = {exp(12, 0xF, true), vsrc(0, 0, 0, 0), exp(32, 0xF, false), vsrc(0, 0, 0, 0), kEndpgm};
+            p.graphics.vs_inputs = {{6, 0, 0xF, 4, 3}, {6, 1, 0xF, 8, 3}};
+            p.graphics.outputs = {{6, 1, 0, 1, 0, 0}, {6, 2, 1, 1, 0, 0}};
+            p.graphics.input_signature = {sig("POSITION", 0), sig("COLOR", 1)};
+            p.graphics.output_signature = {sig("SV_Position", 0, 1), sig("COLOR", 1), sig("TEXCOORD", 2)};
+            p.code = {
+                0xBE822104u,                           // s_swappc_b64 s[2:3], s[4:5]  (fetch shader)
+                exp(12, 0xF, true), vsrc(4, 5, 6, 7),  // exp pos0 v4..v7 done
+                exp(32, 0xF, false), vsrc(8, 9, 10, 11), // exp param0 v8..v11
+                exp(33, 0xF, false), vsrc(4, 5, 6, 7), // exp param1 v4..v7
+                kEndpgm,
+            };
             std::string err;
             auto c = ame::shader::compileGraphicsStage(p, {}, &err);
-            const ame::shader::LocationRemap remap[] = {{0, 5}};
+            const ame::shader::LocationRemap remap[] = {{1, 0}, {0, 1}};
             const bool good = c && ame::shader::remapLocations(c->spirv, remap, &err) &&
                               validateSpirvWithTool(c->spirv, "gfx_remap_locations", "vulkan1.3") &&
-                              expectText(*c, "gfx_remap_locations", {"OpDecorate %param0 Location 5"});
+                              expectText(*c, "gfx_remap_locations",
+                                         {"OpDecorate %in_attr0 Location 0", "OpDecorate %in_attr1 Location 1",
+                                          "OpDecorate %param0 Location 1", "OpDecorate %param1 Location 0"});
             if (!good) std::cerr << "[FAIL] gfx_remap_locations " << err << "\n";
             else std::cout << "[PASS] gfx_remap_locations\n";
             ok &= good;
@@ -2227,6 +2239,139 @@ namespace
         if (ok) std::cout << "[PASS] structured_cfg (nested multi-exit loops, cascade, irreducible entry)\n";
         return ok;
     }
+
+    // Whole-heap bindless SPIR-V layout: multiple resource/sampler arrays alias canonical Set 1 / Set 2 bindings,
+    // Set 0 carries the per-heap indirection SSBOs, and lowered bindless typed buffers use Set 1 binding 5.
+    bool testWholeHeapBindless()
+    {
+        // Root layout: s0 = resource_heap, s2 = sampler_heap, s[4:7] = root constants (res/smp slot indices).
+        // Loads: bindless T# (2D sampled), bindless T# (2D storage), bindless S# (sampler), bindless V# (SSBO),
+        // bindless V# (typed buffer), all via dynamic s_load offsets from the heap bases.
+        const std::vector<uint32_t> code = {
+            0x8F088504u,                 // s_lshl_b32 s8, s4, 5    (res slot0 * 32)
+            0x8F098505u,                 // s_lshl_b32 s9, s5, 5    (res slot1 * 32)
+            0x8F0A8406u,                 // s_lshl_b32 s10, s6, 4   (smp slot * 16)
+            0x8F0B8507u,                 // s_lshl_b32 s11, s7, 5   (res slot2 * 32)
+            0xF40C0400u, 0x10000000u,    // s_load_dwordx8 s[16:23], s[0:1], s8   (T# sampled)
+            0xF40C0600u, 0x12000000u,    // s_load_dwordx8 s[24:31], s[0:1], s9   (T# storage)
+            0xF4080801u, 0x14000000u,    // s_load_dwordx4 s[32:35], s[2:3], s10  (S# sampler)
+            0xF4080900u, 0x16000000u,    // s_load_dwordx4 s[36:39], s[0:1], s11  (V# typed)
+            0xF4080A00u, 0x16000020u,    // s_load_dwordx4 s[40:43], s[0:1], s11 offset:0x20 (V# SSBO)
+            0xBF8CC07Fu,                 // s_waitcnt lgkmcnt(0)
+            0x7E0402F0u,                 // v_mov_b32 v2, 0.5
+            0x7E0602F0u,                 // v_mov_b32 v3, 0.5
+            0xF09C0F08u, 0x01040402u,    // image_sample_lz v[4:7], v[2:3], s[16:23], s[32:35] dmask:0xf dim:2D
+            0xE0002000u, 0x80090800u,    // buffer_load_format_x v8, v0, s[36:39], 0 idxen
+            0xE0301000u, 0x800A0900u,    // buffer_load_dword v9, v0, s[40:43], 0 offen
+            0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
+            0x06081104u,                 // v_add_f32 v4, v4, v8
+            0x060A1305u,                 // v_add_f32 v5, v5, v9
+            0x7E140280u,                 // v_mov_b32 v10, 0
+            0x7E160280u,                 // v_mov_b32 v11, 0
+            0xF0201F08u, 0x0006040Au,    // image_store v[4:7], v[10:11], s[24:31] dmask:0xf dim:2D unorm
+            0xBF810000u,                 // s_endpgm
+        };
+        std::string err;
+        auto dec = ame::shader::gfx10::decodeProgram(code, &err);
+        if (!dec)
+        {
+            std::cerr << "[FAIL] whole_heap_bindless decode: " << err << "\n";
+            return false;
+        }
+        std::vector<ame::shader::RootLayoutEntry> root(3);
+        root[0].root_type = ame::shader::root_entry::resource_heap;
+        root[0].first_user_data_dword = 0u;
+        root[0].user_sgprs = 1u;
+        root[1].root_type = ame::shader::root_entry::sampler_heap;
+        root[1].first_user_data_dword = 2u;
+        root[1].user_sgprs = 1u;
+        root[2].root_type = ame::shader::root_entry::constants;
+        root[2].first_user_data_dword = 4u;
+        root[2].user_sgprs = 4u;
+
+        const auto plan = ame::shader::analyzeResources(*dec, root);
+        if (!plan.hasBindlessResources() || !plan.hasBindlessSamplers() || !plan.bindlessResourceIndir() ||
+            !plan.bindlessSamplerIndir())
+        {
+            std::cerr << "[FAIL] whole_heap_bindless: missing bindless indirection bindings\n";
+            return false;
+        }
+        auto lifted = ame::shader::ir::liftProgram(*dec, &err);
+        if (!lifted)
+        {
+            std::cerr << "[FAIL] whole_heap_bindless lift: " << err << "\n";
+            return false;
+        }
+
+        // Check both texel-buffer path (AMD) and lowered storage-buffer + heap typed table path (NVIDIA).
+        for (const bool texel_buffers : {true, false})
+        {
+            auto check_plan = plan;
+            if (!texel_buffers)
+            {
+                ame::shader::lowerTypedBuffersToStorage(check_plan);
+                if (!check_plan.usesHeapTypedTable() || check_plan.typedTableEntries() != 0u)
+                {
+                    std::cerr << "[FAIL] whole_heap_bindless: lowered bindless typed buffer did not use heap table\n";
+                    return false;
+                }
+            }
+            CompileOptions opts{};
+            opts.user_sgprs = 8u;
+            opts.wave32 = true;
+            opts.features.texel_buffers = texel_buffers;
+            auto words = ame::shader::emitSpirv(*lifted, opts, &err, &plan);
+            if (!words)
+            {
+                std::cerr << "[FAIL] whole_heap_bindless (texel=" << texel_buffers << "): " << err << "\n";
+                return false;
+            }
+            if (!validateSpirvWithTool(*words, texel_buffers ? "whole_heap_bindless_tb" : "whole_heap_bindless_sb"))
+            {
+                return false;
+            }
+            // Verify Set 1 / Set 2 decorations exist in emitted SPIR-V.
+            bool saw_set1 = false;
+            bool saw_set2 = false;
+            bool saw_heap_typed = false;
+            std::unordered_map<uint32_t, uint32_t> var_set;
+            std::unordered_map<uint32_t, uint32_t> var_binding;
+            for (size_t i = 5; i < words->size();)
+            {
+                const uint32_t wc = (*words)[i] >> 16;
+                const uint32_t op = (*words)[i] & 0xFFFFu;
+                if (wc == 0) break;
+                if (op == 71u && wc >= 4u) // OpDecorate
+                {
+                    if ((*words)[i + 2] == 34u) var_set[(*words)[i + 1]] = (*words)[i + 3];
+                    if ((*words)[i + 2] == 33u) var_binding[(*words)[i + 1]] = (*words)[i + 3];
+                }
+                i += wc;
+            }
+            for (const auto& [id, s] : var_set)
+            {
+                if (s == ame::shader::bindless_layout::kResourceSet)
+                {
+                    saw_set1 = true;
+                    if (var_binding[id] == ame::shader::bindless_layout::kBindingTypedTable)
+                    {
+                        saw_heap_typed = true;
+                    }
+                }
+                if (s == ame::shader::bindless_layout::kSamplerSet)
+                {
+                    saw_set2 = true;
+                }
+            }
+            if (!saw_set1 || !saw_set2 || (!texel_buffers && !saw_heap_typed))
+            {
+                std::cerr << "[FAIL] whole_heap_bindless: missing expected Set 1/2/typed-table decorations\n";
+                return false;
+            }
+        }
+        std::cout << "[PASS] whole_heap_bindless (Set 1/2 canonical bindless pools + heap typed table, spirv-val clean)\n";
+        return true;
+    }
 } // namespace
 
 int main()
@@ -2239,6 +2384,7 @@ int main()
     ok &= testSpirvOptimize();
     ok &= testSsaWidePhi();
     ok &= testStructuredCfg();
+    ok &= testWholeHeapBindless();
     if (!ok)
     {
         std::cerr << "Shader tests FAILED.\n";

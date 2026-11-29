@@ -1,0 +1,1371 @@
+#include "xbox/d3d12/bindless_heap.hpp"
+
+#include "common/log.hpp"
+#include "shader/resource_tracker.hpp"
+#include "xbox/d3d12/d3d12x_internal.hpp"
+#include "xbox/d3d12/vk_images.hpp"
+#include "xbox/hle_modules.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cstring>
+
+namespace ame::xbox::d3d12
+{
+    namespace
+    {
+        constexpr uint32_t kChunkBytes = 256u * 1024u; // 8,192 resource slots or 16,384 sampler slots per watch
+
+        uint32_t findHostVisibleMemory(VkPhysicalDevice phys, uint32_t type_bits) noexcept
+        {
+            VkPhysicalDeviceMemoryProperties mp{};
+            vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+            const VkMemoryPropertyFlags want =
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            // Prefer host-local (non-device-local) memory so descriptor mirrors do not consume discrete VRAM.
+            for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
+            {
+                if (((type_bits >> i) & 1u) && (mp.memoryTypes[i].propertyFlags & want) == want &&
+                    !(mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                {
+                    return i;
+                }
+            }
+            for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
+            {
+                if (((type_bits >> i) & 1u) && (mp.memoryTypes[i].propertyFlags & want) == want)
+                {
+                    return i;
+                }
+            }
+            return UINT32_MAX;
+        }
+
+        VkImageViewType viewTypeFromTsharp(const TextureDescriptor& t, VkImageType img_type, uint32_t layers,
+                                           bool storage) noexcept
+        {
+            VkImageViewType vt = VK_IMAGE_VIEW_TYPE_2D;
+            switch (t.type)
+            {
+            case kImgType1D: vt = VK_IMAGE_VIEW_TYPE_1D; break;
+            case kImgType1DArray: vt = VK_IMAGE_VIEW_TYPE_1D_ARRAY; break;
+            case kImgType3D: vt = VK_IMAGE_VIEW_TYPE_3D; break;
+            case kImgTypeCube:
+                vt = storage ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                             : (layers > 6u ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE);
+                break;
+            case kImgType2DArray:
+            case kImgType2DMsaaArray: vt = VK_IMAGE_VIEW_TYPE_2D_ARRAY; break;
+            default: vt = VK_IMAGE_VIEW_TYPE_2D; break;
+            }
+            if (img_type == VK_IMAGE_TYPE_1D && vt != VK_IMAGE_VIEW_TYPE_1D && vt != VK_IMAGE_VIEW_TYPE_1D_ARRAY)
+            {
+                return layers > 1u ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+            }
+            if (img_type == VK_IMAGE_TYPE_2D &&
+                (vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY || vt == VK_IMAGE_VIEW_TYPE_3D))
+            {
+                return layers > 1u ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+            }
+            if (img_type == VK_IMAGE_TYPE_3D && vt != VK_IMAGE_VIEW_TYPE_3D && vt != VK_IMAGE_VIEW_TYPE_2D &&
+                vt != VK_IMAGE_VIEW_TYPE_2D_ARRAY)
+            {
+                return VK_IMAGE_VIEW_TYPE_3D;
+            }
+            return vt;
+        }
+
+        uint32_t vkFormatBytesLocal(VkFormat f) noexcept
+        {
+            switch (f)
+            {
+            case VK_FORMAT_R8_UNORM:
+            case VK_FORMAT_R8_SNORM:
+            case VK_FORMAT_R8_UINT:
+            case VK_FORMAT_R8_SINT:
+            case VK_FORMAT_R8_SRGB: return 1;
+            case VK_FORMAT_R8G8_UNORM:
+            case VK_FORMAT_R8G8_SNORM:
+            case VK_FORMAT_R8G8_UINT:
+            case VK_FORMAT_R8G8_SINT:
+            case VK_FORMAT_R8G8_SRGB:
+            case VK_FORMAT_R16_UNORM:
+            case VK_FORMAT_R16_SNORM:
+            case VK_FORMAT_R16_UINT:
+            case VK_FORMAT_R16_SINT:
+            case VK_FORMAT_R16_SFLOAT:
+            case VK_FORMAT_D16_UNORM: return 2;
+            case VK_FORMAT_R8G8B8A8_UNORM:
+            case VK_FORMAT_R8G8B8A8_SNORM:
+            case VK_FORMAT_R8G8B8A8_UINT:
+            case VK_FORMAT_R8G8B8A8_SINT:
+            case VK_FORMAT_R8G8B8A8_SRGB:
+            case VK_FORMAT_B8G8R8A8_UNORM:
+            case VK_FORMAT_B8G8R8A8_SRGB:
+            case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+            case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+            case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+            case VK_FORMAT_R16G16_UNORM:
+            case VK_FORMAT_R16G16_SNORM:
+            case VK_FORMAT_R16G16_UINT:
+            case VK_FORMAT_R16G16_SINT:
+            case VK_FORMAT_R16G16_SFLOAT:
+            case VK_FORMAT_R32_UINT:
+            case VK_FORMAT_R32_SINT:
+            case VK_FORMAT_R32_SFLOAT:
+            case VK_FORMAT_D32_SFLOAT: return 4;
+            case VK_FORMAT_R16G16B16A16_UNORM:
+            case VK_FORMAT_R16G16B16A16_SNORM:
+            case VK_FORMAT_R16G16B16A16_UINT:
+            case VK_FORMAT_R16G16B16A16_SINT:
+            case VK_FORMAT_R16G16B16A16_SFLOAT:
+            case VK_FORMAT_R32G32_UINT:
+            case VK_FORMAT_R32G32_SINT:
+            case VK_FORMAT_R32G32_SFLOAT: return 8;
+            case VK_FORMAT_R32G32B32A32_UINT:
+            case VK_FORMAT_R32G32B32A32_SINT:
+            case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
+            default: return 0;
+            }
+        }
+    } // namespace
+
+    size_t BindlessHeapSystem::ResourceKeyHash::operator()(const ResourceKey& k) const noexcept
+    {
+        uint64_t h = 0xcbf29ce484222325ull ^ k.kind;
+        for (uint32_t w : k.words)
+        {
+            h = (h ^ w) * 0x100000001b3ull;
+        }
+        return static_cast<size_t>(h);
+    }
+
+    size_t BindlessHeapSystem::SamplerKeyHash::operator()(const SamplerKey& k) const noexcept
+    {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (uint32_t w : k.words)
+        {
+            h = (h ^ w) * 0x100000001b3ull;
+        }
+        return static_cast<size_t>(h);
+    }
+
+    BindlessHeapSystem::BindlessHeapSystem(Device& dev) : dev_(dev)
+    {
+        VkBackend& vk = *dev_.vk;
+        texel_buffers_ = vk.shaderFeatures().texel_buffers;
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(vk.physicalDevice(), &props);
+        const auto& lim = props.limits;
+        const uint32_t max_res =
+            std::min({lim.maxDescriptorSetSampledImages, lim.maxDescriptorSetStorageImages,
+                      lim.maxDescriptorSetStorageBuffers, lim.maxPerStageDescriptorSampledImages,
+                      lim.maxPerStageDescriptorStorageImages, lim.maxPerStageDescriptorStorageBuffers});
+        const uint32_t max_smp = std::min(lim.maxDescriptorSetSamplers, lim.maxPerStageDescriptorSamplers);
+        res_pool_slots_ = std::max(2u, std::min(shader::bindless_layout::kDefaultResourcePoolSlots, max_res));
+        smp_pool_slots_ = std::max(2u, std::min(shader::bindless_layout::kDefaultSamplerPoolSlots, max_smp));
+        for (uint32_t f = 1; f < storage_image_formats_.size(); ++f)
+        {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(vk.physicalDevice(), static_cast<VkFormat>(f), &fp);
+            storage_image_formats_[f] = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ? 1u : 0u;
+        }
+    }
+
+    BindlessHeapSystem::~BindlessHeapSystem()
+    {
+        std::lock_guard lock(mutex_);
+        for (auto& [va, m] : heaps_)
+        {
+            destroyHeapMirrorLocked(*m);
+        }
+        heaps_.clear();
+        freeHostBuffer(res_desc_buf_);
+        freeHostBuffer(res_typed_table_buf_);
+        freeHostBuffer(smp_desc_buf_);
+        freeHostBuffer(null_indir_buf_);
+        if (dev_.vk && dev_.vk->device() != VK_NULL_HANDLE)
+        {
+            if (res_set_layout_ != VK_NULL_HANDLE)
+            {
+                vkDestroyDescriptorSetLayout(dev_.vk->device(), res_set_layout_, nullptr);
+            }
+            if (smp_set_layout_ != VK_NULL_HANDLE)
+            {
+                vkDestroyDescriptorSetLayout(dev_.vk->device(), smp_set_layout_, nullptr);
+            }
+        }
+    }
+
+    uint64_t BindlessHeapSystem::nextSyncToken() noexcept
+    {
+        return next_sync_token_.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    bool BindlessHeapSystem::allocHostBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, BindlessHostBuffer& out)
+    {
+        VkBackend& vk = *dev_.vk;
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = std::max<VkDeviceSize>(bytes, 16);
+        bi.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(vk.device(), &bi, nullptr, &out.buffer) != VK_SUCCESS)
+        {
+            return false;
+        }
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(vk.device(), out.buffer, &req);
+        const uint32_t mem_type = findHostVisibleMemory(vk.physicalDevice(), req.memoryTypeBits);
+        if (mem_type == UINT32_MAX)
+        {
+            freeHostBuffer(out);
+            return false;
+        }
+        VkMemoryAllocateFlagsInfo flags{};
+        flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.pNext = &flags;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = mem_type;
+        if (vkAllocateMemory(vk.device(), &ai, nullptr, &out.memory) != VK_SUCCESS)
+        {
+            freeHostBuffer(out);
+            return false;
+        }
+        if (vkBindBufferMemory(vk.device(), out.buffer, out.memory, 0) != VK_SUCCESS)
+        {
+            freeHostBuffer(out);
+            return false;
+        }
+        void* p = nullptr;
+        if (vkMapMemory(vk.device(), out.memory, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p)
+        {
+            freeHostBuffer(out);
+            return false;
+        }
+        VkBufferDeviceAddressInfo addr{};
+        addr.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        addr.buffer = out.buffer;
+        out.address = vkGetBufferDeviceAddress(vk.device(), &addr);
+        out.mapped = static_cast<uint8_t*>(p);
+        out.size = bi.size;
+        return true;
+    }
+
+    void BindlessHeapSystem::freeHostBuffer(BindlessHostBuffer& buf) noexcept
+    {
+        if (!dev_.vk || dev_.vk->device() == VK_NULL_HANDLE)
+        {
+            buf = {};
+            return;
+        }
+        if (buf.buffer != VK_NULL_HANDLE)
+        {
+            vkDestroyBuffer(dev_.vk->device(), buf.buffer, nullptr);
+        }
+        if (buf.memory != VK_NULL_HANDLE)
+        {
+            vkFreeMemory(dev_.vk->device(), buf.memory, nullptr);
+        }
+        buf = {};
+    }
+
+    void BindlessHeapSystem::ensureLayoutsLocked()
+    {
+        if (res_set_layout_ != VK_NULL_HANDLE)
+        {
+            return;
+        }
+        VkBackend& vk = *dev_.vk;
+        const VkShaderStageFlags stages = VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT |
+                                          (vk.meshShaders() ? VK_SHADER_STAGE_MESH_BIT_EXT : 0u);
+        using namespace shader::bindless_layout;
+        const uint32_t tb_count = texel_buffers_ ? res_pool_slots_ : 1u;
+        const std::array<VkDescriptorSetLayoutBinding, 6> res_bindings{{
+            {kBindingSampledImage, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, res_pool_slots_, stages, nullptr},
+            {kBindingStorageImage, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, res_pool_slots_, stages, nullptr},
+            {kBindingStorageBuffer, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, res_pool_slots_, stages, nullptr},
+            {kBindingUniformTexelBuffer, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, tb_count, stages, nullptr},
+            {kBindingStorageTexelBuffer, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, tb_count, stages, nullptr},
+            {kBindingTypedTable, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, stages, nullptr},
+        }};
+        VkDescriptorSetLayoutCreateInfo dl{};
+        dl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+        dl.bindingCount = static_cast<uint32_t>(res_bindings.size());
+        dl.pBindings = res_bindings.data();
+        if (vkCreateDescriptorSetLayout(vk.device(), &dl, nullptr, &res_set_layout_) == VK_SUCCESS)
+        {
+            vk.vkGetDescriptorSetLayoutSizeEXT(vk.device(), res_set_layout_, &res_layout_size_);
+            for (uint32_t i = 0; i < res_bindings.size(); ++i)
+            {
+                vk.vkGetDescriptorSetLayoutBindingOffsetEXT(vk.device(), res_set_layout_, i, &res_binding_offsets_[i]);
+            }
+        }
+        const VkDescriptorSetLayoutBinding smp_binding{kBindingSampler, VK_DESCRIPTOR_TYPE_SAMPLER, smp_pool_slots_,
+                                                       stages, nullptr};
+        dl.bindingCount = 1u;
+        dl.pBindings = &smp_binding;
+        if (vkCreateDescriptorSetLayout(vk.device(), &dl, nullptr, &smp_set_layout_) == VK_SUCCESS)
+        {
+            vk.vkGetDescriptorSetLayoutSizeEXT(vk.device(), smp_set_layout_, &smp_layout_size_);
+            vk.vkGetDescriptorSetLayoutBindingOffsetEXT(vk.device(), smp_set_layout_, kBindingSampler,
+                                                        &smp_binding_offset_);
+        }
+    }
+
+    VkDescriptorSetLayout BindlessHeapSystem::resourceSetLayout()
+    {
+        std::lock_guard lock(mutex_);
+        ensureLayoutsLocked();
+        return res_set_layout_;
+    }
+
+    VkDescriptorSetLayout BindlessHeapSystem::samplerSetLayout()
+    {
+        std::lock_guard lock(mutex_);
+        ensureLayoutsLocked();
+        return smp_set_layout_;
+    }
+
+    bool BindlessHeapSystem::ensureNullIndirLocked()
+    {
+        if (null_indir_buf_.buffer != VK_NULL_HANDLE)
+        {
+            return true;
+        }
+        if (!allocHostBuffer(shader::bindless_layout::kIndirHeaderWords * sizeof(uint32_t),
+                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, null_indir_buf_))
+        {
+            return false;
+        }
+        std::memset(null_indir_buf_.mapped, 0, null_indir_buf_.size);
+        return true;
+    }
+
+    bool BindlessHeapSystem::ensureResourcePoolLocked()
+    {
+        if (res_desc_buf_.buffer != VK_NULL_HANDLE)
+        {
+            return true;
+        }
+        ensureLayoutsLocked();
+        if (res_set_layout_ == VK_NULL_HANDLE)
+        {
+            return false;
+        }
+        const VkDeviceSize typed_bytes =
+            VkDeviceSize(res_pool_slots_) * shader::typed_buffer_table_layout::kEntryWords * sizeof(uint32_t);
+        if (!allocHostBuffer(res_layout_size_, VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT, res_desc_buf_) ||
+            !allocHostBuffer(typed_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, res_typed_table_buf_))
+        {
+            freeHostBuffer(res_desc_buf_);
+            freeHostBuffer(res_typed_table_buf_);
+            return false;
+        }
+        std::memset(res_typed_table_buf_.mapped, 0, res_typed_table_buf_.size);
+
+        VkBackend& vk = *dev_.vk;
+        const auto& ds = vk.descriptorSizes();
+        auto make_null = [&](VkDescriptorType type, std::vector<uint8_t>& out) {
+            out.assign(ds.of(type), 0u);
+            if (vk.nullDescriptors())
+            {
+                VkDescriptorGetInfoEXT gi{};
+                gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+                gi.type = type;
+                vk.vkGetDescriptorEXT(vk.device(), &gi, out.size(), out.data());
+            }
+        };
+        make_null(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, null_sampled_image_);
+        make_null(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, null_storage_image_);
+        make_null(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, null_storage_buffer_);
+        make_null(VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, null_uniform_texel_);
+        make_null(VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, null_storage_texel_);
+
+        auto fill_binding = [&](uint32_t binding, uint32_t count, const std::vector<uint8_t>& tmpl) {
+            uint8_t* dst = res_desc_buf_.mapped + res_binding_offsets_[binding];
+            const size_t stride = tmpl.size();
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                std::memcpy(dst + size_t(i) * stride, tmpl.data(), stride);
+            }
+        };
+        using namespace shader::bindless_layout;
+        const uint32_t tb_count = texel_buffers_ ? res_pool_slots_ : 1u;
+        fill_binding(kBindingSampledImage, res_pool_slots_, null_sampled_image_);
+        fill_binding(kBindingStorageImage, res_pool_slots_, null_storage_image_);
+        fill_binding(kBindingStorageBuffer, res_pool_slots_, null_storage_buffer_);
+        fill_binding(kBindingUniformTexelBuffer, tb_count, null_uniform_texel_);
+        fill_binding(kBindingStorageTexelBuffer, tb_count, null_storage_texel_);
+
+        // Binding 5: permanent pointer to res_typed_table_buf_.
+        VkDescriptorAddressInfoEXT addr{};
+        addr.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+        addr.address = res_typed_table_buf_.address;
+        addr.range = res_typed_table_buf_.size;
+        VkDescriptorGetInfoEXT gi{};
+        gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+        gi.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        gi.data.pStorageBuffer = &addr;
+        vk.vkGetDescriptorEXT(vk.device(), &gi, ds.storage_buffer,
+                              res_desc_buf_.mapped + res_binding_offsets_[kBindingTypedTable]);
+
+        res_slots_.assign(res_pool_slots_, {});
+        next_res_slot_ = 1u;
+        last_pool_import_gen_ = vk.importGeneration();
+        AME_LOG_INFO("d3d12_xs",
+                     "bindless resource pool: %u interned slots (%.1f MiB descriptors, %.1f MiB typed table)",
+                     res_pool_slots_, static_cast<double>(res_desc_buf_.size) / (1024.0 * 1024.0),
+                     static_cast<double>(res_typed_table_buf_.size) / (1024.0 * 1024.0));
+        return true;
+    }
+
+    bool BindlessHeapSystem::ensureSamplerPoolLocked()
+    {
+        if (smp_desc_buf_.buffer != VK_NULL_HANDLE)
+        {
+            return true;
+        }
+        ensureLayoutsLocked();
+        if (smp_set_layout_ == VK_NULL_HANDLE)
+        {
+            return false;
+        }
+        if (!allocHostBuffer(smp_layout_size_, VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT, smp_desc_buf_))
+        {
+            return false;
+        }
+        VkBackend& vk = *dev_.vk;
+        const std::array<uint32_t, 4> zero_key{0u, 0u, 0u, 0u};
+        VkSamplerReductionModeCreateInfo reduction{};
+        const VkSamplerCreateInfo info = samplerInfoFromDescriptor(zero_key.data(), reduction);
+        default_sampler_ = dev_.images->sampler(zero_key, info);
+        default_sampler_desc_.assign(vk.descriptorSizes().sampler, 0u);
+        if (default_sampler_ != VK_NULL_HANDLE)
+        {
+            VkDescriptorGetInfoEXT gi{};
+            gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+            gi.type = VK_DESCRIPTOR_TYPE_SAMPLER;
+            gi.data.pSampler = &default_sampler_;
+            vk.vkGetDescriptorEXT(vk.device(), &gi, default_sampler_desc_.size(), default_sampler_desc_.data());
+        }
+        uint8_t* dst = smp_desc_buf_.mapped + smp_binding_offset_;
+        const size_t stride = default_sampler_desc_.size();
+        for (uint32_t i = 0; i < smp_pool_slots_; ++i)
+        {
+            std::memcpy(dst + size_t(i) * stride, default_sampler_desc_.data(), stride);
+        }
+        smp_slots_.assign(smp_pool_slots_, {});
+        next_smp_slot_ = 1u;
+        return true;
+    }
+
+    void BindlessHeapSystem::writeNullResourceSlotLocked(uint32_t pool_slot)
+    {
+        using namespace shader::bindless_layout;
+        std::memcpy(res_desc_buf_.mapped + res_binding_offsets_[kBindingSampledImage] +
+                        size_t(pool_slot) * null_sampled_image_.size(),
+                    null_sampled_image_.data(), null_sampled_image_.size());
+        std::memcpy(res_desc_buf_.mapped + res_binding_offsets_[kBindingStorageImage] +
+                        size_t(pool_slot) * null_storage_image_.size(),
+                    null_storage_image_.data(), null_storage_image_.size());
+        std::memcpy(res_desc_buf_.mapped + res_binding_offsets_[kBindingStorageBuffer] +
+                        size_t(pool_slot) * null_storage_buffer_.size(),
+                    null_storage_buffer_.data(), null_storage_buffer_.size());
+        if (texel_buffers_)
+        {
+            std::memcpy(res_desc_buf_.mapped + res_binding_offsets_[kBindingUniformTexelBuffer] +
+                            size_t(pool_slot) * null_uniform_texel_.size(),
+                        null_uniform_texel_.data(), null_uniform_texel_.size());
+            std::memcpy(res_desc_buf_.mapped + res_binding_offsets_[kBindingStorageTexelBuffer] +
+                            size_t(pool_slot) * null_storage_texel_.size(),
+                        null_storage_texel_.data(), null_storage_texel_.size());
+        }
+        std::memset(res_typed_table_buf_.mapped +
+                        size_t(pool_slot) * shader::typed_buffer_table_layout::kEntryWords * sizeof(uint32_t),
+                    0, shader::typed_buffer_table_layout::kEntryWords * sizeof(uint32_t));
+    }
+
+    void BindlessHeapSystem::writeNullSamplerSlotLocked(uint32_t pool_slot)
+    {
+        std::memcpy(smp_desc_buf_.mapped + smp_binding_offset_ + size_t(pool_slot) * default_sampler_desc_.size(),
+                    default_sampler_desc_.data(), default_sampler_desc_.size());
+    }
+
+    bool BindlessHeapSystem::populateResourceSlotLocked(uint32_t pool_slot, const ResourceKey& key)
+    {
+        using namespace shader::bindless_layout;
+        VkBackend& vk = *dev_.vk;
+        ResourcePoolSlot& slot = res_slots_[pool_slot];
+        active_image_slots_.erase(pool_slot);
+        slot.resource_va = 0;
+        slot.resource_end = 0;
+        slot.image_va = 0;
+        slot.image_width = 0;
+        slot.image_height = 0;
+        slot.image_handle = VK_NULL_HANDLE;
+        slot.allow_uav = false;
+        slot.stale = false;
+        writeNullResourceSlotLocked(pool_slot);
+
+        const uint32_t* hw = key.words.data();
+        if (key.kind == 1u)
+        {
+            // Buffer V#.
+            const BufferDescriptor bd = decodeBufferDescriptor(hw);
+            if (!bd.va || !bd.bytes)
+            {
+                return false;
+            }
+            auto r = vk.resolve(bd.va, bd.bytes);
+            if (!r)
+            {
+                return false;
+            }
+            slot.resource_va = bd.va;
+            slot.resource_end = bd.va + bd.bytes;
+
+            // Storage buffer descriptor (aligned down for lowered typed buffer table).
+            const VkDeviceSize align = vk.minStorageBufferAlignment();
+            const VkDeviceSize delta = r->address % align;
+            VkDescriptorAddressInfoEXT addr{};
+            addr.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+            addr.address = r->address - delta;
+            addr.range = bd.bytes + delta;
+            VkDescriptorGetInfoEXT gi{};
+            gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+            gi.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            gi.data.pStorageBuffer = &addr;
+            vk.vkGetDescriptorEXT(vk.device(), &gi, null_storage_buffer_.size(),
+                                  res_desc_buf_.mapped + res_binding_offsets_[kBindingStorageBuffer] +
+                                      size_t(pool_slot) * null_storage_buffer_.size());
+
+            auto* typed_entry = reinterpret_cast<uint32_t*>(
+                res_typed_table_buf_.mapped +
+                size_t(pool_slot) * shader::typed_buffer_table_layout::kEntryWords * sizeof(uint32_t));
+            typed_entry[0] = hw[1];
+            typed_entry[1] = hw[2];
+            typed_entry[2] = hw[3];
+            typed_entry[3] = static_cast<uint32_t>(delta);
+
+            if (texel_buffers_ && (r->address % align) == 0)
+            {
+                const VkFormat fmt = vkFormatFromGfx10(bd.format);
+                VkDescriptorAddressInfoEXT tb_addr{};
+                tb_addr.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+                tb_addr.address = r->address;
+                tb_addr.range = bd.bytes;
+                tb_addr.format = fmt;
+                if (vk.texelBufferFormat(fmt, false))
+                {
+                    VkDescriptorGetInfoEXT tgi{};
+                    tgi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+                    tgi.type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+                    tgi.data.pUniformTexelBuffer = &tb_addr;
+                    vk.vkGetDescriptorEXT(vk.device(), &tgi, null_uniform_texel_.size(),
+                                          res_desc_buf_.mapped + res_binding_offsets_[kBindingUniformTexelBuffer] +
+                                              size_t(pool_slot) * null_uniform_texel_.size());
+                }
+                if (vk.texelBufferFormat(fmt, true))
+                {
+                    VkDescriptorGetInfoEXT tgi{};
+                    tgi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+                    tgi.type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+                    tgi.data.pStorageTexelBuffer = &tb_addr;
+                    vk.vkGetDescriptorEXT(vk.device(), &tgi, null_storage_texel_.size(),
+                                          res_desc_buf_.mapped + res_binding_offsets_[kBindingStorageTexelBuffer] +
+                                              size_t(pool_slot) * null_storage_texel_.size());
+                }
+            }
+            return true;
+        }
+        if (key.kind == 2u)
+        {
+            // Image T#.
+            const TextureDescriptor t = decodeTextureDescriptor(hw);
+            if (t.va < 0x10000u || t.format == 0u)
+            {
+                return false;
+            }
+            const VkImageDesc want = dev_.imageDescAt(t.va, &t);
+            VkGuestImage* img = dev_.images->acquire(want);
+            if (!img)
+            {
+                return false;
+            }
+            VkFormat fmt = textureViewFormat(t);
+            const uint32_t img_bytes = vkFormatBytesLocal(img->desc.format);
+            if (fmt == VK_FORMAT_UNDEFINED || (img_bytes && vkFormatBytesLocal(fmt) != img_bytes))
+            {
+                fmt = img->desc.format;
+            }
+            const bool layered = t.type != kImgType3D;
+            const uint32_t mip = t.base_level;
+            const uint32_t mips = t.last_level - std::min(t.last_level, t.base_level) + 1u;
+            const uint32_t layer = layered ? t.base_array : 0u;
+            const uint32_t layers = layered ? t.depth - std::min(t.depth, t.base_array) + 1u : 1u;
+
+            const VkImageView sampled_view =
+                dev_.images->view(*img, viewTypeFromTsharp(t, img->desc.type, layers, false), fmt, 0u,
+                                  textureViewComponents(t), mip, mips, layer, layers);
+            if (sampled_view == VK_NULL_HANDLE)
+            {
+                return false;
+            }
+            VkDescriptorImageInfo di{};
+            di.imageView = sampled_view;
+            di.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            VkDescriptorGetInfoEXT gi{};
+            gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+            gi.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            gi.data.pSampledImage = &di;
+            vk.vkGetDescriptorEXT(vk.device(), &gi, null_sampled_image_.size(),
+                                  res_desc_buf_.mapped + res_binding_offsets_[kBindingSampledImage] +
+                                      size_t(pool_slot) * null_sampled_image_.size());
+
+            const auto fmt_idx = static_cast<size_t>(fmt);
+            const bool can_storage = (img->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 &&
+                                     fmt_idx < storage_image_formats_.size() && storage_image_formats_[fmt_idx] != 0;
+            if (can_storage)
+            {
+                const VkImageView storage_view =
+                    dev_.images->view(*img, viewTypeFromTsharp(t, img->desc.type, layers, true), fmt,
+                                      VK_IMAGE_ASPECT_COLOR_BIT, VkComponentMapping{}, mip, 1u, layer, layers);
+                if (storage_view != VK_NULL_HANDLE)
+                {
+                    di.imageView = storage_view;
+                    gi.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                    gi.data.pStorageImage = &di;
+                    vk.vkGetDescriptorEXT(vk.device(), &gi, null_storage_image_.size(),
+                                          res_desc_buf_.mapped + res_binding_offsets_[kBindingStorageImage] +
+                                              size_t(pool_slot) * null_storage_image_.size());
+                }
+            }
+
+            bool allow_uav = false;
+            {
+                std::lock_guard dl(dev_.mutex);
+                if (auto it = dev_.textures.find(img->desc.va); it != dev_.textures.end())
+                {
+                    allow_uav = (it->second.flags & kResourceFlagAllowUnorderedAccess) != 0;
+                }
+            }
+            slot.resource_va = img->desc.va;
+            slot.resource_end = img->desc.va + std::max<uint64_t>(img->memory_bytes, 1u);
+            slot.image_va = img->desc.va;
+            slot.image_width = img->desc.width;
+            slot.image_height = img->desc.height;
+            slot.image_handle = img->image;
+            slot.allow_uav = allow_uav;
+            active_image_slots_.insert(pool_slot);
+            return true;
+        }
+        return false;
+    }
+
+    bool BindlessHeapSystem::populateSamplerSlotLocked(uint32_t pool_slot, const SamplerKey& key)
+    {
+        VkBackend& vk = *dev_.vk;
+        VkSamplerReductionModeCreateInfo reduction{};
+        const VkSamplerCreateInfo info = samplerInfoFromDescriptor(key.words.data(), reduction);
+        VkSampler smp = dev_.images->sampler(key.words, info);
+        if (smp == VK_NULL_HANDLE)
+        {
+            writeNullSamplerSlotLocked(pool_slot);
+            return false;
+        }
+        VkDescriptorGetInfoEXT gi{};
+        gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+        gi.type = VK_DESCRIPTOR_TYPE_SAMPLER;
+        gi.data.pSampler = &smp;
+        vk.vkGetDescriptorEXT(vk.device(), &gi, default_sampler_desc_.size(),
+                              smp_desc_buf_.mapped + smp_binding_offset_ +
+                                  size_t(pool_slot) * default_sampler_desc_.size());
+        return true;
+    }
+
+    uint32_t BindlessHeapSystem::acquireResourceSlotLocked(const uint32_t* hw)
+    {
+        if (!hw)
+        {
+            return 0u;
+        }
+        ResourceKey key{};
+        const uint32_t type4 = hw[3] >> 28;
+        if (type4 >= 8u)
+        {
+            if (hw[0] == 0u && (hw[1] & 0xFFu) == 0u)
+            {
+                return 0u;
+            }
+            key.kind = 2u;
+            std::copy_n(hw, 8u, key.words.begin());
+        }
+        else if ((hw[3] >> 30) == 0u)
+        {
+            if ((hw[0] == 0u && (hw[1] & 0xFFFFu) == 0u) || hw[2] == 0u)
+            {
+                return 0u;
+            }
+            key.kind = 1u;
+            std::copy_n(hw, 4u, key.words.begin());
+        }
+        else
+        {
+            return 0u;
+        }
+
+        if (auto it = res_by_key_.find(key); it != res_by_key_.end())
+        {
+            const uint32_t slot = it->second;
+            ++res_slots_[slot].refcount;
+            if (res_slots_[slot].stale)
+            {
+                populateResourceSlotLocked(slot, key);
+            }
+            return slot;
+        }
+
+        uint32_t pool_slot = 0u;
+        if (next_res_slot_ < res_pool_slots_)
+        {
+            pool_slot = next_res_slot_++;
+        }
+        else if (!res_free_.empty())
+        {
+            pool_slot = res_free_.back();
+            res_free_.pop_back();
+        }
+        else
+        {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true))
+            {
+                AME_LOG_WARN("d3d12_xs", "bindless resource pool full (%u slots); extra descriptors map to null",
+                             res_pool_slots_);
+            }
+            return 0u;
+        }
+
+        if (!populateResourceSlotLocked(pool_slot, key))
+        {
+            res_free_.push_back(pool_slot);
+            return 0u;
+        }
+        res_slots_[pool_slot].refcount = 1u;
+        res_slots_[pool_slot].key = key;
+        res_by_key_.emplace(key, pool_slot);
+        return pool_slot;
+    }
+
+    void BindlessHeapSystem::releaseResourceSlotLocked(uint32_t pool_slot, std::vector<uint32_t>& retired)
+    {
+        if (pool_slot == 0u || pool_slot >= res_slots_.size())
+        {
+            return;
+        }
+        ResourcePoolSlot& s = res_slots_[pool_slot];
+        if (s.refcount == 0u || --s.refcount != 0u)
+        {
+            return;
+        }
+        res_by_key_.erase(s.key);
+        active_image_slots_.erase(pool_slot);
+        s.resource_va = 0;
+        s.resource_end = 0;
+        s.image_va = 0;
+        s.image_width = 0;
+        s.image_height = 0;
+        s.image_handle = VK_NULL_HANDLE;
+        s.allow_uav = false;
+        s.stale = false;
+        // Delay recycling until after this submission retires so in-flight GPU work never reads an overwritten slot.
+        retired.push_back(pool_slot);
+    }
+
+    uint32_t BindlessHeapSystem::acquireSamplerSlotLocked(const uint32_t* hw)
+    {
+        if (!hw)
+        {
+            return 0u;
+        }
+        SamplerKey key{{hw[0], hw[1], hw[2], hw[3] & 0xC0000000u}};
+        if (key.words[0] == 0u && key.words[1] == 0u && key.words[2] == 0u && key.words[3] == 0u)
+        {
+            return 0u;
+        }
+        if (auto it = smp_by_key_.find(key); it != smp_by_key_.end())
+        {
+            const uint32_t slot = it->second;
+            ++smp_slots_[slot].refcount;
+            return slot;
+        }
+        uint32_t pool_slot = 0u;
+        if (next_smp_slot_ < smp_pool_slots_)
+        {
+            pool_slot = next_smp_slot_++;
+        }
+        else if (!smp_free_.empty())
+        {
+            pool_slot = smp_free_.back();
+            smp_free_.pop_back();
+        }
+        else
+        {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true))
+            {
+                AME_LOG_WARN("d3d12_xs", "bindless sampler pool full (%u slots); extra samplers map to default",
+                             smp_pool_slots_);
+            }
+            return 0u;
+        }
+        if (!populateSamplerSlotLocked(pool_slot, key))
+        {
+            smp_free_.push_back(pool_slot);
+            return 0u;
+        }
+        smp_slots_[pool_slot].refcount = 1u;
+        smp_slots_[pool_slot].key = key;
+        smp_by_key_.emplace(key, pool_slot);
+        return pool_slot;
+    }
+
+    void BindlessHeapSystem::releaseSamplerSlotLocked(uint32_t pool_slot, std::vector<uint32_t>& retired)
+    {
+        if (pool_slot == 0u || pool_slot >= smp_slots_.size())
+        {
+            return;
+        }
+        SamplerPoolSlot& s = smp_slots_[pool_slot];
+        if (s.refcount == 0u || --s.refcount != 0u)
+        {
+            return;
+        }
+        smp_by_key_.erase(s.key);
+        retired.push_back(pool_slot);
+    }
+
+    void BindlessHeapSystem::setDirtyBitLocked(HeapMirror& m, uint32_t slot) noexcept
+    {
+        if (slot < m.count)
+        {
+            const uint32_t word = slot >> 6;
+            m.dirty_bits[word] |= uint64_t{1} << (slot & 63u);
+            m.dirty_word_lo = std::min(m.dirty_word_lo, word);
+            m.dirty_word_hi = std::max(m.dirty_word_hi, word + 1u);
+        }
+    }
+
+    void BindlessHeapSystem::registerHeap(DescriptorHeapObj& heap)
+    {
+        if ((heap.desc.flags & kDescriptorHeapFlagShaderVisible) == 0 ||
+            (heap.desc.type != 0u && heap.desc.type != 1u && heap.desc.type != kDescriptorHeapTypeXboxSamplerUnbounded))
+        {
+            return;
+        }
+        std::lock_guard lock(mutex_);
+        auto m = std::make_unique<HeapMirror>();
+        m->heap = &heap;
+        m->base_va = reinterpret_cast<uint64_t>(heap.base);
+        m->bytes = heap.bytes;
+        m->count = heap.desc.num_descriptors;
+        m->increment = heap.increment;
+        m->is_sampler = (heap.desc.type == 1u || heap.desc.type == kDescriptorHeapTypeXboxSamplerUnbounded);
+        m->slot_pool.assign(m->count, 0u);
+        m->shadow.assign(size_t(m->count) * (m->increment / 4u), 0u);
+        m->dirty_bits.assign((m->count + 63u) / 64u, 0u);
+
+        const uint32_t slots_per_chunk = std::max(1u, kChunkBytes / m->increment);
+        for (uint32_t s = 0; s < m->count; s += slots_per_chunk)
+        {
+            HeapChunk ch{};
+            ch.first_slot = s;
+            ch.slot_count = std::min(slots_per_chunk, m->count - s);
+            m->chunks.push_back(ch);
+        }
+
+        const VkDeviceSize indir_bytes =
+            (VkDeviceSize(shader::bindless_layout::kIndirHeaderWords) + m->count) * sizeof(uint32_t);
+        if (allocHostBuffer(indir_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, m->indir_buf))
+        {
+            std::memset(m->indir_buf.mapped, 0, m->indir_buf.size);
+            auto* hdr = reinterpret_cast<uint32_t*>(m->indir_buf.mapped);
+            hdr[0] = static_cast<uint32_t>(m->base_va);
+            hdr[1] = m->count;
+            hdr[2] = (m->is_sampler ? smp_pool_slots_ : res_pool_slots_) - 1u;
+            hdr[3] = 0u;
+        }
+        heaps_.emplace(m->base_va, std::move(m));
+    }
+
+    void BindlessHeapSystem::destroyHeapMirrorLocked(HeapMirror& m)
+    {
+        for (auto& ch : m.chunks)
+        {
+            if (ch.watch != 0)
+            {
+                platform::WriteTracker::instance().unwatch(ch.watch);
+                ch.watch = 0;
+            }
+        }
+        for (uint32_t s : m.uav_slots)
+        {
+            uav_cpu_handles_.erase(m.base_va + uint64_t(s) * m.increment);
+        }
+        m.uav_slots.clear();
+        std::vector<uint32_t> retired;
+        for (uint32_t p : m.slot_pool)
+        {
+            if (p != 0u)
+            {
+                if (m.is_sampler)
+                {
+                    releaseSamplerSlotLocked(p, retired);
+                }
+                else
+                {
+                    releaseResourceSlotLocked(p, retired);
+                }
+            }
+        }
+        if (m.is_sampler)
+        {
+            smp_free_.insert(smp_free_.end(), retired.begin(), retired.end());
+        }
+        else
+        {
+            res_free_.insert(res_free_.end(), retired.begin(), retired.end());
+        }
+        freeHostBuffer(m.indir_buf);
+    }
+
+    void BindlessHeapSystem::unregisterHeap(DescriptorHeapObj& heap)
+    {
+        if (!heap.base)
+        {
+            return;
+        }
+        std::lock_guard lock(mutex_);
+        const uint64_t va = reinterpret_cast<uint64_t>(heap.base);
+        if (auto it = heaps_.find(va); it != heaps_.end() && it->second->heap == &heap)
+        {
+            destroyHeapMirrorLocked(*it->second);
+            heaps_.erase(it);
+        }
+    }
+
+    void BindlessHeapSystem::markDirtyLocked(uint64_t cpu_va, uint32_t count, bool is_uav)
+    {
+        if (!cpu_va || count == 0u)
+        {
+            return;
+        }
+        auto it = heaps_.upper_bound(cpu_va);
+        if (it == heaps_.begin())
+        {
+            return;
+        }
+        --it;
+        HeapMirror& m = *it->second;
+        if (cpu_va < m.base_va || cpu_va >= m.base_va + m.bytes)
+        {
+            return;
+        }
+        const uint32_t first = static_cast<uint32_t>((cpu_va - m.base_va) / m.increment);
+        const uint32_t end = std::min(m.count, first + count);
+        for (uint32_t s = first; s < end; ++s)
+        {
+            setDirtyBitLocked(m, s);
+            if (!m.is_sampler)
+            {
+                if (is_uav)
+                {
+                    m.uav_slots.insert(s);
+                }
+                else
+                {
+                    m.uav_slots.erase(s);
+                }
+            }
+        }
+    }
+
+    void BindlessHeapSystem::markDirty(uint64_t cpu_va, uint32_t count, bool is_uav)
+    {
+        if (!cpu_va || count == 0u)
+        {
+            return;
+        }
+        std::lock_guard lock(mutex_);
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const uint64_t addr = cpu_va + uint64_t(i) * kSrvUavCbvDescriptorBytes;
+            if (is_uav)
+            {
+                uav_cpu_handles_.insert(addr);
+            }
+            else
+            {
+                uav_cpu_handles_.erase(addr);
+            }
+        }
+        markDirtyLocked(cpu_va, count, is_uav);
+    }
+
+    void BindlessHeapSystem::noteCopy(uint64_t dst_va, uint64_t src_va, uint32_t count, uint32_t increment)
+    {
+        if (!dst_va || !src_va || count == 0u || increment == 0u)
+        {
+            return;
+        }
+        std::lock_guard lock(mutex_);
+        if (increment == kSrvUavCbvDescriptorBytes)
+        {
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const uint64_t s_addr = src_va + uint64_t(i) * increment;
+                const uint64_t d_addr = dst_va + uint64_t(i) * increment;
+                const bool is_uav = uav_cpu_handles_.count(s_addr) != 0;
+                if (is_uav)
+                {
+                    uav_cpu_handles_.insert(d_addr);
+                }
+                else
+                {
+                    uav_cpu_handles_.erase(d_addr);
+                }
+                markDirtyLocked(d_addr, 1u, is_uav);
+            }
+        }
+        else
+        {
+            markDirtyLocked(dst_va, count, false);
+        }
+    }
+
+    void BindlessHeapSystem::onForgetRange(uint64_t va, uint64_t size)
+    {
+        if (!va || !size)
+        {
+            return;
+        }
+        const uint64_t end = va + size;
+        std::lock_guard lock(mutex_);
+        const uint32_t limit = std::min<uint32_t>(next_res_slot_, static_cast<uint32_t>(res_slots_.size()));
+        for (uint32_t p = 1; p < limit; ++p)
+        {
+            ResourcePoolSlot& s = res_slots_[p];
+            if (s.refcount == 0u || s.resource_va == 0u)
+            {
+                continue;
+            }
+            if (s.resource_va < end && s.resource_end > va)
+            {
+                active_image_slots_.erase(p);
+                s.image_handle = VK_NULL_HANDLE;
+                s.stale = true;
+                has_stale_slots_ = true;
+            }
+        }
+    }
+
+    void BindlessHeapSystem::scanHeapWritesLocked(HeapMirror& m)
+    {
+        const uint32_t dwords = m.increment / 4u;
+        const auto* guest = reinterpret_cast<const uint32_t*>(m.base_va);
+        auto& tracker = platform::WriteTracker::instance();
+        const auto mode = tracker.mode();
+        const bool immediate_watch = mode == platform::WriteTracking::uffd_wp ||
+                                     mode == platform::WriteTracking::write_watch ||
+                                     mode == platform::WriteTracking::guard_pages;
+        const bool use_watch = immediate_watch || (mode == platform::WriteTracking::soft_dirty && m.bytes >= (4ull << 20));
+        for (auto& ch : m.chunks)
+        {
+            const uint64_t chunk_addr = m.base_va + uint64_t(ch.first_slot) * m.increment;
+            const uint64_t chunk_bytes = uint64_t(ch.slot_count) * m.increment;
+            bool need_scan = false;
+            if (!ch.initialized)
+            {
+                ch.initialized = true;
+                need_scan = true;
+                if (use_watch)
+                {
+                    std::vector<platform::WriteRange> ranges{{chunk_addr, chunk_bytes}};
+                    std::vector<XmemRange> aliases;
+                    xmemPageAliases(chunk_addr, chunk_bytes, aliases);
+                    for (const XmemRange& a : aliases)
+                    {
+                        ranges.push_back({a.va, a.size});
+                    }
+                    ch.watch = tracker.watch(ranges);
+                }
+            }
+            else if (ch.watch != 0)
+            {
+                need_scan = tracker.takeWritten(ch.watch);
+            }
+            else
+            {
+                need_scan = std::memcmp(guest + size_t(ch.first_slot) * dwords,
+                                        m.shadow.data() + size_t(ch.first_slot) * dwords, chunk_bytes) != 0;
+            }
+            if (!need_scan)
+            {
+                continue;
+            }
+            const uint32_t end = ch.first_slot + ch.slot_count;
+            for (uint32_t s = ch.first_slot; s < end; ++s)
+            {
+                const uint32_t* src = guest + size_t(s) * dwords;
+                const uint32_t* sh = m.shadow.data() + size_t(s) * dwords;
+                if (std::memcmp(src, sh, m.increment) != 0)
+                {
+                    setDirtyBitLocked(m, s);
+                }
+            }
+        }
+    }
+
+    void BindlessHeapSystem::refreshStaleResourceSlotsLocked()
+    {
+        const uint64_t cur_gen = dev_.vk->importGeneration();
+        const bool imports_changed = (cur_gen != last_pool_import_gen_);
+        if (!has_stale_slots_ && !imports_changed)
+        {
+            return;
+        }
+        last_pool_import_gen_ = cur_gen;
+        has_stale_slots_ = false;
+        const uint32_t limit = std::min<uint32_t>(next_res_slot_, static_cast<uint32_t>(res_slots_.size()));
+        for (uint32_t p = 1; p < limit; ++p)
+        {
+            ResourcePoolSlot& s = res_slots_[p];
+            if (s.refcount == 0u)
+            {
+                continue;
+            }
+            if (s.stale || (imports_changed && s.key.kind == 1u))
+            {
+                populateResourceSlotLocked(p, s.key);
+            }
+        }
+    }
+
+    BindlessHeapSystem::SyncResult BindlessHeapSystem::syncResourceHeap(
+        uint64_t heap_base_va, uint64_t sync_token, bool has_storage_writes,
+        std::vector<std::pair<VkGuestImage*, bool>>& pending_images, std::vector<VkGuestImage*>& uav_images,
+        std::vector<std::function<void()>>& completions)
+    {
+        std::lock_guard lock(mutex_);
+        if (!ensureNullIndirLocked() || !ensureResourcePoolLocked())
+        {
+            return {};
+        }
+        SyncResult res{null_indir_buf_.address, null_indir_buf_.size, res_desc_buf_.address};
+        auto it = heaps_.find(heap_base_va);
+        if (it == heaps_.end() || it->second->is_sampler || it->second->indir_buf.buffer == VK_NULL_HANDLE)
+        {
+            return res;
+        }
+        HeapMirror& m = *it->second;
+        if (m.last_scanned_token != sync_token)
+        {
+            m.last_scanned_token = sync_token;
+            scanHeapWritesLocked(m);
+        }
+        refreshStaleResourceSlotsLocked();
+
+        if (m.dirty_word_lo < m.dirty_word_hi)
+        {
+            const uint32_t dwords = m.increment / 4u;
+            const auto* guest = reinterpret_cast<const uint32_t*>(m.base_va);
+            auto* indir = reinterpret_cast<uint32_t*>(m.indir_buf.mapped) + shader::bindless_layout::kIndirHeaderWords;
+            const uint32_t lo = m.dirty_word_lo;
+            const uint32_t hi = std::min<uint32_t>(m.dirty_word_hi, static_cast<uint32_t>(m.dirty_bits.size()));
+            m.dirty_word_lo = UINT32_MAX;
+            m.dirty_word_hi = 0u;
+            std::vector<uint32_t> retired;
+            for (uint32_t wi = lo; wi < hi; ++wi)
+            {
+                uint64_t word = m.dirty_bits[wi];
+                if (!word)
+                {
+                    continue;
+                }
+                m.dirty_bits[wi] = 0u;
+                while (word)
+                {
+                    const uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
+                    word &= word - 1u;
+                    const uint32_t s = wi * 64u + bit;
+                    if (s >= m.count)
+                    {
+                        break;
+                    }
+                    const uint32_t* src = guest + size_t(s) * dwords;
+                    uint32_t* sh = m.shadow.data() + size_t(s) * dwords;
+                    std::memcpy(sh, src, m.increment);
+                    const uint32_t old_pool = m.slot_pool[s];
+                    const uint32_t new_pool = acquireResourceSlotLocked(src);
+                    if (new_pool != old_pool)
+                    {
+                        releaseResourceSlotLocked(old_pool, retired);
+                        m.slot_pool[s] = new_pool;
+                        indir[s] = new_pool;
+                    }
+                }
+            }
+            if (!retired.empty())
+            {
+                completions.push_back([this, slots = std::move(retired)]() {
+                    std::lock_guard l(mutex_);
+                    res_free_.insert(res_free_.end(), slots.begin(), slots.end());
+                });
+            }
+        }
+
+        // Verify live images against VkImageCache (handles acquire() replacement without storing raw pointers) and
+        // collect any images needing upload/transition or UAV write marking.
+        if (!active_image_slots_.empty())
+        {
+            std::vector<uint32_t> image_slots(active_image_slots_.begin(), active_image_slots_.end());
+            std::unordered_set<VkGuestImage*> seen_pending;
+            std::unordered_set<VkGuestImage*> seen_uav;
+            for (uint32_t p : image_slots)
+            {
+                ResourcePoolSlot& s = res_slots_[p];
+                if (s.refcount == 0u)
+                {
+                    continue;
+                }
+                VkGuestImage* img = dev_.images->find(s.image_va, s.image_width, s.image_height);
+                if (!img || img->image != s.image_handle)
+                {
+                    if (!populateResourceSlotLocked(p, s.key))
+                    {
+                        continue;
+                    }
+                    img = dev_.images->find(s.image_va, s.image_width, s.image_height);
+                    if (!img)
+                    {
+                        continue;
+                    }
+                }
+                if (seen_pending.insert(img).second && dev_.images->needsPrepare(*img, !img->gpu_written))
+                {
+                    pending_images.emplace_back(img, !img->gpu_written);
+                }
+                if (has_storage_writes && s.allow_uav && seen_uav.insert(img).second)
+                {
+                    uav_images.push_back(img);
+                }
+            }
+            if (has_storage_writes)
+            {
+                for (uint32_t s_idx : m.uav_slots)
+                {
+                    const uint32_t p = s_idx < m.slot_pool.size() ? m.slot_pool[s_idx] : 0u;
+                    if (p == 0u || p >= res_slots_.size())
+                    {
+                        continue;
+                    }
+                    const ResourcePoolSlot& slot = res_slots_[p];
+                    if (slot.image_va == 0u)
+                    {
+                        continue;
+                    }
+                    if (VkGuestImage* img = dev_.images->find(slot.image_va, slot.image_width, slot.image_height))
+                    {
+                        if (seen_uav.insert(img).second)
+                        {
+                            uav_images.push_back(img);
+                        }
+                    }
+                }
+            }
+        }
+        res.indir_address = m.indir_buf.address;
+        res.indir_size = m.indir_buf.size;
+        return res;
+    }
+
+    BindlessHeapSystem::SyncResult BindlessHeapSystem::syncSamplerHeap(
+        uint64_t heap_base_va, uint64_t sync_token, std::vector<std::function<void()>>& completions)
+    {
+        std::lock_guard lock(mutex_);
+        if (!ensureNullIndirLocked() || !ensureSamplerPoolLocked())
+        {
+            return {};
+        }
+        SyncResult res{null_indir_buf_.address, null_indir_buf_.size, smp_desc_buf_.address};
+        auto it = heaps_.find(heap_base_va);
+        if (it == heaps_.end() || !it->second->is_sampler || it->second->indir_buf.buffer == VK_NULL_HANDLE)
+        {
+            return res;
+        }
+        HeapMirror& m = *it->second;
+        if (m.last_scanned_token != sync_token)
+        {
+            m.last_scanned_token = sync_token;
+            scanHeapWritesLocked(m);
+        }
+
+        if (m.dirty_word_lo < m.dirty_word_hi)
+        {
+            const uint32_t dwords = m.increment / 4u;
+            const auto* guest = reinterpret_cast<const uint32_t*>(m.base_va);
+            auto* indir = reinterpret_cast<uint32_t*>(m.indir_buf.mapped) + shader::bindless_layout::kIndirHeaderWords;
+            const uint32_t lo = m.dirty_word_lo;
+            const uint32_t hi = std::min<uint32_t>(m.dirty_word_hi, static_cast<uint32_t>(m.dirty_bits.size()));
+            m.dirty_word_lo = UINT32_MAX;
+            m.dirty_word_hi = 0u;
+            std::vector<uint32_t> retired;
+            for (uint32_t wi = lo; wi < hi; ++wi)
+            {
+                uint64_t word = m.dirty_bits[wi];
+                if (!word)
+                {
+                    continue;
+                }
+                m.dirty_bits[wi] = 0u;
+                while (word)
+                {
+                    const uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
+                    word &= word - 1u;
+                    const uint32_t s = wi * 64u + bit;
+                    if (s >= m.count)
+                    {
+                        break;
+                    }
+                    const uint32_t* src = guest + size_t(s) * dwords;
+                    uint32_t* sh = m.shadow.data() + size_t(s) * dwords;
+                    std::memcpy(sh, src, m.increment);
+                    const uint32_t old_pool = m.slot_pool[s];
+                    const uint32_t new_pool = acquireSamplerSlotLocked(src);
+                    if (new_pool != old_pool)
+                    {
+                        releaseSamplerSlotLocked(old_pool, retired);
+                        m.slot_pool[s] = new_pool;
+                        indir[s] = new_pool;
+                    }
+                }
+            }
+            if (!retired.empty())
+            {
+                completions.push_back([this, slots = std::move(retired)]() {
+                    std::lock_guard l(mutex_);
+                    smp_free_.insert(smp_free_.end(), slots.begin(), slots.end());
+                });
+            }
+        }
+        res.indir_address = m.indir_buf.address;
+        res.indir_size = m.indir_buf.size;
+        return res;
+    }
+} // namespace ame::xbox::d3d12

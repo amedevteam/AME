@@ -645,12 +645,20 @@ namespace
         uint32_t values = 0;
         CHECK(callWin64<uint32_t>(fn_info, cv, nullptr, nullptr, nullptr, &sub_keys, nullptr, nullptr, &values,
                                    nullptr, nullptr, nullptr, nullptr) == 0u);
-        CHECK(sub_keys == 1u && values == 11u);
+        CHECK(sub_keys == 2u && values == 11u);
 
         // Image File Execution Options exists, per-image subkeys do not (ntdll probes them at every launch).
         uint64_t ifeo = 0;
         CHECK(callWin64<uint32_t>(fn_open, cv, u"Image File Execution Options\\game.exe", uint32_t{0}, kKeyRead,
                                    &ifeo) == kErrorFileNotFound);
+        // GDK's inline XSystemGetDeviceType reads OEM\ConsoleMode (0x60 = Series S default).
+        uint64_t oem = 0;
+        CHECK(callWin64<uint32_t>(fn_open, cv, u"OEM", uint32_t{0}, kKeyRead, &oem) == 0u);
+        uint32_t console_mode = 0;
+        size = sizeof(console_mode);
+        CHECK(callWin64<uint32_t>(fn_query, oem, u"ConsoleMode", nullptr, &type, &console_mode, &size) == 0u);
+        CHECK(type == ame::nt::kRegDword && console_mode == 0x60u);
+        CHECK(callWin64<uint32_t>(fn_close, oem) == 0u);
         CHECK(callWin64<uint32_t>(fn_close, cv) == 0u);
 
         // Subkeys enumerate in case-insensitive order.

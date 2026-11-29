@@ -8,9 +8,11 @@
 #include "common/byte_writer.hpp"
 #include "platform/host_vm.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -18,6 +20,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace ame::xbox
 {
@@ -491,18 +494,32 @@ namespace ame::xbox
         struct AcpState
         {
             std::mutex mutex{};
+            std::condition_variable clock_cv{};
             std::vector<void*> context_arrays{};
             ShapeContexts contexts{};
             bool allocated{false};
             uint32_t connected_clients{0};
             std::shared_ptr<shape::XmaEngine> xma{};
             std::atomic<uint32_t> audio_frame{0};
-            std::atomic<bool> clock_running{false};
+            bool clock_running{false};
+            std::thread clock_thread{};
         };
 
         AcpState& acp()
         {
             static AcpState st{};
+            return st;
+        }
+
+        struct XapuClients
+        {
+            std::mutex mutex{};
+            std::vector<xapu::Client*> live{};
+        };
+
+        XapuClients& xapuClients()
+        {
+            static XapuClients st{};
             return st;
         }
 
@@ -516,20 +533,18 @@ namespace ame::xbox
 
         // The ACP audio frame: every 2.67 ms the XMA block decodes into the enabled contexts' output rings.
         // A host thread, since it never calls back into guest code.
-        uint64_t AME_WINABI audioClockMain(void* /*arg*/)
+        void audioClockMain()
         {
             auto& a = acp();
             auto next = std::chrono::steady_clock::now();
-            while (a.clock_running.load(std::memory_order_acquire))
+            std::unique_lock lock(a.mutex);
+            while (a.clock_running)
             {
-                std::shared_ptr<shape::XmaEngine> xma;
-                {
-                    std::lock_guard lock(a.mutex);
-                    xma = a.xma;
-                }
+                std::shared_ptr<shape::XmaEngine> xma = a.xma;
+                lock.unlock();
                 if (xma)
                 {
-                    std::lock_guard lock(xma->mutex());
+                    std::lock_guard xma_lock(xma->mutex());
                     xma->processFrame();
                 }
                 a.audio_frame.fetch_add(1, std::memory_order_release);
@@ -539,16 +554,17 @@ namespace ame::xbox
                 {
                     next = now; // fell far behind (a stalled host): resynchronise instead of bursting
                 }
-                std::this_thread::sleep_until(next);
+                lock.lock();
+                a.clock_cv.wait_until(lock, next, [&] { return !a.clock_running; });
             }
-            return 0;
         }
 
         void startAudioClockLocked(AcpState& a)
         {
-            if (!a.clock_running.exchange(true))
+            if (!a.clock_running)
             {
-                std::thread(entryFn<&audioClockMain>(), nullptr).detach();
+                a.clock_running = true;
+                a.clock_thread = std::thread(&audioClockMain);
             }
         }
 
@@ -1013,200 +1029,26 @@ namespace ame::xbox
             return kHrOk;
         }
 
-        constexpr Hresult kHrXapuQueueFull = makeError(kFacilityAcp, 0x1000);
-        constexpr Hresult kHrXapuPendingResults = makeError(kFacilityAcp, 0x1001);
-        constexpr Hresult kHrXapuInvalidCommand = makeError(kFacilityAcp, 0x1002);
-        constexpr Hresult kHrXapuInvalidStreamIndex = makeError(kFacilityAcp, 0x1003);
-        constexpr Hresult kHrXapuAlreadyActive = makeError(kFacilityAcp, 0x1005);
-
-        enum class XapuProcessType : uint32_t
-        {
-            none,
-            decodeOpus,
-            decode_convert_opus,
-            convert_pcm,
-        };
-
-        enum class XapuCommandType : uint32_t
-        {
-            none,
-            activate,
-            deactivate,
-            process,
-            notify,
-            reset,
-        };
-
-        constexpr uint32_t kXapuConnectEnableResultReadyEvent = 8;
-
-#pragma pack(push, 1)
-        // XApuConnectInputParameters
-        struct XapuConnectInput
-        {
-            XapuProcessType process_type;
-            uint32_t max_stream_count;
-            uint32_t max_queued_commands_per_stream;
-            uint32_t base_data_length;
-            uint32_t max_frame_count_per_output;
-            uint32_t options;
-        };
-        static_assert(sizeof(XapuConnectInput) == 24);
-
-        // XApuConnectOutputParameters
-        struct XapuConnectOutput
-        {
-            void* base_data;
-            void* result_ready_event;
-        };
-        static_assert(sizeof(XapuConnectOutput) == 16);
-
-        // XApuCommandId: every command starts with it and its result echoes it.
-        struct XapuCommandId
-        {
-            XapuCommandType type;
-            uint32_t stream_index;
-            uint32_t sequence;
-            uint32_t options;
-            void* context;
-        };
-        static_assert(sizeof(XapuCommandId) == 24);
-
-        // XApuDecodeConvertActivateCommand
-        struct XapuActivateCommand
-        {
-            XapuCommandId id;
-            uint32_t channel_count;
-            uint32_t initialize_data_length;
-            void* initialize_data;
-            float start_pitch;
-            uint32_t processing_buffer_length;
-            void* processing_buffer;
-        };
-        static_assert(sizeof(XapuActivateCommand) == 56);
-        static_assert(offsetof(XapuActivateCommand, processing_buffer) == 48);
-
-        // XApuDecodeConvertCommand
-        struct XapuDecodeConvertCommand
-        {
-            XapuCommandId id;
-            float pitch_ramp_rate;
-            float target_pitch;
-            uint32_t first_frame_index;
-            uint32_t frame_count;
-            uint32_t input_data_length;
-            void* input_data;
-            uint32_t max_output_data_length;
-            void* output_data;
-        };
-        static_assert(sizeof(XapuDecodeConvertCommand) == 64);
-        static_assert(offsetof(XapuDecodeConvertCommand, input_data) == 44);
-        static_assert(offsetof(XapuDecodeConvertCommand, output_data) == 56);
-
-        // XApuResult
-        struct XapuResult
-        {
-            XapuCommandId id;
-            uint32_t state;
-            uint64_t state_data;
-            uint64_t total_execution_time;
-            Hresult error_code;
-            uint32_t output_frame_count;
-            uint32_t output_data_length;
-            void* output_data;
-            float current_pitch;
-            uint32_t input_data_length;
-            void* input_data;
-        };
-        static_assert(sizeof(XapuResult) == 80);
-        static_assert(offsetof(XapuResult, error_code) == 44);
-        static_assert(offsetof(XapuResult, input_data) == 72);
-#pragma pack(pop)
-
-        // XApuConnectOptions / XApuCommandOptions
-        constexpr uint32_t kXapuConnectDeinterleavedOutput = 4;
-        constexpr Hresult kHrXapuBufferTooSmall = makeError(kFacilityAcp, 0x1006);
-        constexpr Hresult kHrXapuBadOpusPacket = makeError(kFacilityAcp, 0x1008);
-
-        struct XapuStream
-        {
-            bool active{false};
-            uint32_t queued{0}; // results not yet dequeued
-            std::unique_ptr<xapu::OpusStream> opus{};
-        };
-
-        struct XapuConnection
-        {
-            XapuConnectInput params{};
-            std::vector<uint8_t> memory{};
-            std::mutex mutex{};
-            std::vector<XapuStream> streams{};
-            std::deque<XapuResult> results{};
-            uint32_t total_commands{0};
-            uint32_t total_results{0};
-        };
-
-        // XApuProcessType::DecodeOpus: one packet to float frames, after dropping firstFrameIndex frames and keeping
-        // at most frameCount (0xFFFFFFFF: all).
-        void decodeOpus(xapu::OpusStream& opus, const XapuDecodeConvertCommand& cmd, bool deinterleave, XapuResult& r)
-        {
-            const uint32_t channels = opus.channels();
-            thread_local std::vector<float> pcm;
-            pcm.resize(size_t{xapu::kOpusMaxFramesPerPacket} * channels);
-            const int32_t n = cmd.input_data ? opus.decode({static_cast<const uint8_t*>(cmd.input_data), cmd.input_data_length}, pcm)
-                                             : -1;
-            if (n < 0)
-            {
-                r.error_code = kHrXapuBadOpusPacket;
-                return;
-            }
-            const uint32_t first = std::min<uint32_t>(cmd.first_frame_index, static_cast<uint32_t>(n));
-            const uint32_t count = std::min<uint32_t>(cmd.frame_count, static_cast<uint32_t>(n) - first);
-            const uint32_t bytes = count * channels * uint32_t{sizeof(float)};
-            if (bytes > cmd.max_output_data_length || (bytes && !cmd.output_data))
-            {
-                r.error_code = kHrXapuBufferTooSmall;
-                return;
-            }
-            auto* out = static_cast<float*>(cmd.output_data);
-            const float* __restrict src = pcm.data() + size_t{first} * channels;
-            if (channels == 2 && deinterleave)
-            {
-                float* __restrict left = out;
-                float* __restrict right = out + count;
-                for (uint32_t i = 0; i < count; ++i)
-                {
-                    left[i] = src[2 * i];
-                    right[i] = src[2 * i + 1];
-                }
-            }
-            else if (bytes)
-            {
-                std::memcpy(out, src, bytes);
-            }
-            r.output_frame_count = count;
-            r.output_data_length = bytes;
-        }
-
-        Hresult AME_WINABI hle_xapu_connect(const XapuConnectInput* input, XapuConnectOutput* output,
-                                            void** handle)
+        Hresult AME_WINABI hle_xapu_connect(const xapu::ConnectInput* input, xapu::ConnectOutput* output, void** handle)
         {
             if (!input || !output || !handle)
             {
                 return kHrInvalidArg;
             }
             *handle = nullptr;
-            XapuConnectInput params{};
+            xapu::ConnectInput params{};
             std::memcpy(&params, input, sizeof(params));
             // xapuconnectinputparameters.md: 1..500 streams, 1..16 queued commands per stream.
-            const bool bad_type = params.process_type == XapuProcessType::none ||
-                                  static_cast<uint32_t>(params.process_type) > static_cast<uint32_t>(XapuProcessType::convert_pcm);
+            const bool bad_type =
+                params.process_type == xapu::ProcessType::none ||
+                static_cast<uint32_t>(params.process_type) > static_cast<uint32_t>(xapu::ProcessType::convert_pcm);
             if (bad_type || params.max_stream_count < 1 || params.max_stream_count > 500 ||
                 params.max_queued_commands_per_stream < 1 || params.max_queued_commands_per_stream > 16 ||
                 params.base_data_length == 0)
             {
                 return kHrInvalidArg;
             }
-            if ((params.options & kXapuConnectEnableResultReadyEvent) != 0)
+            if ((params.options & xapu::kConnectEnableResultReadyEvent) != 0)
             {
                 AME_LOG_WARN("xbox", "XApuConnect: result-ready event requested but not implemented; returning none");
             }
@@ -1217,12 +1059,13 @@ namespace ame::xbox
                              params.max_queued_commands_per_stream, params.base_data_length,
                              params.max_frame_count_per_output, params.options);
             }
-            auto* c = new XapuConnection();
-            c->params = params;
-            c->memory.assign(params.base_data_length, 0);
-            c->streams.resize(params.max_stream_count);
+            auto* c = new xapu::Client(params);
+            {
+                std::lock_guard lock(xapuClients().mutex);
+                xapuClients().live.push_back(c);
+            }
             (void)copyStructOut(output, sizeof(*output),
-                                  XapuConnectOutput{.base_data = c->memory.data(), .result_ready_event = nullptr});
+                                xapu::ConnectOutput{.base_data = c->baseData(), .result_ready_event = nullptr});
             *handle = c;
             return kHrOk;
         }
@@ -1231,141 +1074,70 @@ namespace ame::xbox
         // XAPU_E_PENDING_RESULTS.
         Hresult AME_WINABI hle_xapu_disconnect(void* handle)
         {
-            auto* c = static_cast<XapuConnection*>(handle);
+            auto* c = static_cast<xapu::Client*>(handle);
             if (!c)
             {
                 return kHrInvalidArg;
             }
-            bool pending = false;
             {
-                std::lock_guard lock(c->mutex);
-                pending = !c->results.empty();
+                std::lock_guard lock(xapuClients().mutex);
+                std::erase(xapuClients().live, c);
             }
+            const bool pending = c->shutdown();
             delete c;
-            return pending ? kHrXapuPendingResults : kHrOk;
+            return pending ? xapu::kHrPendingResults : kHrOk;
         }
 
-        Hresult AME_WINABI hle_xapu_enqueue_command(void* handle, const XapuCommandId* command, uint32_t* total)
+        Hresult AME_WINABI hle_xapu_enqueue_command(void* handle, const xapu::CommandId* command, uint32_t* total)
         {
-            auto* c = static_cast<XapuConnection*>(handle);
+            auto* c = static_cast<xapu::Client*>(handle);
             if (!c || !command)
             {
                 return kHrInvalidArg;
             }
-            XapuCommandId id{};
-            std::memcpy(&id, command, sizeof(id));
-            if (id.type == XapuCommandType::none ||
-                static_cast<uint32_t>(id.type) > static_cast<uint32_t>(XapuCommandType::reset))
+            if (audioTrace())
             {
-                return kHrXapuInvalidCommand;
-            }
-            std::lock_guard lock(c->mutex);
-            if (id.stream_index >= c->streams.size())
-            {
-                return kHrXapuInvalidStreamIndex;
-            }
-            XapuStream& s = c->streams[id.stream_index];
-            if (s.queued >= c->params.max_queued_commands_per_stream)
-            {
-                return kHrXapuQueueFull;
-            }
-            XapuResult r{};
-            r.id = id;
-            r.error_code = kHrOk;
-            switch (id.type)
-            {
-            case XapuCommandType::activate: {
-                r.error_code = s.active ? kHrXapuAlreadyActive : kHrOk;
-                s.active = true;
-                if (c->params.process_type == XapuProcessType::decodeOpus && !s.opus)
+                xapu::CommandId id{};
+                std::memcpy(&id, command, sizeof(id));
+                if (id.type == xapu::CommandType::process)
                 {
-                    XapuActivateCommand cmd{};
+                    xapu::DecodeConvertCommand cmd{};
                     std::memcpy(&cmd, command, sizeof(cmd));
-                    s.opus = xapu::OpusStream::create(cmd.channel_count);
-                }
-                break;
-            }
-            case XapuCommandType::deactivate:
-                s.active = false;
-                s.opus.reset();
-                break;
-            case XapuCommandType::reset:
-                if (s.opus)
-                {
-                    s.opus->reset();
-                }
-                break;
-            case XapuCommandType::process: {
-                XapuDecodeConvertCommand cmd{};
-                std::memcpy(&cmd, command, sizeof(cmd));
-                if (audioTrace())
-                {
                     static std::atomic<uint32_t> traced{0};
                     if (const uint32_t n = traced.fetch_add(1); n < 16 || (n & (n - 1)) == 0)
                     {
-                        AME_LOG_INFO("audio", "XApu process #%u stream %u seq %u opt %#x frames %u+%u in %u out %u pitch %f: %s",
-                                     n, id.stream_index, id.sequence, id.options, cmd.first_frame_index, cmd.frame_count,
-                                     cmd.input_data_length, cmd.max_output_data_length, cmd.target_pitch,
-                                     cmd.input_data ? hexBytes(cmd.input_data, std::min(cmd.input_data_length, 32u)).c_str() : "-");
+                        AME_LOG_INFO("audio",
+                                     "XApu process #%u stream %u seq %u opt %#x frames %u+%u in %u out %u pitch %f: %s",
+                                     n, id.stream_index, id.sequence, id.options, cmd.first_frame_index,
+                                     cmd.frame_count, cmd.input_data_length, cmd.max_output_data_length,
+                                     cmd.target_pitch,
+                                     cmd.input_data ? hexBytes(cmd.input_data, std::min(cmd.input_data_length, 32u)).c_str()
+                                                    : "-");
                     }
                 }
-                r.output_data = cmd.output_data;
-                r.input_data = cmd.input_data;
-                r.input_data_length = cmd.input_data_length;
-                r.current_pitch = cmd.target_pitch;
-                // Without a decoder (no libopus in this build) the result carries no frames.
-                if (s.opus)
-                {
-                    decodeOpus(*s.opus, cmd, (c->params.options & kXapuConnectDeinterleavedOutput) != 0, r);
-                }
-                break;
             }
-            default: break;
-            }
-            c->results.push_back(r);
-            ++s.queued;
-            ++c->total_commands;
-            ++c->total_results;
-            if (total)
-            {
-                *total = c->total_commands;
-            }
-            return kHrOk;
+            return c->enqueueCommand(command, total);
         }
 
-        Hresult AME_WINABI hle_xapu_dequeue_result(void* handle, XapuResult* out)
+        Hresult AME_WINABI hle_xapu_dequeue_result(void* handle, xapu::Result* out)
         {
-            auto* c = static_cast<XapuConnection*>(handle);
+            auto* c = static_cast<xapu::Client*>(handle);
             if (!c || !out)
             {
                 return kHrInvalidArg;
             }
-            std::lock_guard lock(c->mutex);
-            if (c->results.empty())
-            {
-                return kHrXapuPendingResults;
-            }
-            const XapuResult r = c->results.front();
-            c->results.pop_front();
-            --c->streams[r.id.stream_index].queued;
-            std::memcpy(out, &r, sizeof(r));
-            return kHrOk;
+            return c->dequeueResult(out);
         }
 
         // Returns the results waiting to be dequeued; *total is every result produced this session.
         uint32_t AME_WINABI hle_xapu_get_result_count(void* handle, uint32_t* total)
         {
-            auto* c = static_cast<XapuConnection*>(handle);
+            auto* c = static_cast<xapu::Client*>(handle);
             if (!c)
             {
                 return 0;
             }
-            std::lock_guard lock(c->mutex);
-            if (total)
-            {
-                *total = c->total_results;
-            }
-            return static_cast<uint32_t>(c->results.size());
+            return c->resultCount(total);
         }
 
         constexpr Hresult kHrXdspPendingResults = makeError(kFacilityAcp, 0x10A1);
@@ -1602,5 +1374,31 @@ namespace ame::xbox
         reg.registerExport("chad.dll", "XDspActivate", entryAddr<&hle_xdsp_activate>());
         reg.registerExport("chad.dll", "XDspDeactivate", entryAddr<&hle_xdsp_deactivate>());
         reg.registerExport("chad.dll", "XDspSubmitCommand", entryAddr<&hle_xdsp_submit_command>());
+    }
+
+    void audioShutdown() noexcept
+    {
+        std::thread clock_thread;
+        {
+            auto& a = acp();
+            std::lock_guard lock(a.mutex);
+            a.clock_running = false;
+            a.clock_cv.notify_all();
+            clock_thread = std::move(a.clock_thread);
+        }
+        if (clock_thread.joinable())
+        {
+            clock_thread.join();
+        }
+        std::vector<xapu::Client*> live;
+        {
+            auto& xc = xapuClients();
+            std::lock_guard lock(xc.mutex);
+            live.swap(xc.live);
+        }
+        for (xapu::Client* c : live)
+        {
+            (void)c->shutdown();
+        }
     }
 } // namespace ame::xbox

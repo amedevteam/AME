@@ -264,18 +264,14 @@ namespace ame::xbox::d3d12
         }
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(dev, rb->buffer, &req);
-        constexpr VkMemoryPropertyFlags kMapped = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        auto type = vk.findMemoryType(req.memoryTypeBits, kMapped | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-        if (!type)
-        {
-            type = vk.findMemoryType(req.memoryTypeBits, kMapped);
-        }
-        VkMemoryAllocateInfo ai{};
-        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        ai.allocationSize = req.size;
-        ai.memoryTypeIndex = type.value_or(0);
-        if (!type || vkAllocateMemory(dev, &ai, nullptr, &rb->memory) != VK_SUCCESS ||
-            vkBindBufferMemory(dev, rb->buffer, rb->memory, 0) != VK_SUCCESS ||
+        VkMemoryAllocRequest alloc_req{};
+        alloc_req.requirements = req;
+        alloc_req.required_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        alloc_req.preferred_flags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        alloc_req.avoid_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        alloc_req.priority = memory_priority::kStaging;
+        rb->memory = vk.allocateMemory(alloc_req).memory;
+        if (rb->memory == VK_NULL_HANDLE || vkBindBufferMemory(dev, rb->buffer, rb->memory, 0) != VK_SUCCESS ||
             vkMapMemory(dev, rb->memory, 0, VK_WHOLE_SIZE, 0, &rb->mapped) != VK_SUCCESS)
         {
             return nullptr;

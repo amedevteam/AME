@@ -1118,14 +1118,56 @@ namespace ame::shader
         return nullptr;
     }
 
+    const ResourceBinding* ResourcePlan::bindlessResourceIndir() const noexcept
+    {
+        for (const auto& b : bindings)
+        {
+            if (b.is_bindless_resource_indir)
+            {
+                return &b;
+            }
+        }
+        return nullptr;
+    }
+
+    const ResourceBinding* ResourcePlan::bindlessSamplerIndir() const noexcept
+    {
+        for (const auto& b : bindings)
+        {
+            if (b.is_bindless_sampler_indir)
+            {
+                return &b;
+            }
+        }
+        return nullptr;
+    }
+
+    bool ResourcePlan::hasBindlessResources() const noexcept
+    {
+        return std::any_of(bindings.begin(), bindings.end(),
+                           [](const ResourceBinding& b) { return b.is_array && b.kind != ResourceKind::sampler; });
+    }
+
+    bool ResourcePlan::hasBindlessSamplers() const noexcept
+    {
+        return std::any_of(bindings.begin(), bindings.end(),
+                           [](const ResourceBinding& b) { return b.is_array && b.kind == ResourceKind::sampler; });
+    }
+
+    bool ResourcePlan::usesHeapTypedTable() const noexcept
+    {
+        return std::any_of(bindings.begin(), bindings.end(),
+                           [](const ResourceBinding& b) { return b.uses_heap_typed_table; });
+    }
+
     uint32_t ResourcePlan::typedTableEntries() const noexcept
     {
         uint32_t n = 0;
         for (const auto& b : bindings)
         {
-            if (b.typed_table_slot != UINT32_MAX)
+            if (b.typed_table_slot != UINT32_MAX && !b.is_array)
             {
-                n = std::max(n, b.typed_table_slot + (b.is_array ? typed_buffer_table_layout::kArrayEntries : 1u));
+                n = std::max(n, b.typed_table_slot + 1u);
             }
         }
         return n;
@@ -1137,6 +1179,7 @@ namespace ame::shader
         uint32_t slots = plan.typedTableEntries();
         uint32_t next_binding = 0;
         std::unordered_map<uint32_t, ResourceKind> lowered;
+        bool need_local_table = false;
         for (auto& b : plan.bindings)
         {
             next_binding = std::max(next_binding, b.binding + 1u);
@@ -1145,8 +1188,15 @@ namespace ame::shader
                 continue;
             }
             b.kind = b.kind == ResourceKind::storage_texel_buffer ? ResourceKind::ssbo_rw : ResourceKind::ssbo_ro;
-            b.typed_table_slot = slots;
-            slots += b.is_array ? typed_buffer_table_layout::kArrayEntries : 1u;
+            if (b.is_array)
+            {
+                b.uses_heap_typed_table = true;
+            }
+            else
+            {
+                b.typed_table_slot = slots++;
+                need_local_table = true;
+            }
             lowered.emplace(b.binding, b.kind);
         }
         if (lowered.empty())
@@ -1160,7 +1210,7 @@ namespace ame::shader
                 info.kind = it->second;
             }
         }
-        if (plan.typedBufferTable() != nullptr)
+        if (!need_local_table || plan.typedBufferTable() != nullptr)
         {
             return;
         }
@@ -2377,15 +2427,40 @@ namespace ame::shader
             {
                 if (b.runtime_stride)
                 {
-                    b.typed_table_slot = slots;
-                    slots += b.is_array ? typed_buffer_table_layout::kArrayEntries : 1u;
+                    if (b.is_array)
+                    {
+                        b.uses_heap_typed_table = true;
+                    }
+                    else
+                    {
+                        b.typed_table_slot = slots++;
+                    }
                 }
             }
-            ResourceBinding table{};
-            table.kind = ResourceKind::ssbo_ro;
-            table.is_typed_buffer_table = true;
-            table.debug_name = "typed_buffer_table";
-            add_binding(std::move(table));
+            if (slots > 0)
+            {
+                ResourceBinding table{};
+                table.kind = ResourceKind::ssbo_ro;
+                table.is_typed_buffer_table = true;
+                table.debug_name = "typed_buffer_table";
+                add_binding(std::move(table));
+            }
+        }
+        if (plan.hasBindlessResources())
+        {
+            ResourceBinding indir{};
+            indir.kind = ResourceKind::ssbo_ro;
+            indir.is_bindless_resource_indir = true;
+            indir.debug_name = "bindless_res_indir";
+            add_binding(std::move(indir));
+        }
+        if (plan.hasBindlessSamplers())
+        {
+            ResourceBinding indir{};
+            indir.kind = ResourceKind::ssbo_ro;
+            indir.is_bindless_sampler_indir = true;
+            indir.debug_name = "bindless_smp_indir";
+            add_binding(std::move(indir));
         }
         if (std::any_of(plan.inst_map.begin(), plan.inst_map.end(), [](const auto& e) {
                 return e.second.raw_address || e.second.loads_descriptor_words;

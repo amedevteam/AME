@@ -60,6 +60,8 @@ namespace ame::platform
         virtual HostHdrInfo hdrInfo() const = 0;
         // Thread-safe: whether the F12 debug overlay is toggled on.
         virtual bool debugOverlay() const noexcept { return false; }
+        // Thread-safe: returns true once per F10 screenshot request.
+        virtual bool takeScreenshotRequest() noexcept { return false; }
 
         // Vulkan instance extensions the surface needs (VK_KHR_surface + the platform one). Thread-safe.
         virtual std::vector<std::string> vulkanInstanceExtensions() const = 0;

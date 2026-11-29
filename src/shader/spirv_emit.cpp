@@ -404,11 +404,26 @@ namespace ame::shader
                     di.elem_ptr_type = typePtr(storage, di.elem_type);
                     const uint32_t var_ptr_type = b.is_array ? typePtr(storage, var_type) : di.elem_ptr_type;
                     pushInst(types_consts_, spv::OpVariable, {var_ptr_type, var_id, storage});
-                    pushInst(annotations_, spv::OpDecorate, {var_id, spv::DecorationDescriptorSet, 0u});
-                    pushInst(annotations_, spv::OpDecorate, {var_id, spv::DecorationBinding, b.binding});
+                    const uint32_t desc_set =
+                        b.is_array ? (b.kind == ResourceKind::sampler ? bindless_layout::kSamplerSet
+                                                                      : bindless_layout::kResourceSet)
+                                   : 0u;
+                    const uint32_t desc_binding = b.is_array ? bindless_layout::bindingForKind(b.kind) : b.binding;
+                    pushInst(annotations_, spv::OpDecorate, {var_id, spv::DecorationDescriptorSet, desc_set});
+                    pushInst(annotations_, spv::OpDecorate, {var_id, spv::DecorationBinding, desc_binding});
                     emitName(var_id, b.debug_name.empty() ? ("res_b" + std::to_string(b.binding)) : b.debug_name);
                     di.var = var_id;
                     descriptors_.emplace(b.binding, di);
+                }
+                if (heap_typed_table_var_ != 0u)
+                {
+                    pushInst(types_consts_, spv::OpVariable,
+                             {ty_ptr_sb_in_, heap_typed_table_var_, spv::StorageClassStorageBuffer});
+                    pushInst(annotations_, spv::OpDecorate,
+                             {heap_typed_table_var_, spv::DecorationDescriptorSet, bindless_layout::kResourceSet});
+                    pushInst(annotations_, spv::OpDecorate,
+                             {heap_typed_table_var_, spv::DecorationBinding, bindless_layout::kBindingTypedTable});
+                    emitName(heap_typed_table_var_, "heap_typed_table");
                 }
             }
 
@@ -444,9 +459,13 @@ namespace ame::shader
                     out_buf_var_ = binding_vars_.count(1u) ? binding_vars_[1u] : allocId();
                     push_const_var_ = allocId();
                 }
-                else if (!plan_.user_data.empty())
+                else if (!plan_.user_data.empty() || plan_.hasBindlessResources() || plan_.hasBindlessSamplers())
                 {
                     user_data_var_ = allocId();
+                }
+                if (plan_.usesHeapTypedTable())
+                {
+                    heap_typed_table_var_ = allocId();
                 }
                 local_id_var_ = allocId();
                 workgroup_id_var_ = allocId();
@@ -497,6 +516,10 @@ namespace ame::shader
                     for (const auto& b : plan_.bindings)
                     {
                         tmp.push_back(binding_vars_[b.binding]);
+                    }
+                    if (heap_typed_table_var_ != 0u)
+                    {
+                        tmp.push_back(heap_typed_table_var_);
                     }
                     if (plan_.oracle_abi)
                     {
@@ -3036,6 +3059,14 @@ namespace ame::shader
                 {
                     count = std::max<uint32_t>(count, u.dword + 1u);
                 }
+                for (const auto& b : plan_.bindings)
+                {
+                    if (b.is_array)
+                    {
+                        count = std::max<uint32_t>(count, static_cast<uint32_t>(b.user_data_dword) + 1u);
+                    }
+                }
+                count = std::max(count, 1u);
                 const uint32_t arr = allocId();
                 const uint32_t block = allocId();
                 pushInst(types_consts_, spv::OpTypeArray, {arr, ty_u32_, constU32(count)});
@@ -3170,8 +3201,20 @@ namespace ame::shader
                 uint32_t var{0};
                 uint32_t array_index{0}; // 0 = not a descriptor array
                 bool non_uniform{false};
+                bool uses_heap_typed_table{false};
                 uint32_t table_entry{0}; // typed buffer table entry of a runtime-stride binding (0 = none)
             };
+
+            uint32_t bindlessIndirVar(bool is_sampler) const
+            {
+                const auto* b = is_sampler ? plan_.bindlessSamplerIndir() : plan_.bindlessResourceIndir();
+                if (b == nullptr)
+                {
+                    return 0u;
+                }
+                const auto it = descriptors_.find(b->binding);
+                return it != descriptors_.end() ? it->second.var : 0u;
+            }
 
             void decorateNonUniform(uint32_t id)
             {
@@ -3179,14 +3222,18 @@ namespace ame::shader
                 pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationNonUniform});
             }
 
-            // Bindless element index: the elided descriptor fetch stored it in the descriptor's head SGPR. Indices past
-            // the bound window read its trailing null descriptor (kBindlessArrayElements).
-            uint32_t descriptorArrayIndex(uint8_t head_sgpr, bool non_uniform)
+            // Bindless interned pool slot: the elided descriptor fetch mapped guest heap slot -> pool slot via the
+            // per-heap indirection SSBO (0 = permanent null descriptor). Clamp against the pool's max index from the
+            // header so an uninitialized SGPR can never index past the descriptor buffer.
+            uint32_t descriptorArrayIndex(uint8_t head_sgpr, bool non_uniform, bool is_sampler)
             {
-                const uint32_t idx =
-                    (head_sgpr < num_sgprs_)
-                        ? emitGlsl2(GLSLstd450UMin, ty_u32_, emitLoad(ty_u32_, s_regs_[head_sgpr]), constU32(kBindlessArrayElements))
-                        : constU32(0u);
+                const uint32_t indir_var = bindlessIndirVar(is_sampler);
+                uint32_t idx = constU32(0u);
+                if (head_sgpr < num_sgprs_ && indir_var != 0u)
+                {
+                    const uint32_t max_slot = addressTableWord(indir_var, constU32(2u));
+                    idx = emitGlsl2(GLSLstd450UMin, ty_u32_, emitLoad(ty_u32_, s_regs_[head_sgpr]), max_slot);
+                }
                 if (non_uniform)
                 {
                     decorateNonUniform(idx);
@@ -3237,19 +3284,24 @@ namespace ame::shader
                 if (it->second.is_array && info != nullptr)
                 {
                     r.non_uniform = info->index_non_uniform;
-                    r.array_index = descriptorArrayIndex(ins.srsrc, r.non_uniform);
+                    const uint8_t head_sgpr =
+                        (ins.op == ir::OpKind::s_buffer_load || ins.op == ir::OpKind::s_load) ? ins.sbase : ins.srsrc;
+                    r.array_index = descriptorArrayIndex(head_sgpr, r.non_uniform, false);
                     if (r.non_uniform)
                     {
                         requireNonUniformCap(it->second.kind);
                     }
                 }
-                if (const auto* rb = plan_.findBinding(binding);
-                    rb != nullptr && rb->runtime_stride && rb->typed_table_slot != UINT32_MAX && plan_.typedBufferTable())
+                if (const auto* rb = plan_.findBinding(binding); rb != nullptr && rb->runtime_stride)
                 {
-                    r.table_entry = constU32(rb->typed_table_slot);
-                    if (r.array_index != 0u)
+                    if (rb->uses_heap_typed_table && heap_typed_table_var_ != 0u)
                     {
-                        r.table_entry = emitBinop(spv::OpIAdd, ty_u32_, r.table_entry, r.array_index);
+                        r.uses_heap_typed_table = true;
+                        r.table_entry = r.array_index != 0u ? r.array_index : constU32(0u);
+                    }
+                    else if (rb->typed_table_slot != UINT32_MAX && plan_.typedBufferTable())
+                    {
+                        r.table_entry = constU32(rb->typed_table_slot);
                     }
                 }
                 return r;
@@ -4190,7 +4242,9 @@ namespace ame::shader
                 uint32_t ptr = di.var;
                 if (di.is_array)
                 {
-                    const uint32_t idx = indexed ? descriptorArrayIndex(head_sgpr, non_uniform) : constU32(0u);
+                    const uint32_t idx =
+                        indexed ? descriptorArrayIndex(head_sgpr, non_uniform, di.kind == ResourceKind::sampler)
+                                : constU32(0u);
                     ptr = allocId();
                     pushInst(body_, spv::OpAccessChain, {di.elem_ptr_type, ptr, di.var, idx});
                     if (non_uniform)
@@ -4576,7 +4630,9 @@ namespace ame::shader
                 {
                     return emitMubufByteAddr(ins, stride_bytes);
                 }
-                const uint32_t table = descriptors_.at(plan_.typedBufferTable()->binding).var;
+                const uint32_t table = buf.uses_heap_typed_table
+                                           ? heap_typed_table_var_
+                                           : descriptors_.at(plan_.typedBufferTable()->binding).var;
                 const uint32_t vw1 = addressTableWord(
                     table, emitBinop(spv::OpIMul, ty_u32_, buf.table_entry, constU32(typed_buffer_table_layout::kEntryWords)));
                 const uint32_t stride = laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, vw1, constU32(16u)), 0x3FFFu);
@@ -5444,21 +5500,32 @@ namespace ame::shader
             {
                 const bool is_load = (ins.op == ir::OpKind::buffer_load_format);
                 const BufRef buf = resolveBuffer(ins, is_load ? 0u : 1u);
-                const auto* table_b = plan_.typedBufferTable();
-                if (buf.var == 0u || table_b == nullptr)
+                if (buf.var == 0u)
                 {
                     return failUnresolvedBuffer(ins, error);
                 }
-                const uint32_t table = descriptors_.at(table_b->binding).var;
-                // One branch per access: the table entry and the bounds are computed for every lane (an inactive
-                // lane's array index is replaced so its entry read stays inside the table), and only the memory
-                // access is guarded by EXEC and the bounds together.
                 const uint32_t active = emitLoad(ty_bool_, exec_var_);
-                uint32_t entry = constU32(rb.typed_table_slot);
-                if (buf.array_index != 0u)
+                uint32_t table = 0u;
+                uint32_t entry = 0u;
+                if (rb.uses_heap_typed_table)
                 {
-                    entry = emitBinop(spv::OpIAdd, ty_u32_, entry,
-                                       emitSelect(ty_u32_, active, buf.array_index, constU32(0u)));
+                    if (heap_typed_table_var_ == 0u)
+                    {
+                        return failUnresolvedBuffer(ins, error);
+                    }
+                    table = heap_typed_table_var_;
+                    entry = buf.array_index != 0u ? emitSelect(ty_u32_, active, buf.array_index, constU32(0u))
+                                                  : constU32(0u);
+                }
+                else
+                {
+                    const auto* table_b = plan_.typedBufferTable();
+                    if (table_b == nullptr)
+                    {
+                        return failUnresolvedBuffer(ins, error);
+                    }
+                    table = descriptors_.at(table_b->binding).var;
+                    entry = constU32(rb.typed_table_slot);
                 }
                 const uint32_t base = emitBinop(spv::OpIMul, ty_u32_, entry, constU32(typed_buffer_table_layout::kEntryWords));
                 auto table_word = [&](uint32_t k) {
@@ -5670,7 +5737,8 @@ namespace ame::shader
 
                 if (!ins.buf_fmt_static && !info->buf_word3_known)
                 {
-                    if (const auto* rb = plan_.findBinding(info->binding); rb != nullptr && rb->typed_table_slot != UINT32_MAX)
+                    if (const auto* rb = plan_.findBinding(info->binding);
+                        rb != nullptr && (rb->typed_table_slot != UINT32_MAX || rb->uses_heap_typed_table))
                     {
                         return emitBufferTypedRuntime(ins, *rb, read_channels, error);
                     }
@@ -5976,7 +6044,8 @@ namespace ame::shader
                     uint32_t img_ptr = di.var;
                     if (di.is_array)
                     {
-                        const uint32_t idx = info->indexed ? descriptorArrayIndex(ins.srsrc, non_uniform) : constU32(0u);
+                        const uint32_t idx =
+                            info->indexed ? descriptorArrayIndex(ins.srsrc, non_uniform, false) : constU32(0u);
                         img_ptr = allocId();
                         pushInst(body_, spv::OpAccessChain, {di.elem_ptr_type, img_ptr, di.var, idx});
                         if (non_uniform)
@@ -9251,22 +9320,48 @@ namespace ame::shader
                     const auto* info = plan_.findInst(ins.source_offset);
                     if (info != nullptr && info->is_descriptor_fetch)
                     {
-                        // Descriptor fetch from root table: elided because Vulkan binds descriptors directly. For a
-                        // bindless array the element index is parked in the descriptor head SGPR; root table
-                        // pointers read as 0, so the summed address is the byte offset inside the table.
+                        // Descriptor fetch from root table / heap: elided because Vulkan binds descriptors directly.
+                        // For a bindless array, translate the guest descriptor VA into the interned pool slot through
+                        // the bound heap's indirection SSBO (0 = permanent null descriptor).
                         if (info->indexed && ins.sdata < num_sgprs_)
                         {
-                            uint32_t byte_off = readU32(ins.src[0]);
-                            if (ins.src_count >= 2u && ins.src[1].type == ir::ValueRef::Kind::sgpr)
-                            {
-                                byte_off = emitBinop(spv::OpIAdd, ty_u32_, byte_off, readU32(ins.src[1]));
-                            }
                             const auto* b = plan_.findBinding(info->binding);
-                            const int64_t rel = static_cast<int64_t>(ins.simm) -
-                                                static_cast<int64_t>(b != nullptr ? b->table_offset_bytes : 0u);
-                            byte_off = emitBinop(spv::OpIAdd, ty_u32_, byte_off, constU32(static_cast<uint32_t>(rel)));
-                            emitStore(s_regs_[ins.sdata],
-                                       emitBinop(spv::OpShiftRightLogical, ty_u32_, byte_off, constU32(info->index_shift)));
+                            const bool is_sampler = b != nullptr && b->kind == ResourceKind::sampler;
+                            const uint32_t indir_var = bindlessIndirVar(is_sampler);
+                            if (b != nullptr && indir_var != 0u && user_data_var_ != 0u)
+                            {
+                                const uint32_t rel_byte_off =
+                                    emitBinop(spv::OpIAdd, ty_u32_, readU32(ins.src[0]), smemByteOffset(ins));
+                                const uint32_t ud_ptr = allocId();
+                                pushInst(body_, spv::OpAccessChain,
+                                         {ty_ptr_pc_u32_, ud_ptr, user_data_var_, constU32(0u),
+                                          constU32(static_cast<uint32_t>(b->user_data_dword))});
+                                const uint32_t table_va = emitLoad(ty_u32_, ud_ptr);
+                                const uint32_t heap_base = addressTableWord(indir_var, constU32(0u));
+                                const uint32_t heap_count = addressTableWord(indir_var, constU32(1u));
+                                const uint32_t guest_va = emitBinop(spv::OpIAdd, ty_u32_, table_va, rel_byte_off);
+                                const uint32_t heap_byte_off = emitBinop(spv::OpISub, ty_u32_, guest_va, heap_base);
+                                const uint32_t slot_shift = is_sampler ? bindless_layout::kSamplerSlotShift
+                                                                       : bindless_layout::kResourceSlotShift;
+                                const uint32_t slot =
+                                    emitBinop(spv::OpShiftRightLogical, ty_u32_, heap_byte_off, constU32(slot_shift));
+                                const uint32_t has_table =
+                                    emitBinop(spv::OpINotEqual, ty_bool_, table_va, constU32(0u));
+                                const uint32_t slot_ok = emitBinop(spv::OpULessThan, ty_bool_, slot, heap_count);
+                                const uint32_t in_bounds = emitBinop(spv::OpLogicalAnd, ty_bool_, has_table, slot_ok);
+                                const uint32_t word_idx = emitSelect(
+                                    ty_u32_, in_bounds,
+                                    emitBinop(spv::OpIAdd, ty_u32_, slot,
+                                              constU32(bindless_layout::kIndirHeaderWords)),
+                                    constU32(0u));
+                                const uint32_t raw_pool_slot = addressTableWord(indir_var, word_idx);
+                                const uint32_t pool_slot = emitSelect(ty_u32_, in_bounds, raw_pool_slot, constU32(0u));
+                                emitStore(s_regs_[ins.sdata], pool_slot);
+                            }
+                            else
+                            {
+                                emitStore(s_regs_[ins.sdata], constU32(0u));
+                            }
                         }
                         else if (info->loads_descriptor_words)
                         {
@@ -11469,6 +11564,7 @@ namespace ame::shader
             uint32_t out_buf_var_{0};
             uint32_t push_const_var_{0};
             uint32_t user_data_var_{0};
+            uint32_t heap_typed_table_var_{0};
             uint32_t local_id_var_{0};
             uint32_t workgroup_id_var_{0};
             std::unordered_map<uint32_t, uint32_t> binding_vars_{};

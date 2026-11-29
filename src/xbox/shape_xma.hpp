@@ -81,9 +81,17 @@ namespace ame::xbox::shape
     constexpr uint32_t kXmaUpdateOffsetWrite = 0x01000000;
 
     // SHAPE_XMA_ERROR_STATUS_*
+    constexpr uint32_t kXmaErrorWriteBufferInvalid = 1;
+    constexpr uint32_t kXmaErrorInsufficientWriteSpace = 2;
     constexpr uint32_t kXmaErrorReadBufferInvalid = 4;
+    constexpr uint32_t kXmaErrorFrameCrossesInvalidReadBuffer = 8;
+    constexpr uint32_t kXmaErrorFrameCrossesBothReadBuffers = 16;
+
+    // SHAPE_XMA_PARSER_ERROR_STATUS_*
+    constexpr uint32_t kXmaParserErrorBitstreamCorruption = 4;
 
     constexpr uint32_t kXmaMaxContexts = 512; // SHAPE_NUM_XMA_HW_CONTEXTS
+    constexpr uint32_t kXmaInfiniteLoopCount = 255;
     constexpr uint32_t kXmaSubframeSamples = 128;
     constexpr uint32_t kXmaOutputBlockBytes = 256;
     constexpr uint32_t kXmaInputBlockBytes = 2048;
@@ -104,7 +112,8 @@ namespace ame::xbox::shape
     static_assert(sizeof(XmaUpdateEntry) == 20);
 
     // Every enabled context decodes up to numSubframesToDecode subframes per audio frame into its output ring
-    // (16-bit samples, stereo interleaved) while it has room, consuming 2 KB packets from input buffer 0 then 1.
+    // (16-bit samples; stereo is interleaved L/R in memory per SHAPE SRC/XMA layout) while it has room,
+    // consuming 2 KB packets from input buffer 0 then 1 and honouring hardware loop points.
     // The caller holds mutex() around every call.
     class XmaEngine
     {
@@ -140,7 +149,7 @@ namespace ame::xbox::shape
 
       private:
         struct Voice;
-        bool pullPacket(XmaContext& c, Voice& v);
+        bool pullFrame(XmaContext& c, Voice& v);
         void process(uint32_t index);
 
         std::mutex mutex_{};

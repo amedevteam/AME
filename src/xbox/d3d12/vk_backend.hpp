@@ -123,6 +123,79 @@ namespace ame::xbox::d3d12
         uint64_t offset{0};
     };
 
+    // Memory residency priorities passed to VK_EXT_memory_priority and vkSetDeviceMemoryPriorityEXT so hot targets
+    // stay resident in VRAM while cold textures and transient staging buffers page out first.
+    namespace memory_priority
+    {
+        inline constexpr float kTarget = 1.0f;    // render targets, depth-stencil targets, present/swapchain images
+        inline constexpr float kCritical = 0.95f; // descriptor/data arenas, overlay resources, GPU markers
+        inline constexpr float kTable = 0.9f;     // guest address table
+        inline constexpr float kStorage = 0.75f;  // storage images (GPU-written UAV textures)
+        inline constexpr float kSampled = 0.5f;   // active sampled textures
+        inline constexpr float kCold = 0.15f;     // cold sampled textures (evictable / swappable)
+        inline constexpr float kStaging = 0.1f;   // detile staging, readback buffers, overflow allocations
+    } // namespace memory_priority
+
+    struct VkMemoryBudget
+    {
+        VkDeviceSize device_size{0};
+        VkDeviceSize device_budget{0};
+        VkDeviceSize device_usage{0};
+        VkDeviceSize host_size{0};
+        VkDeviceSize host_budget{0};
+        VkDeviceSize host_usage{0};
+    };
+
+    struct VkMemoryAllocRequest
+    {
+        VkMemoryRequirements requirements{};
+        VkMemoryPropertyFlags required_flags{0};
+        VkMemoryPropertyFlags preferred_flags{0};
+        // Avoid these flags on the primary candidate when a matching type without them exists.
+        VkMemoryPropertyFlags avoid_flags{0};
+        float priority{memory_priority::kSampled};
+        // When DEVICE_LOCAL is preferred (not required), spill to non-DEVICE_LOCAL host memory on budget pressure
+        // (for non-target priorities) or on VK_ERROR_OUT_OF_DEVICE_MEMORY.
+        bool allow_host_overflow{true};
+        const void* next{nullptr};
+    };
+
+    struct VkMemoryAllocation
+    {
+        VkDeviceMemory memory{VK_NULL_HANDLE};
+        uint32_t memory_type{0};
+        bool device_local{false};
+        bool overflowed{false};
+    };
+
+    // Host machine tier for shader compile admission defaults, classified from memory limit and logical CPU count.
+    enum class MachineTier : uint8_t
+    {
+        low,         // < 20 GiB or <= 4 threads (e.g. 4c / 16 GB)
+        standard,    // 20-47 GiB and >= 6 threads (e.g. 6-8c / 32 GB, or 24 GiB cgroup)
+        high,        // 48-79 GiB and >= 12 threads (e.g. 12c / 64 GB)
+        workstation, // >= 80 GiB and >= 16 threads (e.g. 16c / 96 GB)
+    };
+    const char* machineTierName(MachineTier tier) noexcept;
+    std::optional<MachineTier> parseMachineTier(std::string_view name) noexcept;
+    MachineTier classifyMachineTier(uint64_t memory_bytes, uint32_t hardware_threads) noexcept;
+
+    // Driver compile admission parameters (createShader), chosen from driver + host tier and env overrides.
+    struct CompilePolicy
+    {
+        MachineTier tier{MachineTier::standard};
+        uint64_t bytes_per_word{0};  // estimated compiler heap per SPIR-V word
+        uint64_t estimate_cap{0};    // upper bound of one compile's estimate
+        uint64_t budget{0};          // estimates admitted at once (one compile always runs)
+        uint64_t exclusive_bytes{0}; // single compiles >= this wait to run solo (0 = never exclusive)
+        uint32_t max_jobs{0};        // max concurrent gated compiles (0 = unlimited)
+        uint64_t max_words{0};       // larger modules are not compiled (0 = no limit)
+        uint64_t cache_min_words{0}; // smaller modules are compiled from SPIR-V every time (no binary cache)
+        uint64_t private_limit{0};   // resident private memory past which no further compile is admitted
+    };
+    CompilePolicy chooseCompilePolicy(bool nvidia, uint64_t memory_bytes, uint32_t hardware_threads,
+                                      std::optional<MachineTier> tier_override = std::nullopt) noexcept;
+
     class VkBackend
     {
       public:
@@ -198,6 +271,15 @@ namespace ame::xbox::d3d12
         bool depthClipControl() const noexcept { return depth_clip_; }
         float timestampPeriodNs() const noexcept { return timestamp_period_ns_; }
         const VkPhysicalDeviceMemoryProperties& memoryProperties() const noexcept { return mem_props_; }
+        bool memoryBudget() const noexcept { return memory_budget_; }
+        bool memoryPriority() const noexcept { return memory_priority_; }
+        bool pageableDeviceLocalMemory() const noexcept { return pageable_memory_; }
+        VkMemoryBudget queryMemoryBudget(bool refresh = false) const;
+        // Caps the reported device-local budget (nullopt restores the driver's budget); used by AME_VRAM_BUDGET_MIB
+        // and tests to exercise host-memory overflow without exhausting physical VRAM.
+        void setDeviceBudgetCap(std::optional<VkDeviceSize> bytes) noexcept;
+        uint64_t overflowAllocations() const noexcept { return overflow_allocs_.load(std::memory_order_relaxed); }
+        uint64_t overflowBytes() const noexcept { return overflow_bytes_.load(std::memory_order_relaxed); }
 
         // A queue for a D3D12 command list type. D3D12 queues get distinct VkQueues while the device has them,
         // so cross-queue fence waits cannot deadlock behind each other.
@@ -256,7 +338,13 @@ namespace ame::xbox::d3d12
         bool marksPassed(const std::vector<uint64_t>& marks) const;
 
         VkSemaphore createTimeline(uint64_t initial);
-        std::optional<uint32_t> findMemoryType(uint32_t bits, VkMemoryPropertyFlags flags) const;
+        std::optional<uint32_t> findMemoryType(uint32_t bits, VkMemoryPropertyFlags flags,
+                                               VkMemoryPropertyFlags avoid = 0) const;
+        // Allocates device memory with VK_EXT_memory_priority tagging, budget-aware placement, and automatic
+        // fallback to non-DEVICE_LOCAL host memory when VRAM is full.
+        VkMemoryAllocation allocateMemory(const VkMemoryAllocRequest& req);
+        // Updates a live allocation's residency priority when VK_EXT_pageable_device_local_memory is enabled.
+        void setMemoryPriority(VkDeviceMemory memory, float priority) const noexcept;
 
         // Both require queue.submit_mutex.
         VkCommandBuffer beginCommands(VkQueueState& queue);
@@ -298,6 +386,7 @@ namespace ame::xbox::d3d12
         PFN_vkCmdDrawMeshTasksEXT vkCmdDrawMeshTasksEXT{nullptr};
         PFN_vkCmdDrawMeshTasksIndirectEXT vkCmdDrawMeshTasksIndirectEXT{nullptr};
         PFN_vkCmdDrawMeshTasksIndirectCountEXT vkCmdDrawMeshTasksIndirectCountEXT{nullptr};
+        PFN_vkSetDeviceMemoryPriorityEXT vkSetDeviceMemoryPriorityEXT{nullptr};
 
       private:
         VkBackend() = default;
@@ -410,6 +499,16 @@ namespace ame::xbox::d3d12
         VkDeviceSize min_ssbo_alignment_{4};
         VkDescriptorSizes desc_sizes_{};
         VkPhysicalDeviceMemoryProperties mem_props_{};
+        bool memory_budget_{false};
+        bool memory_priority_{false};
+        bool pageable_memory_{false};
+        mutable std::mutex budget_mutex_{};
+        mutable VkMemoryBudget cached_budget_{};
+        mutable uint64_t budget_time_ns_{0};
+        mutable VkDeviceSize budget_delta_{0};
+        std::atomic<uint64_t> device_budget_cap_{~uint64_t{0}};
+        std::atomic<uint64_t> overflow_allocs_{0};
+        std::atomic<uint64_t> overflow_bytes_{0};
 
         std::vector<std::unique_ptr<VkQueueState>> queues_{};
         // AME_HANG_FILE=<path>: a line is appended when a queue's progress has not moved for AME_HANG_FILE_MS
@@ -480,20 +579,13 @@ namespace ame::xbox::d3d12
         VkImport table_{};                // the current address table (memory + buffer)
         VkDeviceSize table_size_{0};
 
-        // Driver compile admission (createShader), chosen per driver when the device is created.
-        struct CompileModel
-        {
-            uint64_t bytes_per_word{0};  // estimated compiler heap per SPIR-V word
-            uint64_t estimate_cap{0};    // upper bound of one compile's estimate
-            uint64_t budget{0};          // estimates admitted at once (one compile always runs)
-            uint64_t max_words{0};       // larger modules are not compiled (0 = no limit)
-            uint64_t cache_min_words{0}; // smaller modules are compiled from SPIR-V every time (no binary cache)
-        };
-        CompileModel compile_model_{};
-        uint64_t compile_private_limit_{0}; // resident private memory past which no further compile is admitted
+        // Driver compile admission (createShader), chosen per driver and host tier when the device is created.
+        CompilePolicy compile_policy_{};
         std::mutex compile_mutex_{};
         std::condition_variable compile_cv_{};
         uint64_t compile_bytes_in_flight_{0}; // estimated driver heap of the admitted large compiles
+        uint32_t compile_jobs_in_flight_{0};  // count of admitted gated compiles currently running
+        bool compile_exclusive_active_{false}; // an oversized compile is running solo
         VkResult compileShader(const VkShaderCreateInfoEXT& info, uint32_t dispatch_blocks, VkShaderEXT* out);
         // Live shader objects and their SPIR-V sizes, for mem_stats::category::vk_shaders.
         std::mutex shader_sizes_mutex_{};

@@ -124,6 +124,9 @@ namespace ame::nt
             {u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", u"DisplayVersion", kRegSz, u"24H2"},
             {u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", u"SystemRoot", kRegSz, u"C:\\Windows"},
             {u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options"},
+            // GDK's inline XSystemGetDeviceType reads HKLM\...\CurrentVersion\OEM\ConsoleMode:
+            // 0x60 = XboxScarlettLockhart (Series S, 6), 0x64 = XboxScarlettAnaconda (Series X, 7).
+            {u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\OEM", u"ConsoleMode", kRegDword, {}, 0x60u},
             {u"SOFTWARE\\Policies\\Microsoft"},
             {u"SYSTEM\\CurrentControlSet\\Control\\FileSystem", u"LongPathsEnabled", kRegDword, {}, 0},
             // GameOS ntdll!RtlpQueryNlsSystemCodePages falls back to CP_UTF8 when these are absent; seed the same.

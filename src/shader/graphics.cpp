@@ -1090,12 +1090,13 @@ namespace ame::shader
 
     bool remapLocations(std::vector<uint32_t>& spirv, std::span<const LocationRemap> remap, std::string* error)
     {
-        constexpr uint32_t kOpDecorate = 71;
-        constexpr uint32_t kDecLocation = 30;
-        if (spirv.size() < 5 || spirv[0] != 0x07230203u)
+        if (spirv.size() < 5 || spirv[0] != spv::MagicNumber)
         {
             return fail(error, "not a SPIR-V module");
         }
+        // Only rewrite OpVariable outputs: a vertex shader carries OpDecorate Location on both StorageClassInput
+        // (vertex attributes) and StorageClassOutput (stage varyings), and annotations precede variable declarations.
+        std::vector<uint32_t> output_vars;
         for (size_t i = 5; i < spirv.size();)
         {
             const uint32_t wc = spirv[i] >> 16;
@@ -1103,7 +1104,19 @@ namespace ame::shader
             {
                 return fail(error, "malformed SPIR-V instruction stream");
             }
-            if ((spirv[i] & 0xFFFFu) == kOpDecorate && wc == 4u && spirv[i + 2] == kDecLocation)
+            if ((spirv[i] & 0xFFFFu) == static_cast<uint32_t>(spv::OpVariable) && wc >= 4u &&
+                spirv[i + 3] == static_cast<uint32_t>(spv::StorageClassOutput))
+            {
+                output_vars.push_back(spirv[i + 2]);
+            }
+            i += wc;
+        }
+        for (size_t i = 5; i < spirv.size();)
+        {
+            const uint32_t wc = spirv[i] >> 16;
+            if ((spirv[i] & 0xFFFFu) == static_cast<uint32_t>(spv::OpDecorate) && wc == 4u &&
+                spirv[i + 2] == static_cast<uint32_t>(spv::DecorationLocation) &&
+                std::find(output_vars.begin(), output_vars.end(), spirv[i + 1]) != output_vars.end())
             {
                 for (const auto& r : remap)
                 {

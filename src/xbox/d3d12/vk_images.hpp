@@ -35,6 +35,15 @@ namespace ame::xbox::d3d12
         uint32_t resource_layout{0};
     };
 
+    // Residency role for shadow images: targets stay at top VRAM priority; sampled textures start medium and are
+    // demoted when cold (or overflowed to host memory when VRAM budget is tight).
+    enum class ImageRole : uint8_t
+    {
+        sampled = 0,
+        storage = 1,
+        target = 2,
+    };
+
     struct VkGuestImage
     {
         VkImageDesc desc{};
@@ -44,6 +53,10 @@ namespace ame::xbox::d3d12
         uint64_t memory_address{0}; // device address of `memory` (VkBackend::recordsImageAddresses only)
         VkImageAspectFlags aspects{VK_IMAGE_ASPECT_COLOR_BIT};
         VkImageUsageFlags usage{0};
+        ImageRole role{ImageRole::sampled};
+        float memory_priority{memory_priority::kSampled};
+        bool device_local{false};
+        uint64_t last_used_frame{0};
         bool layout_ready{false}; // in VK_IMAGE_LAYOUT_GENERAL, where every image stays
         bool loaded{false};       // guest memory copied in, or the GPU produced the contents
         bool gpu_written{false};  // rendered or stored to: the shadow is newer than guest memory
@@ -81,7 +94,7 @@ namespace ame::xbox::d3d12
 
         // The image at desc.va with the same extent and texel size, created when there is none (an existing image
         // that is too small or of another size class is replaced). Null when Vulkan cannot create it.
-        VkGuestImage* acquire(const VkImageDesc& desc);
+        VkGuestImage* acquire(const VkImageDesc& desc, ImageRole role = ImageRole::sampled);
         // An existing image at `va` (any format) whose level-0 extent is width x height; null when none.
         VkGuestImage* find(uint64_t va, uint32_t width, uint32_t height);
 
@@ -95,8 +108,9 @@ namespace ame::xbox::d3d12
         void prepare(VkCommandBuffer cb, VkGuestImage& img, bool load,
                      std::vector<std::function<void()>>* after_submission = nullptr);
         bool needsPrepare(VkGuestImage& img, bool load) noexcept;
-        // PresentX: fingerprinted images are compared with guest memory again on their next use.
-        void nextFrame() noexcept;
+        // PresentX: fingerprinted images are compared with guest memory again on their next use, and cold shadow
+        // images / idle device-local staging buffers are demoted or trimmed under VRAM pressure.
+        void nextFrame();
         // ExecuteCommandLists: watched images are checked again on their next use.
         void nextSubmission() noexcept { submission_.fetch_add(1, std::memory_order_relaxed); }
         // The other host addresses that show a guest range (xmem's physical page views), watched along with it.
@@ -144,10 +158,12 @@ namespace ame::xbox::d3d12
             VkDeviceMemory memory{VK_NULL_HANDLE};
             VkDeviceSize size{0};
             VkDeviceAddress address{0};
+            bool device_local{false};
         };
 
         void destroy(VkGuestImage& img) noexcept;
         void reapLocked();
+        void trimDeviceLocalStaging();
         // Marks a loaded, CPU-written image for upload when its guest memory changed since (once per frame).
         void checkGuestWrites(VkGuestImage& img) noexcept;
         // Watches the pages of an uploaded range, or fingerprints it when they cannot be watched (`watchable` false:

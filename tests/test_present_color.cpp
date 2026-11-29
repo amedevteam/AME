@@ -180,7 +180,7 @@ namespace
         const auto lin_to_hdr = d3d::makeColorConversion(enc(0x10000000), hdr10, kWhite, 1000.0f);
         CHECK(near(d3d::convertColor(lin_to_hdr, {0.01f, 0.01f, 0.01f})[1], d3d::linearToPq(0.01f), 1e-5f));
 
-        // SDR colours drawn on each swapchain (overlay, test pattern).
+        // SDR colours drawn on each swapchain (overlay).
         CHECK(nearRgb(d3d::encodeSdrColor(d3d::PresentTarget::sdr, {0.25f, 0.5f, 1.0f}, kWhite),
                        {0.25f, 0.5f, 1.0f}, 1e-5f));
         CHECK(near(d3d::encodeSdrColor(d3d::PresentTarget::hdr10, {1, 1, 1}, kWhite)[0], pq_white, 1e-4f));
@@ -664,13 +664,13 @@ namespace
         d3d::VkQueueState& q = vk->universalQueue();
         for (uint64_t f = 1; f <= 4; ++f)
         {
-            CHECK(presenter->present(&s, q, f, false, {.bottom_left = f == 2 ? "overlay text" : ""}));
+            CHECK(presenter->present(&s, q, {.bottom_left = f == 2 ? "overlay text" : ""}));
         }
         presenter->setHdr(std::nullopt);
         for (uint64_t f = 5; f <= 8; ++f)
         {
             s.color_space = f >= 7 ? d3d::kDxgiColorSpaceRgbFullG22P709 : d3d::kDxgiColorSpaceRgbFullG2084P2020;
-            CHECK(presenter->present(&s, q, f, f == 8, {.bottom_left = "overlay text"}));
+            CHECK(presenter->present(&s, q, {.bottom_left = "overlay text"}));
         }
         CHECK(presenter->target() == d3d::PresentTarget::sdr);
         std::printf("presenter: headless swapchain %s\n", d3d::presentTargetName(presenter->target()));

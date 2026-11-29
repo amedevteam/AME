@@ -363,12 +363,26 @@ namespace ame::dev
             }
 
             std::vector<VkDescriptorSetLayoutBinding> bindings;
+            bool has_bl_res = false;
+            bool has_bl_smp = false;
             for (const auto& b : t.bindings)
             {
+                if (b.is_array)
+                {
+                    if (b.kind == ame::shader::ResourceKind::sampler)
+                    {
+                        has_bl_smp = true;
+                    }
+                    else
+                    {
+                        has_bl_res = true;
+                    }
+                    continue;
+                }
                 VkDescriptorSetLayoutBinding lb{};
                 lb.binding = b.binding;
                 lb.descriptorType = d3d::vkDescriptorType(b.kind);
-                lb.descriptorCount = b.is_array ? ame::shader::kBindlessArrayDescriptors : 1;
+                lb.descriptorCount = 1u;
                 lb.stageFlags = t.layout_stages;
                 bindings.push_back(lb);
             }
@@ -379,6 +393,33 @@ namespace ame::dev
             dl.pBindings = bindings.data();
             VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
             vkCreateDescriptorSetLayout(vk->device(), &dl, nullptr, &set_layout);
+            std::vector<VkDescriptorSetLayout> set_layouts{set_layout};
+            VkDescriptorSetLayout res_layout = VK_NULL_HANDLE;
+            VkDescriptorSetLayout smp_layout = VK_NULL_HANDLE;
+            if (has_bl_res || has_bl_smp)
+            {
+                using namespace ame::shader::bindless_layout;
+                const uint32_t pool = kDefaultResourcePoolSlots;
+                const uint32_t tb = vk->shaderFeatures().texel_buffers ? pool : 1u;
+                const std::array<VkDescriptorSetLayoutBinding, 6> rb{{
+                    {kBindingSampledImage, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, pool, t.layout_stages, nullptr},
+                    {kBindingStorageImage, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, pool, t.layout_stages, nullptr},
+                    {kBindingStorageBuffer, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, pool, t.layout_stages, nullptr},
+                    {kBindingUniformTexelBuffer, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, tb, t.layout_stages, nullptr},
+                    {kBindingStorageTexelBuffer, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, tb, t.layout_stages, nullptr},
+                    {kBindingTypedTable, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, t.layout_stages, nullptr},
+                }};
+                dl.bindingCount = has_bl_res ? static_cast<uint32_t>(rb.size()) : 0u;
+                dl.pBindings = has_bl_res ? rb.data() : nullptr;
+                vkCreateDescriptorSetLayout(vk->device(), &dl, nullptr, &res_layout);
+                const VkDescriptorSetLayoutBinding sb{kBindingSampler, VK_DESCRIPTOR_TYPE_SAMPLER,
+                                                      kDefaultSamplerPoolSlots, t.layout_stages, nullptr};
+                dl.bindingCount = has_bl_smp ? 1u : 0u;
+                dl.pBindings = has_bl_smp ? &sb : nullptr;
+                vkCreateDescriptorSetLayout(vk->device(), &dl, nullptr, &smp_layout);
+                set_layouts.push_back(res_layout);
+                set_layouts.push_back(smp_layout);
+            }
 
             VkPushConstantRange pc{t.layout_stages, 0, t.push_bytes};
             VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg{};
@@ -394,8 +435,8 @@ namespace ame::dev
             si.codeSize = words.size() * sizeof(uint32_t);
             si.pCode = words.data();
             si.pName = "main";
-            si.setLayoutCount = 1;
-            si.pSetLayouts = &set_layout;
+            si.setLayoutCount = static_cast<uint32_t>(set_layouts.size());
+            si.pSetLayouts = set_layouts.data();
             si.pushConstantRangeCount = 1;
             si.pPushConstantRanges = &pc;
 
@@ -428,6 +469,8 @@ namespace ame::dev
             res.kept_kib = procStatusKib("VmRSS:") - rss0;
             res.ran = true;
             if (shader != VK_NULL_HANDLE) vk->vkDestroyShaderEXT(vk->device(), shader, nullptr);
+            if (smp_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(vk->device(), smp_layout, nullptr);
+            if (res_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(vk->device(), res_layout, nullptr);
             vkDestroyDescriptorSetLayout(vk->device(), set_layout, nullptr);
             return res;
         }

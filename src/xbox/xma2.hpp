@@ -61,6 +61,10 @@ namespace ame::xbox::xma2
         // Decodes one packet; every frame not discarded by skip_frame reaches `on_frame`. After an error the
         // decoder resynchronises on the next packet.
         Status decodePacket(std::span<const uint8_t, kPacketBytes> packet, const FrameCallback& on_frame);
+        // Decodes a single frame whose 15-bit length and body start at bit 0 of `frame_bits` (`bit_len` bits).
+        // Uses the decoder's overlap-add state without touching the packet carry buffer or skip_frame.
+        Status decodeSingleFrame(std::span<const uint8_t> frame_bits, uint32_t bit_len, bool& more_frames,
+                                 const FrameCallback& on_frame);
         // The 256-sample overlap tail of channel `c` left by the last frame (the end-of-stream flush, 9.1).
         const float* tail(uint32_t c) const;
         uint32_t channels() const;

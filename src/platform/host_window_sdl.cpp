@@ -57,10 +57,12 @@ namespace ame::platform
                 {
                     debug_overlay_.store(true, std::memory_order_relaxed);
                 }
+                updateCursorVisibility();
             }
 
             ~SdlWindow() override
             {
+                SDL_ShowCursor();
                 {
                     std::lock_guard lock(tasks_mutex_);
                     closed_ = true;
@@ -99,6 +101,7 @@ namespace ame::platform
                 if (SDL_SetWindowFullscreen(window_, fullscreen))
                 {
                     fullscreen_ = fullscreen;
+                    updateCursorVisibility();
                 }
                 else
                 {
@@ -138,6 +141,11 @@ namespace ame::platform
             bool debugOverlay() const noexcept override
             {
                 return debug_overlay_.load(std::memory_order_acquire);
+            }
+
+            bool takeScreenshotRequest() noexcept override
+            {
+                return screenshot_requested_.exchange(false, std::memory_order_acq_rel);
             }
 
             std::vector<std::string> vulkanInstanceExtensions() const override
@@ -232,7 +240,13 @@ namespace ame::platform
                 case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                     quit_.store(true, std::memory_order_release);
                     return;
+                case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                    focused_ = true;
+                    updateCursorVisibility();
+                    return;
                 case SDL_EVENT_WINDOW_FOCUS_LOST:
+                    focused_ = false;
+                    updateCursorVisibility();
                     translator_.onFocusLost();
                     return;
                 case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -245,7 +259,31 @@ namespace ame::platform
                 case SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
                     updateHdr();
                     return;
+                case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+                    fullscreen_ = true;
+                    updateCursorVisibility();
+                    return;
+                case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+                    fullscreen_ = false;
+                    updateCursorVisibility();
+                    return;
                 case SDL_EVENT_KEY_DOWN:
+                    if (event.key.scancode == SDL_SCANCODE_F10)
+                    {
+                        if (!event.key.repeat)
+                        {
+                            screenshot_requested_.store(true, std::memory_order_release);
+                        }
+                        return;
+                    }
+                    if (event.key.scancode == SDL_SCANCODE_F11)
+                    {
+                        if (!event.key.repeat)
+                        {
+                            setFullscreen(!fullscreen_);
+                        }
+                        return;
+                    }
                     if (event.key.scancode == SDL_SCANCODE_F12)
                     {
                         if (!event.key.repeat)
@@ -256,15 +294,16 @@ namespace ame::platform
                         }
                         return;
                     }
-                    if (!event.key.repeat && (event.key.scancode == SDL_SCANCODE_F11 ||
-                                              (event.key.scancode == SDL_SCANCODE_RETURN &&
-                                               (event.key.mod & SDL_KMOD_ALT) != 0)))
+                    if (!event.key.repeat && event.key.scancode == SDL_SCANCODE_RETURN &&
+                        (event.key.mod & SDL_KMOD_ALT) != 0)
                     {
                         setFullscreen(!fullscreen_);
+                        return;
                     }
                     break;
                 case SDL_EVENT_KEY_UP:
-                    if (event.key.scancode == SDL_SCANCODE_F12)
+                    if (event.key.scancode == SDL_SCANCODE_F10 || event.key.scancode == SDL_SCANCODE_F11 ||
+                        event.key.scancode == SDL_SCANCODE_F12)
                     {
                         return;
                     }
@@ -437,13 +476,27 @@ namespace ame::platform
                 tasks_cv_.notify_all();
             }
 
+            void updateCursorVisibility()
+            {
+                if (fullscreen_ && focused_)
+                {
+                    SDL_HideCursor();
+                }
+                else
+                {
+                    SDL_ShowCursor();
+                }
+            }
+
             SDL_Window* window_;
             InputHub& hub_;
             SdlInputTranslator translator_;
             std::thread::id ui_thread_;
             bool fullscreen_;
+            bool focused_{true};
             std::atomic<bool> quit_{false};
             std::atomic<bool> debug_overlay_{false};
+            std::atomic<bool> screenshot_requested_{false};
             std::vector<std::string> vulkan_extensions_{};
             std::unordered_map<SDL_JoystickID, OpenPad> pads_{};
 

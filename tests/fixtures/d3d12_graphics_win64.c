@@ -52,12 +52,17 @@ typedef struct
     // Second draw: VS_ImGui_BANK_ONLY, which reads root data (see the header comment).
     const void* root_vs;
     uint64_t root_vs_size;
+    const void* a8_ps;
+    uint64_t a8_ps_size;
     uint32_t dev_create_cbv, heap_gpu_start, res_gpu_va;
     uint32_t list_set_heaps, list_set_root_table, list_set_root_srv, list_set_root_constant;
+    uint32_t list_blend_factor;
     // out
     uint32_t left_pixel, right_pixel, root_pixel;
     uint32_t left_mismatches, right_mismatches, root_mismatches;
     uint32_t rect_pixel, rect_mismatches;
+    uint32_t a8_tl, a8_tr, a8_br, a8_bl;
+    uint32_t a8_mismatches;
 } fixture_context;
 
 __declspec(dllimport) HRESULT D3D12XboxCreateDevice(void* adapter, const void* params, const GUID* riid, void** out);
@@ -204,6 +209,30 @@ typedef struct
 
 typedef struct
 {
+    uint32_t root_type, pad0;
+    void* root_signature;
+    uint32_t vs_type, pad1;
+    const void* vs;
+    uint64_t vs_size;
+    uint32_t ps_type, pad2;
+    const void* ps;
+    uint64_t ps_size;
+    uint32_t blend_type;
+    uint32_t blend[82]; // D3D12_BLEND_DESC
+    uint32_t pad_blend;
+    uint32_t raster_type;
+    uint32_t raster[11]; // D3D12_RASTERIZER_DESC
+    uint32_t ds_type;
+    uint32_t ds[14]; // D3D12_DEPTH_STENCIL_DESC1
+    uint32_t pad3;
+    uint32_t rt_type;
+    uint32_t rt[9]; // D3D12_RT_FORMAT_ARRAY
+    uint32_t topology_type, topology;
+    uint32_t sample_type, sample_count, sample_quality, pad4;
+} pso_stream_blend;
+
+typedef struct
+{
     uint64_t size;
     const void* stream;
 } stream_desc;
@@ -243,6 +272,7 @@ typedef void (*set_heaps_fn)(void*, uint32_t, void* const*);
 typedef void (*set_table_fn)(void*, uint32_t, handle);
 typedef void (*set_va_fn)(void*, uint32_t, uint64_t);
 typedef void (*set_constant_fn)(void*, uint32_t, uint32_t, uint32_t);
+typedef void (*blend_factor_fn)(void*, const float*);
 
 static void* make_upload(fixture_context* ctx, void* dev, uint64_t bytes, uint32_t** mapped)
 {
@@ -290,13 +320,15 @@ uint64_t main_entry(fixture_context* ctx, uint64_t unused1, uint64_t unused2, ui
         return 0xBAD0E002u;
     }
 
-    heap_desc hd = {2, 1, 0, 0}; // RTV, not shader visible
+    heap_desc hd = {2, 2, 0, 0}; // RTV, not shader visible
     void* rtv_heap = 0;
     if (((create3_fn)FN(dev, ctx->dev_create_heap))(dev, &hd, &ctx->iid_heap, &rtv_heap) < 0)
     {
         return 0xBAD0E003u;
     }
+    const uint32_t rtv_inc = ((increment_fn)FN(dev, ctx->dev_increment))(dev, 2);
     const handle rtv = ((heap_start_fn)FN(rtv_heap, ctx->heap_cpu_start))(rtv_heap);
+    const handle a8_rtv = {rtv.ptr + rtv_inc};
 
     const versioned_rs_desc rsd = {2, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     void* blob = 0;
@@ -481,6 +513,105 @@ uint64_t main_entry(fixture_context* ctx, uint64_t unused1, uint64_t unused2, ui
     const copy_location src = {target, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     const copy_location dst = {readback, 1, 0, 0, 28, w, h, 1, row_pitch, 0};
     ((copy_texture_fn)FN(list, ctx->list_copy_texture))(list, &dst, 0, 0, 0, &src, 0);
+
+    // A8_UNORM target: full clear (color[3] = 1.0 -> 255), rect clear right half (color[3] = 0.5 -> 128),
+    // blend bottom half with D3D12_BLEND_BLEND_FACTOR (blend_factor[3] = 0.75 -> BL 191, BR 96), then blend
+    // bottom-left with D3D12_BLEND_DEST_ALPHA (dst * dst -> 143).
+    const uint32_t a8_row_pitch = 256;
+    resource_desc a8_td = {3, 0, 0, w, h, 1, 1, 65, 1, 0, 0, 1}; // 2D, A8_UNORM, ALLOW_RENDER_TARGET
+    resource_desc a8_bd = {1, 0, 0, (uint64_t)a8_row_pitch * h, 1, 1, 1, 0, 1, 0, 1, 0};
+    void* a8_target = 0;
+    void* a8_readback = 0;
+    if (((create_committed_fn)FN(dev, ctx->dev_create_committed))(dev, &default_heap, 0, &a8_td, 4, 0,
+                                                                  &ctx->iid_resource, &a8_target) < 0 ||
+        ((create_committed_fn)FN(dev, ctx->dev_create_committed))(dev, &readback_heap, 0, &a8_bd, 0, 0,
+                                                                  &ctx->iid_resource, &a8_readback) < 0)
+    {
+        return 0xBAD0E015u;
+    }
+    uint8_t* a8_pixels = 0;
+    ((map_fn)FN(a8_readback, ctx->res_map))(a8_readback, 0, 0, (void**)&a8_pixels);
+    if (!a8_pixels)
+    {
+        return 0xBAD0E016u;
+    }
+    memset(a8_pixels, 0x5Au, (size_t)a8_row_pitch * h);
+    ((create_rtv_fn)FN(dev, ctx->dev_create_rtv))(dev, a8_target, 0, a8_rtv);
+
+    pso_stream_blend a8_ps;
+    memset(&a8_ps, 0, sizeof(a8_ps));
+    a8_ps.root_type = 0;
+    a8_ps.root_signature = rs;
+    a8_ps.vs_type = 1;
+    a8_ps.vs = ctx->vs;
+    a8_ps.vs_size = ctx->vs_size;
+    a8_ps.ps_type = 2;
+    a8_ps.ps = ctx->a8_ps;
+    a8_ps.ps_size = ctx->a8_ps_size;
+    a8_ps.blend_type = 8; // D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND
+    a8_ps.blend[2] = 1;   // BlendEnable
+    a8_ps.blend[4] = 1;   // SrcBlend = ZERO
+    a8_ps.blend[5] = 2;   // DestBlend = ONE
+    a8_ps.blend[6] = 1;   // BlendOp = ADD
+    a8_ps.blend[7] = 1;   // SrcBlendAlpha = ZERO
+    a8_ps.blend[8] = 14;  // DestBlendAlpha = BLEND_FACTOR
+    a8_ps.blend[9] = 1;   // BlendOpAlpha = ADD
+    a8_ps.blend[11] = 0xFu; // RenderTargetWriteMask
+    a8_ps.raster_type = 10;
+    a8_ps.raster[0] = 3;
+    a8_ps.raster[1] = 1;
+    a8_ps.raster[6] = 1;
+    a8_ps.ds_type = 21;
+    a8_ps.ds[1] = 0;
+    a8_ps.ds[2] = 8;
+    a8_ps.rt_type = 15;
+    a8_ps.rt[0] = 65; // DXGI_FORMAT_A8_UNORM
+    a8_ps.rt[8] = 1;
+    a8_ps.topology_type = 14;
+    a8_ps.topology = 3;
+    a8_ps.sample_type = 17;
+    a8_ps.sample_count = 1;
+    const stream_desc a8_sd = {sizeof(a8_ps), &a8_ps};
+    void* a8_factor_pso = 0;
+    if (((create3_fn)FN(dev, ctx->dev_create_pipeline_state))(dev, &a8_sd, &ctx->iid_pso, &a8_factor_pso) < 0 ||
+        !a8_factor_pso)
+    {
+        return 0xBAD0E017u;
+    }
+    a8_ps.blend[8] = 7; // DestBlendAlpha = DEST_ALPHA
+    void* a8_dst_pso = 0;
+    if (((create3_fn)FN(dev, ctx->dev_create_pipeline_state))(dev, &a8_sd, &ctx->iid_pso, &a8_dst_pso) < 0 ||
+        !a8_dst_pso)
+    {
+        return 0xBAD0E018u;
+    }
+
+    const float a8_one[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const float a8_half[4] = {0.0f, 0.0f, 0.0f, 0.5f};
+    const float a8_bf[4] = {0.0f, 0.0f, 0.0f, 0.75f};
+    const rect right_half = {(int32_t)(w / 2), 0, (int32_t)w, (int32_t)h};
+    const rect bottom_half = {0, (int32_t)(h / 2), (int32_t)w, (int32_t)h};
+    const rect bottom_left = {0, (int32_t)(h / 2), (int32_t)(w / 2), (int32_t)h};
+    ((clear_rtv_fn)FN(list, ctx->list_clear_rtv))(list, a8_rtv, a8_one, 0, 0);
+    ((clear_rtv_fn)FN(list, ctx->list_clear_rtv))(list, a8_rtv, a8_half, 1, &right_half);
+    ((set_rts_fn)FN(list, ctx->list_set_rts))(list, 1, &a8_rtv, 0, 0);
+    ((viewports_fn)FN(list, ctx->list_viewports))(list, 1, &vp);
+    ((topology_fn)FN(list, ctx->list_topology))(list, 4); // TRIANGLELIST
+    ((set_obj_fn)FN(list, ctx->list_set_root_sig))(list, rs);
+    ((blend_factor_fn)FN(list, ctx->list_blend_factor))(list, a8_bf);
+    ((scissors_fn)FN(list, ctx->list_scissors))(list, 1, &bottom_half);
+    ((set_obj_fn)FN(list, ctx->list_set_pso))(list, a8_factor_pso);
+    ((draw_fn)FN(list, ctx->list_draw))(list, 3, 1, 0, 0);
+    ((scissors_fn)FN(list, ctx->list_scissors))(list, 1, &bottom_left);
+    ((set_obj_fn)FN(list, ctx->list_set_pso))(list, a8_dst_pso);
+    ((draw_fn)FN(list, ctx->list_draw))(list, 3, 1, 0, 0);
+
+    const barrier a8_to_copy = {0, 0, a8_target, {0, 0}};
+    ((barrier_fn)FN(list, ctx->list_barrier))(list, 1, &a8_to_copy);
+    const copy_location a8_src = {a8_target, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const copy_location a8_dst = {a8_readback, 1, 0, 0, 65, w, h, 1, a8_row_pitch, 0};
+    ((copy_texture_fn)FN(list, ctx->list_copy_texture))(list, &a8_dst, 0, 0, 0, &a8_src, 0);
+
     if (((void_hr_fn)FN(list, ctx->list_close))(list) < 0)
     {
         return 0xBAD0E008u;
@@ -528,7 +659,27 @@ uint64_t main_entry(fixture_context* ctx, uint64_t unused1, uint64_t unused2, ui
         }
     }
 
-    void* objects[] = {rect_pso, fence, readback, target, cb_res, vb_res, view_heap, root_pso, root_rs, pso, rs, rtv_heap, list, alloc, queue, dev};
+    ctx->a8_tl = a8_pixels[0];
+    ctx->a8_tr = a8_pixels[w - 1];
+    ctx->a8_bl = a8_pixels[(h - 1) * a8_row_pitch];
+    ctx->a8_br = a8_pixels[(h - 1) * a8_row_pitch + w - 1];
+    for (uint32_t y = 0; y < h; ++y)
+    {
+        for (uint32_t x = 0; x < w; ++x)
+        {
+            const uint32_t v = a8_pixels[y * a8_row_pitch + x];
+            const uint32_t want = (y < h / 2) ? (x < w / 2 ? ctx->a8_tl : ctx->a8_tr)
+                                              : (x < w / 2 ? ctx->a8_bl : ctx->a8_br);
+            if (v != want)
+            {
+                ++ctx->a8_mismatches;
+            }
+        }
+    }
+
+    void* objects[] = {a8_dst_pso, a8_factor_pso, a8_readback, a8_target, rect_pso, fence, readback, target, cb_res,
+                       vb_res,     view_heap,     root_pso,    root_rs,   pso,      rs,    rtv_heap, list,   alloc,
+                       queue,      dev};
     for (size_t i = 0; i < sizeof(objects) / sizeof(objects[0]); ++i)
     {
         ((release_fn)FN(objects[i], ctx->unknown_release))(objects[i]);
