@@ -2,6 +2,82 @@
 
 This contains LLM generated summaries of changes made in recent revisions. Might be inaccurate.
 
+## 11/29/2026-B
+
+### Memory waits / queues
+
+- Resolve `Wait32BitValueX`/`Wait64BitValueX` in three tiers: pass when the guest word already compares, chain onto an already-submitted producer's Vulkan timeline semaphore, or park only that D3D12 queue's post-wait work on the CPU. Nothing blocked ever enters a shared `VkQueue`.
+- Give each D3D12 queue a dedicated executor thread for parked continuations and each `VkQueueState` its own completion FIFO, and wake the waiter when a producer submits. Add an absolute hold timeout on top of the idle timeout.
+- Track pending writes per address as a short queue with byte width and CPU/GPU origin. Same-queue waits honor stream order, and cross-queue waits pick the earliest passing producer submission under the wait mask.
+- Make `ID3D12Fence::Signal` write the guest value unconditionally while keeping the internal timeline strictly increasing, with a non-monotonic fallback and waiter notification. `CommandQueue::Wait` parks when the signal is not submitted yet, and `Fence::Release` no longer blocks.
+- Cover CPU-parked work in queue retirement with virtual-queue marks. Retired objects are destroyed when marks pass instead of calling `vkDeviceWaitIdle` in `Release`. Add `discardCommands`/`anyRecording`, and mark the device lost when a submit fails.
+
+### Command lists
+
+- Serialize recording with a per-list mutex and support execute-before-close: `KickoffX` and `Close` flush an open list's unreleased slice to its attached queue.
+- Implement `D3D12XBOX_COMMAND_LIST_RESET_FLAG_MINIMAL_STATE`, persisting per-queue execution state across lists with intrusive ref-counted D3D12 objects.
+- Add `ClearState`, `ClearUnorderedAccessViewUint`/`Float`, `ResourceBarrierX` action zeroing, root-parameter index bounds and a `DriverHintX` stub.
+- Reference query heaps while recording so they survive CPU parking, and track which slots had `EndQuery` so only written slots are resolved.
+- Treat zero-size vertex buffer views as null, validate indirect command signatures, account for a non-zero copy source box origin, and make placed-footprint and row-pitch checks format-aware.
+- Implement compute root-parameter spill (`CommitParameterSpill`) through per-submission GPU-visible spill chunks, and stop reading GPU-written count buffers on the CPU.
+
+### D3D12 resources / heaps
+
+- Allocate D3D guest memory with console-matching XMem attributes (object/memory type, 2 MiB pages for large resource and shader-visible allocations, 64 KiB otherwise).
+- Reserve a 256-byte-aligned sampler border-color table after each sampler heap and expose `GetSamplerBorderColorTableX`.
+- Encode ray-tracing acceleration-structure SRVs, validate `GetResourceAllocationInfo` inputs and return `{0, 0}` on failure.
+- Build image descriptions from an explicit `ResourceDesc`, and add known-texture/GPU-mapping queries, merged live-buffer sub-ranges and a memory generation counter.
+- Defer destruction of shaders, query pools and semaphores instead of blocking in `Release`.
+
+### Descriptors / bindless
+
+- Support custom sampler border colors (`VK_EXT_custom_border_color`): per-heap border tables, an 8-word sampler cache key and border-color copying in `CopyDescriptors*`.
+- Validate RDNA2 V#/T#/sampler invariants and guest mapping coverage before importing. Poisoned slots become null or stale instead of bogus imports, and recover when guest memory is remapped.
+- Exclude live buffer sub-ranges (title scratch tails) from shader-visible heap scanning and write tracking, release slots inside newly excluded ranges, and bound heap sweeps by submission token and image-cache generation. Track UAV image slots separately.
+- Enable compare sampling only for real compare functions, never with MIN/MAX reduction, and clamp sampler anisotropy/LOD bias.
+
+### Virtual textures / images
+
+- Add a mapping query: unmapped virtual textures are skipped and partially mapped (streamed) textures upload only resident mips, watching mapped sub-ranges.
+- Add `prepareBatch` to coalesce layout transitions into one barrier, deduplicate images and run tiled uploads through one bounded reusable detile scratch buffer.
+- Reload images when their pages are remapped even without a write watch, and make `forget` drop an image when the forgotten range starts inside it.
+- Validate image creation against the physical device, drop usages the format cannot support, respect cube compatibility, fall back to `D32_SFLOAT_S8_UINT` when 16+8 depth/stencil variants are missing, and track the full guest footprint separately from the Vulkan allocation.
+
+### Presentation / frame pacing
+
+- Implement `CopyPageMappingsX`: validate ranges and page pools, remap physical pages through xmem, drop stale imports and join the queue FIFO so later work observes the new mapping.
+- Validate `PresentX` arguments (flags, view count, plane resources and rects), capture planes before parking, present in queue order, and return device-removed while suspended.
+- Fix frame-event scheduling: interval changes clear the ORIGIN scheduled bit, `ScheduleFrameEventX` validates offsets, and a concurrent interval change aborts a stale wait.
+- Mark the swapchain stale when relay creation or a presenter submit fails.
+
+### Cache / runtime
+
+- Add a minimum code size to the translation cache: small RDNA2 programs bypass disk reads and writes and translate directly.
+- Add `xmemRangeMappingState`/`xmemRangeMapped` and `xmemGraphicsAddressEnd`, and report range mapping coverage to the image cache and bindless system.
+
+### Tests
+
+- Extend the bindless fixture with poisoned heap slots (bogus V#/T#, MSAA/mip overflow, invalid swizzles, bad sampler ranges) and add co-tenant memory-wait, CPU-gate, wait-before-signal, fence-release and mid-list fallback scenarios.
+- Add translation-cache small-program bypass coverage and virtual-texture partial-mip, `prepareBatch`, `mappingChanged` and overlap-`forget` tests.
+- Trim the overlay test to compile counters and show/hide timing.
+
+## 11/29/2026-A
+
+### Presentation
+
+- Composite the second `PresentX` plane as a premultiplied-alpha UI overlay in the color-conversion pass, in the destination's linear space, matching the GDK plane order (SDR+SDR, HDR background on plane 1, or HDR on plane 0 with an SDR GameDVR mirror on plane 1).
+- Scale a differently sized overlay bilinearly (`src_width`/`src_height` in the push constants) and keep per-plane descriptor sets so background and overlay are converted separately.
+- Composite the overlay into F10 screenshots and frame dumps, including the SDR tone-mapped copies.
+- Drop the frame number from the debug HUD.
+
+### D3D12
+
+- Add `CreateCommittedResourceX`, `CreateCommittedResource1` and `CreateCommittedResource2` entry points for D3D12X/FidelityFX resource creation, plus a `SetShaderScratchSpaceX` stub.
+
+### Tests
+
+- Add CPU and GPU dual-plane compositing cases to the present-color test and update the HUD text expectations.
+
 ## 11/28/2026-B
 
 ### D3D12 / bindless
