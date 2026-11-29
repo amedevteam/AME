@@ -250,7 +250,7 @@ namespace ame::xbox::d3d12
                 VkQueueState& q = *q_ptr->queue;
                 // Holding the queue keeps later submissions on it behind the update.
                 std::lock_guard lock(q.submit_mutex);
-                if (!(flags & kPageMappingFlagNoHazard) && !vk.waitSubmitted(q, 5 * kSecondNs))
+                if (!(flags & kPageMappingFlagNoHazard) && !vk.deviceLost() && !vk.waitSubmitted(q, 5 * kSecondNs))
                 {
                     AME_LOG_WARN("d3d12_xs", "CopyPageMappingsX: queue did not drain within 5 s; remapping anyway");
                 }

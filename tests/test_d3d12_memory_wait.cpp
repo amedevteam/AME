@@ -32,9 +32,9 @@ namespace
         uint32_t unknown_release;
         uint32_t dev_create_queue, dev_create_allocator, dev_create_list_x, dev_create_committed, dev_create_fence;
         uint32_t res_map, res_gpu_va;
-        uint32_t list_close, list_copy_buffer, list_write32_bop, list_write64_bop, list_wait32, list_wait64;
+        uint32_t list_close, list_reset, list_copy_buffer, list_write32_bop, list_write64_bop, list_wait32, list_wait64;
         uint32_t queue_execute, queue_signal, queue_wait;
-        uint32_t fence_set_event, fence_get_completed;
+        uint32_t fence_set_event, fence_get_completed, fence_signal;
         uint32_t failed_check;
     };
 
@@ -86,6 +86,7 @@ int main()
     ctx.res_map = slots::ID3D12Resource::Map;
     ctx.res_gpu_va = slots::ID3D12Resource::GetGPUVirtualAddress;
     ctx.list_close = slots::ID3D12GraphicsCommandList::Close;
+    ctx.list_reset = slots::ID3D12GraphicsCommandList::Reset;
     ctx.list_copy_buffer = slots::ID3D12GraphicsCommandList::CopyBufferRegion;
     ctx.list_write32_bop = slots::ID3D12GraphicsCommandList::Write32BitValueBottomOfPipeX;
     ctx.list_write64_bop = slots::ID3D12GraphicsCommandList::Write64BitValueBottomOfPipeX;
@@ -96,6 +97,7 @@ int main()
     ctx.queue_wait = slots::ID3D12CommandQueue::Wait;
     ctx.fence_set_event = slots::ID3D12Fence::SetEventOnCompletion;
     ctx.fence_get_completed = slots::ID3D12Fence::GetCompletedValue;
+    ctx.fence_signal = slots::ID3D12Fence::Signal;
 
     const uint64_t ret = rt.executeEntry(mod->entry_point_va, reinterpret_cast<uint64_t>(&ctx), 0, 0, 0);
     ame::xbox::hleShutdown();

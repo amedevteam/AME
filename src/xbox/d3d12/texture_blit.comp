@@ -1,0 +1,31 @@
+#version 460
+// Bilinear texture blit fallback for HLE upscaler passthrough when vkCmdBlitImage cannot run directly
+// (e.g. async compute queues without VK_QUEUE_GRAPHICS_BIT, or TYPELESS view-format overrides).
+// Compiled to texture_blit.spv by tools/shaders/compile_spirv.py.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D src_tex;
+layout(set = 0, binding = 1) uniform sampler src_samp;
+layout(set = 0, binding = 2) writeonly uniform image2D dst_img;
+
+layout(push_constant, std430) uniform BlitParams
+{
+    uvec2 src_extent;
+    uvec2 dst_extent;
+} pc;
+
+void main()
+{
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(p, pc.dst_extent)))
+    {
+        return;
+    }
+    vec2 tex_size = max(vec2(textureSize(sampler2D(src_tex, src_samp), 0)), vec2(1.0));
+    vec2 src_ext = vec2(pc.src_extent);
+    vec2 coord = (vec2(p) + 0.5) * (src_ext / vec2(pc.dst_extent));
+    coord = clamp(coord, vec2(0.5), max(src_ext - 0.5, vec2(0.5)));
+    vec4 color = textureLod(sampler2D(src_tex, src_samp), coord / tex_size, 0.0);
+    imageStore(dst_img, ivec2(p), color);
+}

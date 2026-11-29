@@ -86,6 +86,7 @@ namespace ame::xbox::d3d12
     {
         VkQueue queue{VK_NULL_HANDLE};
         uint32_t family{0};
+        bool has_graphics{false};
         // Guards the queue, its command pool and `retire`; command buffers are recorded with it held.
         std::mutex submit_mutex{};
         VkCommandPool pool{VK_NULL_HANDLE};
@@ -100,10 +101,8 @@ namespace ame::xbox::d3d12
         std::atomic<uint64_t> completed_seen{0};
         std::vector<std::pair<uint64_t, std::function<void()>>> retire{};
         uint32_t index{0}; // in VkBackend::queues_ (its GPU marker slot)
-        // Work held by a memory wait (memory_wait.hpp) waits for `hold` to reach its value; the waiter thread signals
-        // the values in order. `holds` is the last value handed out (under submit_mutex).
-        VkSemaphore hold{VK_NULL_HANDLE};
-        uint64_t holds{0};
+        std::atomic<uint32_t> tenants{0}; // number of D3D12 CommandQueueObj instances sharing this VkQueue
+        bool isShared() const noexcept { return tenants.load(std::memory_order_relaxed) > 1u; }
     };
 
     // A guest address range the GPU can reach: `buffer` covers the imported pages, `offset` is where `va` lands.
@@ -289,8 +288,10 @@ namespace ame::xbox::d3d12
         // The universal (graphics + compute) queue; presentation blits and presents run there.
         VkQueueState& universalQueue() noexcept { return *queues_[0]; }
         VkDeviceSize minStorageBufferAlignment() const noexcept { return min_ssbo_alignment_; }
+        VkDeviceSize maxStorageBufferRange() const noexcept { return max_ssbo_range_; }
         bool meshShaders() const noexcept { return mesh_shaders_; }
         bool geometryShaders() const noexcept { return geometry_shaders_; }
+        bool storageImageWriteWithoutFormat() const noexcept { return storage_image_write_without_format_; }
         // Optional SPIR-V features the shader translator may use on this device.
         shader::TargetFeatures shaderFeatures() const noexcept
         {
@@ -305,6 +306,16 @@ namespace ame::xbox::d3d12
         }
         // RADV: fragment shaders must not read gl_HelperInvocation up front (GraphicsPipeline.cpp).
         bool helperInvocationWorkaround() const noexcept { return radv_; }
+        bool isIntegratedGpu() const noexcept { return integrated_gpu_; }
+        bool isRadv() const noexcept { return radv_; }
+        bool imageDrmFormatModifier() const noexcept { return drm_format_modifier_; }
+        // Chooses the external memory handle type and base alignment granule for zero-copy guest image import.
+        bool chooseImageImportHandle(uint64_t va, VkDeviceSize size,
+                                     VkExternalMemoryHandleTypeFlagBits& handle_type,
+                                     VkDeviceSize& base_granule) const;
+        // Imports guest memory at [base_va, base_va + alloc_size) (aligned to base_granule) for a dedicated VkImage.
+        VkDeviceMemory importImageMemory(uint64_t base_va, VkDeviceSize alloc_size, uint32_t type_bits,
+                                         VkImage dedicated_image, VkExternalMemoryHandleTypeFlagBits handle_type);
         // The per-device shader cache directory (empty when disabled); the binary cache keeps its files here.
         const std::filesystem::path& shaderCacheDir() const noexcept { return shader_cache_dir_; }
         bool depthClipControl() const noexcept { return depth_clip_; }
@@ -333,6 +344,15 @@ namespace ame::xbox::d3d12
         std::optional<VkGpuRange> addressTable(VkDeviceSize* size = nullptr);
         // Bumped whenever the set of imports changes (and with it the address table).
         uint64_t importGeneration();
+        // Bumped only when an existing import is retired or replaced (never on a brand-new insertion).
+        uint64_t importRetireGeneration() const noexcept
+        {
+            return import_retire_generation_.load(std::memory_order_acquire);
+        }
+        // Returns the live GPU device address covering [va, va + size) if already imported; never imports.
+        std::optional<VkDeviceAddress> lookupImportedAddress(uint64_t va, uint64_t size);
+        // Returns the remaining bytes inside an already-imported range covering `va` (0 if not imported).
+        uint64_t importedTailAt(uint64_t va);
         // Drops imports overlapping [va, va + size); call before guest memory is freed or remapped. Later resolves
         // import the pages anew; the old imports are destroyed once the work submitted so far has completed.
         void forget(uint64_t va, uint64_t size);
@@ -382,6 +402,10 @@ namespace ame::xbox::d3d12
         // Defers Vulkan object destruction until every queue passes its current marks (W5: Release must never wait).
         void retireAfterQueues(std::function<void()> destroy);
         void reapDeferred();
+        // Returns (progress_semaphore, done + 1) for every VkQueue with in-flight work, for WAIT_ANY completion waking.
+        std::vector<std::pair<VkSemaphore, uint64_t>> pendingQueueNextValues() const;
+        // Collects retired per-queue and device resources across idle queues (R8).
+        void reapCompletedQueues();
 
         VkSemaphore createTimeline(uint64_t initial);
         std::optional<uint32_t> findMemoryType(uint32_t bits, VkMemoryPropertyFlags flags,
@@ -487,7 +511,7 @@ namespace ame::xbox::d3d12
         struct RetiredImports
         {
             std::vector<VkImport> imports{};
-            std::vector<uint64_t> queue_values{}; // per queues_ entry
+            std::vector<uint64_t> queue_values{}; // queues_ marks followed by virtual_queues_ marks (queueMarks())
         };
 
         static constexpr uint64_t kSparsePage = 64 * 1024;
@@ -495,12 +519,14 @@ namespace ame::xbox::d3d12
 
         void destroyImport(VkImport& imp) noexcept;
         VkBufferCreateInfo importBufferInfo(VkDeviceSize size) const;
-        VkDeviceMemory importHostMemory(void* host, VkDeviceSize size, uint32_t type_bits);
+        VkDeviceMemory importHostMemory(void* host, VkDeviceSize size, uint32_t type_bits,
+                                        VkImage dedicated_image = VK_NULL_HANDLE);
         VkDeviceAddress bufferAddress(VkBuffer buffer) const;
         bool importHostRange(VkImport& imp);   // one host-pointer import over the range
         bool importSparseRange(VkImport& imp, std::span<const VkHostPage> pages); // every page bound
         // One dma-buf over 64 KiB physical pages (consecutive ones become one udmabuf part).
-        VkDeviceMemory importDmaBuf(std::span<const VkHostPage> pages, uint32_t type_bits);
+        VkDeviceMemory importDmaBuf(std::span<const VkHostPage> pages, uint32_t type_bits,
+                                    VkImage dedicated_image = VK_NULL_HANDLE);
         // Memory for consecutive 64 KiB physical pages: a dma-buf, else a host-pointer import of their host view.
         VkDeviceMemory importPages(std::span<const VkHostPage> pages, uint32_t type_bits);
         bool importPhysicalRange(VkImport& imp); // from the range's physical pages (page_source_)
@@ -544,6 +570,7 @@ namespace ame::xbox::d3d12
         float timestamp_period_ns_{1.0f};
         VkDeviceSize host_pointer_alignment_{4096};
         VkDeviceSize min_ssbo_alignment_{4};
+        VkDeviceSize max_ssbo_range_{0xFFFFFFFFu};
         VkDescriptorSizes desc_sizes_{};
         VkPhysicalDeviceMemoryProperties mem_props_{};
         bool memory_budget_{false};
@@ -566,9 +593,11 @@ namespace ame::xbox::d3d12
         std::thread hang_watch_{};
         std::atomic<bool> hang_watch_stop_{false};
         uint32_t universal_family_{0};
+        uint32_t universal_count_{1};
         std::vector<uint32_t> queue_families_{}; // of queues_, for concurrent sharing
         size_t next_queue_{0};
         bool universal_taken_{false};
+        bool copy_universal_taken_{false};
         mutable std::mutex queue_mutex_{};
         mutable std::vector<std::shared_ptr<VkVirtualQueueMark>> virtual_queues_{};
 
@@ -595,9 +624,12 @@ namespace ame::xbox::d3d12
         VkFence sparse_fence_{VK_NULL_HANDLE};
         bool dma_buf_import_{false};
         bool host_import_{false}; // VK_EXT_external_memory_host
+        bool integrated_gpu_{false};
+        bool drm_format_modifier_{false}; // VK_EXT_image_drm_format_modifier
         bool swapchain_colorspace_{false};
         bool hdr_metadata_{false};
         bool custom_border_color_{false}; // VK_EXT_custom_border_color (N3)
+        bool storage_image_write_without_format_{false};
         bool device_fault_{false}; // VK_EXT_device_fault
         // VK_EXT_device_address_binding_report (AME_VK_ADDRESS_REPORT): live bindings by (address, object handle)
         // and the last ones unbound.
@@ -631,6 +663,7 @@ namespace ame::xbox::d3d12
         ImportFailure last_failure_{ImportFailure::none};
         uint64_t import_failures_{0};
         uint64_t import_generation_{0}; // bumped whenever imports_ changes
+        std::atomic<uint64_t> import_retire_generation_{0}; // bumped only when an existing import is retired/replaced
         uint64_t table_generation_{~uint64_t{0}};
         VkImport table_{};                // the current address table (memory + buffer)
         VkDeviceSize table_size_{0};

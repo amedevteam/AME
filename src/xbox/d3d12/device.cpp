@@ -400,6 +400,24 @@ namespace ame::xbox::d3d12
         return false;
     }
 
+    uint64_t Device::bufferTailAt(uint64_t va)
+    {
+        if (!va)
+        {
+            return 0u;
+        }
+        std::lock_guard lock(mutex);
+        if (auto it = buffers.upper_bound(va); it != buffers.begin())
+        {
+            --it;
+            if (va < it->first + it->second.size)
+            {
+                return it->first + it->second.size - va;
+            }
+        }
+        return 0u;
+    }
+
     uint64_t Device::memoryGeneration() noexcept
     {
         std::lock_guard lock(mutex);
@@ -759,17 +777,6 @@ namespace ame::xbox::d3d12
         }
     }
 
-    FenceObj::~FenceObj()
-    {
-        if (dev && dev->vk && semaphore != VK_NULL_HANDLE)
-        {
-            // W5: defer destruction until in-flight queues pass current marks instead of blocking in Release.
-            VkBackend* backend = dev->vk.get();
-            VkSemaphore sem = semaphore;
-            backend->retireAfterQueues([backend, sem] { vkDestroySemaphore(backend->device(), sem, nullptr); });
-        }
-    }
-
     namespace
     {
         void AME_WINABI dheap_get_desc(DescriptorHeapObj* self, DescriptorHeapDesc* out)
@@ -884,7 +891,7 @@ namespace ame::xbox::d3d12
             return self->desc;
         }
 
-        const uint64_t* resourceTable()
+        const uint64_t* resourceTableImpl()
         {
             static const FunctionTable<slots::ID3D12Resource2> table = [] {
                 FunctionTable<slots::ID3D12Resource2> t;
@@ -1009,13 +1016,7 @@ namespace ame::xbox::d3d12
             {
                 return UINT64_MAX;
             }
-            if (f.non_monotonic.load(std::memory_order_acquire) && f.value_mirror)
-            {
-                return std::atomic_ref<uint64_t>(*f.value_mirror).load(std::memory_order_acquire);
-            }
-            uint64_t v = 0;
-            vkGetSemaphoreCounterValue(f.dev->vk->device(), f.semaphore, &v);
-            return v;
+            return f.value_mirror ? std::atomic_ref<uint64_t>(*f.value_mirror).load(std::memory_order_acquire) : 0u;
         }
 
         uint64_t AME_WINABI fenceWaiterMainImpl(void* /*arg*/)
@@ -1029,6 +1030,7 @@ namespace ame::xbox::d3d12
                     w.cv.wait(lock);
                     continue;
                 }
+                VkBackend* vk = w.items.front().fence->dev->vk.get();
                 std::vector<FenceWaiter::Pending> ready;
                 for (auto it = w.items.begin(); it != w.items.end();)
                 {
@@ -1050,7 +1052,7 @@ namespace ame::xbox::d3d12
                 }
                 if (ready.empty())
                 {
-                    std::this_thread::sleep_for(std::chrono::microseconds(250));
+                    waitAnyCompletionOrNotify(vk, 250);
                 }
                 lock.lock();
             }
@@ -1073,26 +1075,10 @@ namespace ame::xbox::d3d12
 
         Hresult AME_WINABI fence_signal(FenceObj* self, uint64_t value)
         {
-            {
-                std::lock_guard lock(self->mutex);
-                // xgs12_pc_xs.dll CFence::Signal writes the fence value unconditionally (Q10). Keep the internal
-                // Vulkan timeline semaphore strictly increasing so prior waiters never hang and nothing leaks (P10).
-                std::atomic_ref<uint64_t>(*self->value_mirror).store(value, std::memory_order_release);
-                if (value > self->last_signaled)
-                {
-                    VkSemaphoreSignalInfo si{};
-                    si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
-                    si.semaphore = self->semaphore;
-                    si.value = value;
-                    vkSignalSemaphore(self->dev->vk->device(), &si);
-                    self->last_signaled = value;
-                }
-                else
-                {
-                    self->non_monotonic.store(true, std::memory_order_release);
-                }
-            }
+            // xgs12_pc_xs.dll CFence::Signal writes the fence word unconditionally (Q10 / Step 6).
+            std::atomic_ref<uint64_t>(*self->value_mirror).store(value, std::memory_order_release);
             notifyMemoryWaiters();
+            waiter().cv.notify_all();
             return kHrOk;
         }
 
@@ -1108,13 +1094,12 @@ namespace ame::xbox::d3d12
             }
             if (!event)
             {
-                // Documented: a null event blocks until the fence reaches the value.
-                VkSemaphoreWaitInfo wi{};
-                wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-                wi.semaphoreCount = 1;
-                wi.pSemaphores = &self->semaphore;
-                wi.pValues = &value;
-                vkWaitSemaphores(self->dev->vk->device(), &wi, UINT64_MAX);
+                // Documented: a null event blocks until the fence word reaches `value` (woken via WAIT_ANY / ledger).
+                waitForMemoryCondition(*self->dev->vk, {.va = reinterpret_cast<uint64_t>(self->value_mirror),
+                                                        .bytes = 8,
+                                                        .func = 7, // >=
+                                                        .reference = value,
+                                                        .mask = ~uint64_t{0}});
                 return kHrOk;
             }
             auto& w = waiter();
@@ -1177,7 +1162,14 @@ namespace ame::xbox::d3d12
             q->g.type = type;
             q->desc = desc;
             q->queue = &self->vk->acquireQueue(type);
+            q->vq_id = allocateVirtualQueueId();
+            q->vq_timeline = self->vk->createTimeline(0);
             q->vq_mark = self->vk->registerVirtualQueue();
+            if (q->vq_timeline == VK_NULL_HANDLE)
+            {
+                delete q;
+                return kHrOutOfMemory;
+            }
             return returnObject(q, riid, out);
         }
 
@@ -1223,8 +1215,9 @@ namespace ame::xbox::d3d12
             if (pso)
             {
                 objectAddRef(pso->refCount());
-                l->referenced_psos.push_back(pso);
-                l->commands.push_back({.op = RecordedCommand::Kind::set_pipeline, .a = reinterpret_cast<uint64_t>(pso)});
+                l->stream->referenced_psos.push_back(pso);
+                l->stream->commands.push_back(
+                    {.op = RecordedCommand::Kind::set_pipeline, .a = reinterpret_cast<uint64_t>(pso)});
             }
             return returnObject(l, riid, out);
         }
@@ -2063,15 +2056,13 @@ namespace ame::xbox::d3d12
             auto* f = new FenceObj();
             initObject(*f, self, reinterpret_cast<uint64_t>(fenceTable()));
             f->flags = flags;
-            f->semaphore = self->vk->createTimeline(initial);
-            f->last_signaled = initial;
             f->value_mirror = self->allocateFenceSlot();
-            if (f->semaphore == VK_NULL_HANDLE || !f->value_mirror)
+            if (!f->value_mirror)
             {
                 delete f;
                 return kHrOutOfMemory;
             }
-            *f->value_mirror = initial;
+            std::atomic_ref<uint64_t>(*f->value_mirror).store(initial, std::memory_order_release);
             return returnObject(f, riid, out);
         }
 
@@ -2625,6 +2616,11 @@ namespace ame::xbox::d3d12
         buildComputePipeline(*self, *pso, reinterpret_cast<const uint8_t*>(desc.cs.bytecode), desc.cs.length);
         psoCompileEnd(pso->shader == VK_NULL_HANDLE);
         return returnObject(pso, riid, out);
+    }
+
+    const uint64_t* resourceTable() noexcept
+    {
+        return resourceTableImpl();
     }
 
     Hresult AME_WINABI d3d12XboxCreateDevice(void* /*adapter*/, const XboxCreateDeviceParameters* params,

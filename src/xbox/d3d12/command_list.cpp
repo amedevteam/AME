@@ -32,7 +32,7 @@ namespace ame::xbox::d3d12
                 logOnce(logged, "command recorded into a closed list %p", static_cast<void*>(self));
                 return;
             }
-            self->commands.push_back(c);
+            self->stream->commands.push_back(c);
         }
 
         void record(CommandListObj* self, const Cmd& c)
@@ -59,7 +59,7 @@ namespace ame::xbox::d3d12
                 }
                 self->open = false;
                 q = std::exchange(self->attached_queue, nullptr);
-                need_flush = q != nullptr && self->submitted_commands < self->commands.size();
+                need_flush = q != nullptr && self->submitted_commands < self->stream->commands.size();
             }
             if (q)
             {
@@ -78,7 +78,7 @@ namespace ame::xbox::d3d12
             CommandQueueObj* q = nullptr;
             {
                 std::lock_guard lock(self->record_mutex);
-                if (self->open && self->attached_queue && self->submitted_commands < self->commands.size())
+                if (self->open && self->attached_queue && self->submitted_commands < self->stream->commands.size())
                 {
                     q = self->attached_queue;
                 }
@@ -99,7 +99,7 @@ namespace ame::xbox::d3d12
             if (pso)
             {
                 objectAddRef(pso->refCount());
-                self->referenced_psos.push_back(pso);
+                self->stream->referenced_psos.push_back(pso);
             }
             recordLocked(self, {.op = Cmd::Kind::set_pipeline, .a = reinterpret_cast<uint64_t>(pso)});
         }
@@ -206,9 +206,14 @@ namespace ame::xbox::d3d12
         {
             // Every barrier is a full memory barrier: correct for buffers, which is all that exists so far.
             // d3d12_xs.h: ResourceBarrier returns D3D12XBOX_RESOURCE_BARRIER_ACTIONS (0 = none needed).
-            if (count && (self->commands.empty() || self->commands.back().op != Cmd::Kind::barrier))
+            if (count)
             {
-                record(self, {.op = Cmd::Kind::barrier});
+                std::lock_guard lock(self->record_mutex);
+                if (self->open &&
+                    (self->stream->commands.empty() || self->stream->commands.back().op != Cmd::Kind::barrier))
+                {
+                    recordLocked(self, {.op = Cmd::Kind::barrier});
+                }
             }
             return 0;
         }
@@ -283,8 +288,8 @@ namespace ame::xbox::d3d12
             }
             Cmd c{.op = Cmd::Kind::set_root_constants, .index = index, .count = count};
             c.b = offset;
-            c.constants_offset = static_cast<uint32_t>(self->constants.size());
-            self->constants.insert(self->constants.end(), values, values + count);
+            c.constants_offset = static_cast<uint32_t>(self->stream->constants.size());
+            self->stream->constants.insert(self->stream->constants.end(), values, values + count);
             recordLocked(self, c);
         }
 
@@ -340,8 +345,8 @@ namespace ame::xbox::d3d12
             }
             Cmd c{.op = Cmd::Kind::set_root_constants, .graphics = true, .index = index, .count = count};
             c.b = offset;
-            c.constants_offset = static_cast<uint32_t>(self->constants.size());
-            self->constants.insert(self->constants.end(), values, values + count);
+            c.constants_offset = static_cast<uint32_t>(self->stream->constants.size());
+            self->stream->constants.insert(self->stream->constants.end(), values, values + count);
             recordLocked(self, c);
         }
 
@@ -368,9 +373,9 @@ namespace ame::xbox::d3d12
             {
                 return;
             }
-            c.data_offset = static_cast<uint32_t>(self->data.size());
+            c.data_offset = static_cast<uint32_t>(self->stream->data.size());
             const auto* p = reinterpret_cast<const uint8_t*>(items);
-            self->data.insert(self->data.end(), p, p + n * sizeof(T));
+            self->stream->data.insert(self->stream->data.end(), p, p + n * sizeof(T));
             recordLocked(self, c);
         }
 
@@ -492,13 +497,13 @@ namespace ame::xbox::d3d12
                 return;
             }
             Cmd c{.op = Cmd::Kind::clear_rtv, .count = rects ? rect_count : 0u};
-            c.data_offset = static_cast<uint32_t>(self->data.size());
+            c.data_offset = static_cast<uint32_t>(self->stream->data.size());
             const auto* bytes = reinterpret_cast<const uint8_t*>(&p);
-            self->data.insert(self->data.end(), bytes, bytes + sizeof(p));
+            self->stream->data.insert(self->stream->data.end(), bytes, bytes + sizeof(p));
             if (rects && rect_count)
             {
                 const auto* rb = reinterpret_cast<const uint8_t*>(rects);
-                self->data.insert(self->data.end(), rb, rb + rect_count * sizeof(Rect));
+                self->stream->data.insert(self->stream->data.end(), rb, rb + rect_count * sizeof(Rect));
             }
             recordLocked(self, c);
         }
@@ -517,13 +522,13 @@ namespace ame::xbox::d3d12
                 return;
             }
             Cmd c{.op = Cmd::Kind::clear_dsv, .index = flags, .count = rects ? rect_count : 0u};
-            c.data_offset = static_cast<uint32_t>(self->data.size());
+            c.data_offset = static_cast<uint32_t>(self->stream->data.size());
             const auto* bytes = reinterpret_cast<const uint8_t*>(&p);
-            self->data.insert(self->data.end(), bytes, bytes + sizeof(p));
+            self->stream->data.insert(self->stream->data.end(), bytes, bytes + sizeof(p));
             if (rects && rect_count)
             {
                 const auto* rb = reinterpret_cast<const uint8_t*>(rects);
-                self->data.insert(self->data.end(), rb, rb + rect_count * sizeof(Rect));
+                self->stream->data.insert(self->stream->data.end(), rb, rb + rect_count * sizeof(Rect));
             }
             recordLocked(self, c);
         }
@@ -553,13 +558,13 @@ namespace ame::xbox::d3d12
                 return;
             }
             Cmd c{.op = Cmd::Kind::clear_uav, .count = rects ? rect_count : 0u};
-            c.data_offset = static_cast<uint32_t>(self->data.size());
+            c.data_offset = static_cast<uint32_t>(self->stream->data.size());
             const auto* bytes = reinterpret_cast<const uint8_t*>(&p);
-            self->data.insert(self->data.end(), bytes, bytes + sizeof(p));
+            self->stream->data.insert(self->stream->data.end(), bytes, bytes + sizeof(p));
             if (rects && rect_count)
             {
                 const auto* rb = reinterpret_cast<const uint8_t*>(rects);
-                self->data.insert(self->data.end(), rb, rb + rect_count * sizeof(Rect));
+                self->stream->data.insert(self->stream->data.end(), rb, rb + rect_count * sizeof(Rect));
             }
             recordLocked(self, c);
         }
@@ -733,7 +738,7 @@ namespace ame::xbox::d3d12
             if (self->open && heap)
             {
                 objectAddRef(heap->refCount());
-                self->referenced_queries.push_back(heap);
+                self->stream->referenced_queries.push_back(heap);
             }
         }
 
@@ -895,87 +900,52 @@ namespace ame::xbox::d3d12
 
         Hresult AME_WINABI queue_signal(CommandQueueObj* self, FenceObj* fence, uint64_t value)
         {
-            if (!fence)
+            if (!fence || !fence->value_mirror)
             {
                 return kHrInvalidArg;
             }
+            const uint64_t mirror_va = reinterpret_cast<uint64_t>(fence->value_mirror);
+            const uint64_t entry_id = noteSnapshottedWrite(self->vq_id, mirror_va, value, sizeof(uint64_t));
             objectAddRef(fence->refCount());
-            submitOnCommandQueue(*self, [self, fence, value] {
+            submitOnCommandQueue(*self, [self, fence, value, mirror_va, entry_id] {
                 VkBackend& vk = *self->dev->vk;
-                bool signal_sem = false;
-                {
-                    std::lock_guard fl(fence->mutex);
-                    // xgs12_pc_xs.dll CFence::GpuSignal writes the fence value unconditionally (Q10). Keep the
-                    // internal Vulkan timeline semaphore strictly increasing so prior waiters never hang (P10).
-                    if (value > fence->last_signaled)
-                    {
-                        fence->last_signaled = value;
-                        signal_sem = true;
-                    }
-                    else
-                    {
-                        fence->non_monotonic.store(true, std::memory_order_release);
-                    }
-                }
                 VkQueueState& q = *self->queue;
                 std::lock_guard lock(q.submit_mutex);
-                const std::pair<VkSemaphore, uint64_t> sig{fence->semaphore, value};
-                const std::span<const std::pair<VkSemaphore, uint64_t>> sigs =
-                    signal_sem ? std::span(&sig, 1) : std::span<const std::pair<VkSemaphore, uint64_t>>{};
-                // Write the GetGpuAddressX mirror after all prior work on the queue, then signal.
                 VkCommandBuffer cb = VK_NULL_HANDLE;
-                if (auto mirror = vk.resolve(reinterpret_cast<uint64_t>(fence->value_mirror), sizeof(uint64_t)))
+                auto mirror = vk.resolve(mirror_va, sizeof(uint64_t));
+                if (mirror)
                 {
                     cb = vk.beginCommands(q);
                 }
-                objectAddRef(fence->refCount());
-                auto store_mirror = [fence, value, signal_sem] {
-                    {
-                        std::lock_guard fl(fence->mutex);
-                        auto ref = std::atomic_ref<uint64_t>(*fence->value_mirror);
-                        if (signal_sem && !fence->non_monotonic.load(std::memory_order_relaxed))
-                        {
-                            const uint64_t cur = ref.load(std::memory_order_relaxed);
-                            ref.store(std::max(cur, value), std::memory_order_release);
-                        }
-                        else
-                        {
-                            ref.store(value, std::memory_order_release);
-                        }
-                    }
-                    notifyMemoryWaiters();
-                    objRelease(fence);
-                };
-                if (fence->value_mirror)
-                {
-                    noteValueWrite(q, reinterpret_cast<uint64_t>(fence->value_mirror), value, sizeof(uint64_t),
-                                   cb != VK_NULL_HANDLE);
-                }
-                if (cb != VK_NULL_HANDLE)
+                const bool gpu_write = (cb != VK_NULL_HANDLE);
+                noteTranslatedWrite(entry_id, mirror_va, gpu_write);
+                const uint64_t vq_pt = self->vq_submitted.fetch_add(1, std::memory_order_relaxed) + 1;
+                const std::pair<VkSemaphore, uint64_t> sig{self->vq_timeline, vq_pt};
+                const std::pair<uint64_t, uint64_t> entry_va{entry_id, mirror_va};
+                if (gpu_write)
                 {
                     recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                    auto mirror = vk.resolve(reinterpret_cast<uint64_t>(fence->value_mirror), sizeof(uint64_t));
                     vkCmdUpdateBuffer(cb, mirror->buffer, mirror->offset, sizeof(value), &value);
-                    recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+                    recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_HOST_BIT,
+                                        VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT);
                     vkEndCommandBuffer(cb);
-                    const uint64_t done = vk.submit(q, std::span(&cb, 1), std::exchange(self->waits, {}), sigs,
-                                                    [&vk, &q, cb] { vk.freeCommands(q, cb); });
-                    if (fence->value_mirror)
-                    {
-                        notifyMemoryWaiters();
-                    }
-                    runAfterSubmission(vk, q, done, std::move(store_mirror));
+                    vk.submit(q, std::span(&cb, 1), std::exchange(self->waits, {}), std::span(&sig, 1),
+                              [&vk, &q, cb, fence] {
+                                  vk.freeCommands(q, cb);
+                                  objRelease(fence);
+                              });
+                    promoteWritesToSubmitted(vk, std::span(&entry_va, 1), self->vq_timeline, vq_pt);
                 }
                 else
                 {
-                    const uint64_t done = vk.submit(q, {}, std::exchange(self->waits, {}), sigs, {});
-                    if (fence->value_mirror)
-                    {
-                        notifyMemoryWaiters();
-                    }
-                    runAfterSubmission(vk, q, done, std::move(store_mirror));
+                    const uint64_t done = vk.submit(q, {}, std::exchange(self->waits, {}), std::span(&sig, 1), {});
+                    promoteWritesToSubmitted(vk, std::span(&entry_va, 1), self->vq_timeline, vq_pt);
+                    runAfterSubmission(vk, q, done, [fence, value, entry_id, mirror_va] {
+                        std::atomic_ref<uint64_t>(*fence->value_mirror).store(value, std::memory_order_release);
+                        noteCpuWriteLanded(entry_id, mirror_va);
+                        objRelease(fence);
+                    });
                 }
-                objRelease(fence);
             });
             return kHrOk;
         }
@@ -1036,7 +1006,7 @@ namespace ame::xbox::d3d12
         }
     } // namespace
 
-    void CommandListObj::clearRecording()
+    void CommandListStream::clear()
     {
         commands.clear();
         constants.clear();
@@ -1053,9 +1023,26 @@ namespace ame::xbox::d3d12
         referenced_queries.clear();
     }
 
+    CommandListStream::~CommandListStream()
+    {
+        clear();
+    }
+
+    void CommandListObj::clearRecording()
+    {
+        if (!stream || stream.use_count() > 1)
+        {
+            stream = std::make_shared<CommandListStream>();
+        }
+        else
+        {
+            stream->clear();
+        }
+    }
+
     CommandListObj::~CommandListObj()
     {
-        clearRecording();
+        stream.reset();
     }
 
     const uint64_t* commandListTable() noexcept

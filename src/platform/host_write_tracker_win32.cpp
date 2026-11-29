@@ -175,7 +175,8 @@ namespace ame::platform::write_tracker_os
         ReleaseSRWLockExclusive(&st.lock);
     }
 
-    bool collect(uint64_t addr, uint64_t size, WriteTracking mode, bool reset, std::vector<WriteRange>& runs) noexcept
+    bool collect(uint64_t addr, uint64_t size, WriteTracking mode, bool reset, std::vector<WriteRange>& runs,
+                 bool /*rearm_on_fail*/) noexcept
     {
         auto add = [&runs](uint64_t page) {
             if (!runs.empty() && runs.back().addr + runs.back().size == page)

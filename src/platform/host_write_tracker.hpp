@@ -5,6 +5,7 @@
 #include <mutex>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ame::platform
@@ -55,11 +56,25 @@ namespace ame::platform
         // epoch only after it ends.
         bool takeWritten(WatchId id);
 
+        // Marks every watch overlapping `ranges` as written (for host-side physical copies that bypass watched
+        // guest VA page tables, such as XMem physical-page DMA).
+        void markWritten(std::span<const WriteRange> ranges);
+
+        // In uffd_wp mode, sweeps all watched ranges in coalesced contiguous spans, re-arms written pages, records
+        // every overlapping watch as pending, and returns the current set of pending watch IDs. Returns false when
+        // the active mode does not support coalesced harvesting (callers fall back to per-watch takeWritten()).
+        bool harvest(std::vector<WatchId>& pending_out);
+
+        // Consumes a pending dirty flag recorded by harvest(), markWritten(), or an overlapping takeWritten()
+        // without issuing a kernel scan.
+        bool takePending(WatchId id);
+
         // Ends a soft-dirty epoch (once per frame): records which watches were written and clears the bits. No-op in
         // the other modes.
         void nextEpoch();
 
         size_t watchCount() const;
+        size_t coalescedSpanCount() const;
 
         WriteTracker(const WriteTracker&) = delete;
         WriteTracker& operator=(const WriteTracker&) = delete;
@@ -77,12 +92,16 @@ namespace ame::platform
 
         bool collectLocked(WatchId id, WatchState& w);
         void markOverlappingLocked(WatchId except, uint64_t addr, uint64_t size);
+        void rebuildUffdSpansLocked();
 
         WriteTracking mode_{WriteTracking::none};
         mutable std::mutex mutex_{};
         WatchId next_id_{1};
         std::unordered_map<WatchId, WatchState> watches_{};
+        std::unordered_set<WatchId> pending_watches_{};
         std::multimap<uint64_t, std::pair<uint64_t, WatchId>> by_addr_{}; // range start -> (end, watch)
+        std::vector<WriteRange> merged_uffd_spans_{};
+        bool spans_dirty_{true};
         uint64_t max_range_{0};
         uint64_t epoch_{1};
     };
@@ -95,9 +114,10 @@ namespace ame::platform
         WriteTracking arm(uint64_t addr, uint64_t size) noexcept;
         void disarm(uint64_t addr, uint64_t size, WriteTracking mode) noexcept;
         // Appends the runs of written pages to `runs`; with `reset` they are armed again. False when the range lost
-        // its tracking (remapped) or cannot be read; the caller then treats it as written and arms it again.
+        // its tracking (remapped) or cannot be read; when `rearm_on_fail` is true, arms it again before returning
+        // false (coalesced span scans pass false so a remapped sub-range is re-armed only on per-watch fallback).
         bool collect(uint64_t addr, uint64_t size, WriteTracking mode, bool reset,
-                     std::vector<WriteRange>& runs) noexcept;
+                     std::vector<WriteRange>& runs, bool rearm_on_fail = true) noexcept;
         void clearEpoch() noexcept;
         uint64_t pageSize() noexcept;
     } // namespace write_tracker_os

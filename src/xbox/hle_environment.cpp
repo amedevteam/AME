@@ -44,6 +44,7 @@ namespace ame::xbox
         audioShutdown();
         mmdevapiShutdown();
         xasyncShutdown();
+        fidelityfxShutdown();
         graphicsShutdown();
     }
 } // namespace ame::xbox

@@ -10580,9 +10580,18 @@ namespace ame::shader
                                   {constU32(g.mesh_max_vertices), constU32(g.mesh_max_primitives)});
                     }
                     const uint32_t local = emitLocalIndex();
-                    const uint32_t slot = emitGlsl2(GLSLstd450UMin, ty_u32_, local,
-                                                     constU32(std::max<uint32_t>(1u, g.mesh_max_primitives) - 1u));
-                    emitStore(access(typePtr(spv::StorageClassOutput, ty_bool_), gfx_cull_prim_var_, {slot}), const_true_);
+                    const uint32_t max_prims = std::max<uint32_t>(1u, g.mesh_max_primitives);
+                    const uint32_t group_lanes = std::max<uint32_t>(1u, g.mesh_group_lanes);
+                    const uint32_t zero_tri = makeVector(ty_u32_, {constU32(0u), constU32(0u), constU32(0u)});
+                    for (uint32_t base = 0u; base < max_prims; base += group_lanes)
+                    {
+                        const uint32_t idx = base == 0u ? local : emitBinop(spv::OpIAdd, ty_u32_, local, constU32(base));
+                        const uint32_t slot = emitGlsl2(GLSLstd450UMin, ty_u32_, idx, constU32(max_prims - 1u));
+                        emitStore(access(typePtr(spv::StorageClassOutput, ty_bool_), gfx_cull_prim_var_, {slot}),
+                                  const_true_);
+                        emitStore(access(typePtr(spv::StorageClassOutput, ty_uvec3_), gfx_prim_indices_var_, {slot}),
+                                  zero_tri);
+                    }
 
                     // s3 = {TGsize[31:28], WaveInSubgroup[27:24], ...}; v5 = the subgroup's first thread id plus the
                     // thread index (the D3D group id is v5 >> log2(group size)).

@@ -103,10 +103,13 @@ namespace ame::xbox
         CensusResult analyzeImports(const pe::Image& img) const;
 
         // Synthesizes one PE32+ image per HLE DLL and mounts it in `fs` under `system_dir` (e.g.
-        // "C:\\Windows\\System32") so ntdll's own loader finds and maps it. Symbols that `importers` take from an
-        // HLE DLL but that no module implements get logging stubs returning E_NOTIMPL instead of failing the load.
+        // "C:\\Windows\\System32") so ntdll's own loader finds and maps it. If a registered HLE DLL also exists
+        // on disk under `package_dir` (e.g. "G:\\"), that path is shadowed with the same synthesized image so
+        // ntdll's executable-directory-first search maps the HLE stub rather than the package copy. Symbols that
+        // `importers` take from an HLE DLL but that no module implements get logging stubs returning E_NOTIMPL.
         size_t installGuestImages(nt::Vfs& fs, std::string_view system_dir,
-                                    std::span<const pe::Image* const> importers, std::string* error = nullptr);
+                                  std::span<const pe::Image* const> importers, std::string* error = nullptr,
+                                  std::string_view package_dir = "G:\\");
 
         // Sysroot DLLs that HLE modules load into the guest on first use (BCPack.dll for DirectStorage), parsed
         // from `system_dir`. They import from synthesized DLLs (kernel32.dll), so pass them to

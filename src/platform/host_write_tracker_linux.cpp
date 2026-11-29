@@ -213,7 +213,8 @@ namespace ame::platform::write_tracker_os
     // Registrations stay: another watch may share the range, and pages nobody re-arms fault once and stay writable.
     void disarm(uint64_t, uint64_t, WriteTracking) noexcept {}
 
-    bool collect(uint64_t addr, uint64_t size, WriteTracking mode, bool reset, std::vector<WriteRange>& runs) noexcept
+    bool collect(uint64_t addr, uint64_t size, WriteTracking mode, bool reset, std::vector<WriteRange>& runs,
+                 bool rearm_on_fail) noexcept
     {
         if (mode == WriteTracking::soft_dirty)
         {
@@ -226,7 +227,10 @@ namespace ame::platform::write_tracker_os
         {
             return true;
         }
-        (void)uffdArm(addr, size);
+        if (rearm_on_fail)
+        {
+            (void)uffdArm(addr, size);
+        }
         return false;
     }
 

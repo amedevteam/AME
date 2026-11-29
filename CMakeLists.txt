@@ -207,12 +207,16 @@ add_library(ame_xbox STATIC
     src/xbox/dstorage.cpp
     src/xbox/dstorage_bcpack.cpp
     src/xbox/dstorage_bcpack_tables.cpp
+    src/xbox/fidelityfx.cpp
     src/xbox/gameinput.cpp
     src/xbox/mmdevapi.cpp
     src/xbox/shape_xma.cpp
     src/xbox/d3d12/bindless_heap.cpp
+    src/xbox/d3d12/command_descriptors.cpp
     src/xbox/d3d12/command_execute.cpp
+    src/xbox/d3d12/command_graphics.cpp
     src/xbox/d3d12/command_list.cpp
+    src/xbox/d3d12/command_queue_exec.cpp
     src/xbox/d3d12/descriptors.cpp
     src/xbox/d3d12/device.cpp
     src/xbox/d3d12/frame_dump.cpp
@@ -222,6 +226,8 @@ add_library(ame_xbox STATIC
     src/xbox/d3d12/present_color.cpp
     src/xbox/d3d12/root_signature.cpp
     src/xbox/d3d12/shader_dump.cpp
+    src/xbox/d3d12/submission_crumbs.cpp
+    src/xbox/d3d12/texture_blit.cpp
     src/xbox/d3d12/texture_layout.cpp
     src/xbox/d3d12/translation_cache.cpp
     src/xbox/d3d12/present.cpp
@@ -387,6 +393,22 @@ if(AME_BUILD_TESTS)
     target_link_libraries(test_d3d12_overlay PRIVATE ame_xbox)
     ame_configure_warnings(test_d3d12_overlay)
     add_test(NAME d3d12_overlay COMMAND test_d3d12_overlay)
+
+    # Opt-in FidelityFX upscaler HLE stub (AME_UPSCALER=native|noop|passthrough) and D3D12 passthrough blit.
+    add_executable(test_fidelityfx tests/test_fidelityfx.cpp)
+    target_link_libraries(test_fidelityfx PRIVATE ame_xbox Vulkan::Vulkan)
+    target_compile_definitions(test_fidelityfx PRIVATE
+        "AME_TEST_SCRATCH_DIR=\"${CMAKE_CURRENT_BINARY_DIR}/test_scratch/fidelityfx\"")
+    ame_configure_warnings(test_fidelityfx)
+    add_test(NAME fidelityfx COMMAND test_fidelityfx)
+    add_test(NAME fidelityfx_amd COMMAND test_fidelityfx)
+    add_test(NAME fidelityfx_vvl COMMAND test_fidelityfx)
+    add_test(NAME fidelityfx_amd_vvl COMMAND test_fidelityfx)
+    set_tests_properties(fidelityfx_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+    set_tests_properties(fidelityfx_vvl PROPERTIES ENVIRONMENT
+        "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
+    set_tests_properties(fidelityfx_amd_vvl PROPERTIES ENVIRONMENT
+        "AME_VK_DEVICE=AMD;AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
 
     # d3d12_xs translation cache: MD5, the translation result encodings, hits / misses / damaged entries.
     add_executable(test_translation_cache tests/test_translation_cache.cpp)
@@ -720,6 +742,22 @@ if(AME_BUILD_TESTS)
         set_tests_properties(d3d12_bindless_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
         set_tests_properties(d3d12_bindless_vvl PROPERTIES ENVIRONMENT
             "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
+
+        # Mesh shaders end to end (DispatchMesh, ExecuteIndirect(DispatchMesh) fed by bindless s_buffer_load,
+        # root SRV > 64 KiB, PerVertexKHR PS, depth-only MS); skipped (77) without Vulkan + VK_EXT_mesh_shader.
+        add_executable(test_d3d12_mesh tests/test_d3d12_mesh.cpp)
+        target_link_libraries(test_d3d12_mesh PRIVATE ame_xbox ZLIB::ZLIB)
+        ame_configure_warnings(test_d3d12_mesh)
+        add_test(NAME d3d12_mesh COMMAND test_d3d12_mesh)
+        add_test(NAME d3d12_mesh_amd COMMAND test_d3d12_mesh)
+        add_test(NAME d3d12_mesh_vvl COMMAND test_d3d12_mesh)
+        add_test(NAME d3d12_mesh_amd_vvl COMMAND test_d3d12_mesh)
+        set_tests_properties(d3d12_mesh d3d12_mesh_amd d3d12_mesh_vvl d3d12_mesh_amd_vvl PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(d3d12_mesh_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+        set_tests_properties(d3d12_mesh_vvl PROPERTIES ENVIRONMENT
+            "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
+        set_tests_properties(d3d12_mesh_amd_vvl PROPERTIES ENVIRONMENT
+            "AME_VK_DEVICE=AMD;AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
 
         # d3d12_xs compute end to end on Vulkan with a real shaders.rpf program; skipped (77) without
         # AME_SHADERS_RPF or a usable Vulkan device.

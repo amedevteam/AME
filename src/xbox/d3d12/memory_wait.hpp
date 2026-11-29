@@ -1,14 +1,17 @@
-// Wait32BitValueX / Wait64BitValueX: GPU work ordered against guest memory words.
+// Virtual-queue write ledger and memory-wait / fence-wait resolution (Wait32BitValueX, Wait64BitValueX, Fence).
 //
-// On the console the command processor polls the word (WAIT_REG_MEM); titles order queues with it, waiting for values
-// another queue's list writes bottom-of-pipe. Vulkan has no memory wait, so we resolve waits in three tiers:
-//   1. Pass immediately when the guest word already satisfies the compare (or the same queue already queued a
-//      satisfying GPU write earlier in its stream).
-//   2. Turn a wait on an already-submitted Write*BottomOfPipeX from another queue into a pure GPU-side Vulkan
-//      timeline semaphore wait on that producer's submission (zero CPU polling latency).
-//   3. Otherwise, park only that D3D12 queue's post-wait command buffers on the CPU (nothing blocked ever enters a
-//      shared VkQueue, eliminating W1 sharing deadlocks). The waiter thread wakes as soon as a producer submits a
-//      matching GPU write, the guest word changes, or the safety timeout fires.
+// Each D3D12 CommandQueueObj is a virtual queue (VQ) with its own monotonic timeline semaphore `vq_timeline`.
+// Pending BottomOfPipe writes and GPU fence signals are recorded in a non-lossy per-address ledger with three states
+// (`snapshotted` -> `translated` -> `submitted`). Guards evaluate in five rules:
+//   1. Earlier `translated`/`submitted` write on the same VQ (stream order).
+//   2. Guest memory already satisfies the compare.
+//   3. Known `submitted` GPU producer on another VQ: pure GPU timeline semaphore wait on unshared VkQueues, or CPU
+//      `WAIT_ANY` semaphore wait on shared VkQueues so co-tenants never head-of-line block each other.
+//   4. Known `snapshotted` producer not yet submitted: park this VQ on CPU until the producer submits.
+//   5. Unknown producer (e.g. GTA 6's CPU-written frame gate or shader atomics): park this VQ on CPU and wake on
+//      ledger updates, `VK_SEMAPHORE_WAIT_ANY_BIT` queue completions, or guest memory changes.
+// By default waits never release early on timeout; after 2 s with no progress a wait-for graph dump is logged. Setting
+// `AME_GPU_WAIT_TIMEOUT_MS` opts into debug/test timeout release.
 
 #pragma once
 
@@ -17,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <utility>
 
 namespace ame::xbox::d3d12
@@ -37,39 +41,56 @@ namespace ame::xbox::d3d12
     {
         enum class Action : uint8_t
         {
-            pass,     // word already passes (or same-queue GPU write already satisfies it)
-            gpu_wait, // wait on an already-submitted producer's progress timeline semaphore
-            park,     // park this D3D12 queue's post-wait work on the CPU until satisfied
+            pass,     // word already passes (or same-VQ GPU write already satisfies it)
+            gpu_wait, // wait on an already-submitted producer VQ's timeline semaphore
+            park,     // park this D3D12 VQ on CPU until satisfied
         };
         Action action{Action::pass};
         VkSemaphore wait_semaphore{VK_NULL_HANDLE};
         uint64_t wait_value{0};
-        uint64_t same_queue_not_before{0};
+        uint64_t own_entry_id{0}; // non-zero when parked behind an earlier lowering write on the same VQ
     };
+
+    // Allocates a unique monotonic virtual-queue identifier for a D3D12 CommandQueueObj.
+    uint64_t allocateVirtualQueueId() noexcept;
 
     // (value & mask) <func> reference, as WAIT_REG_MEM compares. An unknown function passes.
     bool memoryWaitPasses(uint32_t func, uint64_t value, uint64_t reference, uint64_t mask) noexcept;
     // Reads the word from guest memory; an unreadable word does not pass.
     bool memoryWaitPassesNow(const MemoryWait& w) noexcept;
 
-    // Decides whether `w` on `queue` passes now, can be lowered to a GPU timeline wait on a known producer, or must
-    // park on the CPU.
-    WaitResolution resolveMemoryWait(VkBackend& vk, VkQueueState& queue, const MemoryWait& w);
+    // True when `va` has been waited on with a non-monotonic comparison (EQUAL, NOT_EQUAL, LESS, LESS_EQUAL), so
+    // producers cut segments after BottomOfPipe writes to `va`.
+    bool isWatchedNonMonotonic(uint64_t va) noexcept;
 
-    // Callback invoked once a parked wait is satisfied (or times out). When satisfied by a newly-submitted producer
-    // GPU write, `gpu_wait` carries `{producer.progress, producer_submission}` so the unparked submission orders
-    // directly on the GPU without waiting for host visibility.
+    // Pre-scans a BottomOfPipe / GPU fence write into the ledger as `snapshotted` when work is enqueued on `vq_id`.
+    uint64_t noteSnapshottedWrite(uint64_t vq_id, uint64_t va, uint64_t value, uint32_t bytes = 8);
+    // Marks a previously snapshotted write as `translated` in the segment currently being recorded on its VQ.
+    void noteTranslatedWrite(uint64_t entry_id, uint64_t va, bool gpu_write);
+    // Promotes translated writes of a segment to `submitted` right after vkQueueSubmit2 signals `(vq_sem, vq_point)`.
+    void promoteWritesToSubmitted(VkBackend& vk, std::span<const std::pair<uint64_t, uint64_t>> entry_vas,
+                                  VkSemaphore vq_sem, uint64_t vq_point);
+    // Marks a CPU-fallback write (`!gpu_write`) as landed in guest memory and wakes parked waiters.
+    void noteCpuWriteLanded(uint64_t entry_id, uint64_t va);
+
+    // Evaluates guard rules 1-5 for `w` on `(vq_id, vk_queue)`.
+    WaitResolution resolveMemoryWait(VkBackend& vk, uint64_t vq_id, VkQueueState& vk_queue, const MemoryWait& w);
+
+    // Callback invoked once a parked gate is satisfied (or released by opt-in debug timeout / device loss).
     using UnparkFn = std::function<void(std::optional<std::pair<VkSemaphore, uint64_t>> gpu_wait)>;
 
-    // Parks one gate for the D3D12 queue identified by `d3d_queue_key` on the CPU waiter thread.
-    void parkMemoryWait(VkBackend& vk, void* d3d_queue_key, VkQueueState& vk_queue, const MemoryWait& w,
-                        uint64_t same_queue_not_before, UnparkFn unpark);
+    // Parks one gate for the D3D12 queue `vq_id` (`d3d_queue_key`).
+    void parkMemoryWait(VkBackend& vk, uint64_t vq_id, uint32_t queue_type, void* d3d_queue_key,
+                        VkQueueState& vk_queue, const MemoryWait& w, uint64_t own_entry_id, UnparkFn unpark);
 
-    // Records a Write*BottomOfPipeX of `value` (`bytes` = 4 or 8) to `va` translated for the next submission on `queue`
-    // (requires queue.submit_mutex). `gpu_write` is true when the write is a GPU command (vkCmdFillBuffer/UpdateBuffer)
-    // rather than a CPU completion fallback.
-    void noteValueWrite(VkQueueState& queue, uint64_t va, uint64_t value, uint32_t bytes = 8, bool gpu_write = true);
-
-    // Wakes the waiter thread after a submission containing recorded value writes has been submitted to Vulkan.
+    // Wakes the ledger/completion waiter thread (e.g. after CPU Fence::Signal or ledger promotion).
     void notifyMemoryWaiters();
+
+    // Blocks the calling thread until `w` passes in guest memory (or `vk.deviceLost()`), waking via ledger / WAIT_ANY
+    // completions rather than busy-polling. Used for synchronous CPU fence waits (`SetEventOnCompletion(..., nullptr)`).
+    void waitForMemoryCondition(VkBackend& vk, const MemoryWait& w);
+
+    // Sleeps until a ledger notification, a GPU queue completion (`WAIT_ANY`), or `max_wait_us` elapses. Used by the
+    // asynchronous guest-event fence waiter thread.
+    void waitAnyCompletionOrNotify(VkBackend* vk, uint64_t max_wait_us);
 } // namespace ame::xbox::d3d12

@@ -1548,13 +1548,45 @@ namespace
             };
             if (auto c = compileGfxCase(p, "gfx_ngg_mesh"))
             {
+                const std::string text = ame::shader::disassembleSpirv(c->spirv);
+                std::vector<std::string> prim_ptrs;
+                size_t prim_stores = 0;
+                for (size_t pos = 0; pos < text.size();)
+                {
+                    const size_t eol = text.find('\n', pos);
+                    const std::string_view line(text.data() + pos,
+                                                (eol == std::string::npos ? text.size() : eol) - pos);
+                    if (line.find("OpAccessChain ") != std::string_view::npos &&
+                        line.find("%gl_PrimitiveTriangleIndicesEXT") != std::string_view::npos)
+                    {
+                        const size_t pct = line.find('%');
+                        const size_t eq = line.find(" =");
+                        if (pct != std::string_view::npos && eq != std::string_view::npos && eq > pct)
+                        {
+                            prim_ptrs.emplace_back(line.substr(pct, eq - pct));
+                        }
+                    }
+                    else if (const size_t st = line.find("OpStore "); st != std::string_view::npos)
+                    {
+                        for (const auto& ptr : prim_ptrs)
+                        {
+                            if (line.find(ptr + " ", st) != std::string_view::npos)
+                            {
+                                ++prim_stores;
+                            }
+                        }
+                    }
+                    if (eol == std::string::npos) break;
+                    pos = eol + 1;
+                }
                 const bool good = expectText(*c, "gfx_ngg_mesh",
                                               {"OpEntryPoint MeshEXT", "OutputTrianglesEXT", "OpSetMeshOutputsEXT",
                                                "BuiltIn PrimitiveTriangleIndicesEXT", "BuiltIn CullPrimitiveEXT",
                                                "OpDecorate %param0 Location 0"}) &&
                                   (c->interface.required_features & ame::shader::graphics_feature::mesh_shader) != 0u &&
-                                  c->interface.mesh_max_primitives == 128;
-                if (!good) std::cerr << "[FAIL] gfx_ngg_mesh: interface\n";
+                                  c->interface.mesh_max_primitives == 128 &&
+                                  prim_stores >= 2u; // prolog zero-init + explicit exp prim
+                if (!good) std::cerr << "[FAIL] gfx_ngg_mesh: interface (prim_stores=" << prim_stores << ")\n";
                 else std::cout << "[PASS] gfx_ngg_mesh\n";
                 ok &= good;
             }
@@ -2263,9 +2295,12 @@ namespace
             0xF09C0F08u, 0x01040402u,    // image_sample_lz v[4:7], v[2:3], s[16:23], s[32:35] dmask:0xf dim:2D
             0xE0002000u, 0x80090800u,    // buffer_load_format_x v8, v0, s[36:39], 0 idxen
             0xE0301000u, 0x800A0900u,    // buffer_load_dword v9, v0, s[40:43], 0 offen
+            0xF4200B14u, 0xFA000000u,    // s_buffer_load_dword s44, s[40:43], 0x0 (bindless SMEM load)
+            0xBF8CC07Fu,                 // s_waitcnt lgkmcnt(0)
             0xBF8C3F70u,                 // s_waitcnt vmcnt(0)
             0x06081104u,                 // v_add_f32 v4, v4, v8
             0x060A1305u,                 // v_add_f32 v5, v5, v9
+            0x060C0C2Cu,                 // v_add_f32 v6, s44, v6
             0x7E140280u,                 // v_mov_b32 v10, 0
             0x7E160280u,                 // v_mov_b32 v11, 0
             0xF0201F08u, 0x0006040Au,    // image_store v[4:7], v[10:11], s[24:31] dmask:0xf dim:2D unorm
@@ -2290,10 +2325,19 @@ namespace
         root[2].user_sgprs = 4u;
 
         const auto plan = ame::shader::analyzeResources(*dec, root);
-        if (!plan.hasBindlessResources() || !plan.hasBindlessSamplers() || !plan.bindlessResourceIndir() ||
-            !plan.bindlessSamplerIndir())
+        size_t fallbacks = 0;
+        for (const auto& b : plan.bindings)
         {
-            std::cerr << "[FAIL] whole_heap_bindless: missing bindless indirection bindings\n";
+            if (b.is_fallback)
+            {
+                ++fallbacks;
+            }
+        }
+        if (!plan.hasBindlessResources() || !plan.hasBindlessSamplers() || !plan.bindlessResourceIndir() ||
+            !plan.bindlessSamplerIndir() || fallbacks != 0u)
+        {
+            std::cerr << "[FAIL] whole_heap_bindless: missing bindless indirection or unexpected fallback ("
+                      << fallbacks << ")\n";
             return false;
         }
         auto lifted = ame::shader::ir::liftProgram(*dec, &err);
@@ -2372,6 +2416,178 @@ namespace
         std::cout << "[PASS] whole_heap_bindless (Set 1/2 canonical bindless pools + heap typed table, spirv-val clean)\n";
         return true;
     }
+
+    // ACCC/FSPX container metadata (entry kind 7, 0x41 records, COMPUTE_PGM_RSRC2 LDS_SIZE), coalesced
+    // s_load_dwordx16 descriptor fetches, and inline static samplers built via s_movk_i32 + s_bfm_b32 + s_mov_b64.
+    bool testFspxAndCoalescedDescriptors()
+    {
+        auto push_u32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+            const size_t at = buf.size();
+            buf.resize(at + 4);
+            std::memcpy(buf.data() + at, &v, 4);
+        };
+
+        // Synthetic GFX10.3 CS reading root CBV at s[8:9] (slot 3), coalesced s_load_dwordx16 from table s5 (+0x20 ->
+        // s[40:47] and +0x40 -> s[48:55]), and an inline static sampler in s[16:19] via s_bfm_b32 + s_mov_b64.
+        const std::vector<uint32_t> code = {
+            0xBE8A03C1u,               // s_mov_b32 s10, -1
+            0xBE8B03FFu, 0x31016FACu,  // s_mov_b32 s11, 0x31016fac
+            0xF42C0404u, 0xFA000040u,  // s_buffer_load_dwordx8 s[16:23], s[8:11], 0x40
+            0xBE8C0305u,               // s_mov_b32 s12, s5
+            0xBE8D0380u,               // s_mov_b32 s13, 0
+            0xF4100A06u, 0xFA000020u,  // s_load_dwordx16 s[40:55], s[12:13], 0x20
+            0xF0001308u, 0x000A0A14u,  // image_load v[10:11], v[20:21], s[40:47] dmask:0x3 dim:2D unorm
+            0xB0103092u,               // s_movk_i32 s16, 0x3092
+            0x92118C8Cu,               // s_bfm_b32 s17, 12, 12  -> 0x00FFF000
+            0xBE9204FFu, 0x18500000u,  // s_mov_b64 s[18:19], 0x18500000
+            0xF09C0708u, 0x008C1A0Cu,  // image_sample_lz v[26:28], v[12:13], s[48:55], s[16:19] dmask:0x7 dim:2D
+            0xBF810000u,               // s_endpgm
+        };
+
+        // Entry 0: packet (28 bytes): 256x1x1, wave32 (flags bit 4), VGPRs, rsrc2 with USER_SGPR=14 & LDS_SIZE=3 (1536 B).
+        std::vector<uint8_t> packet;
+        push_u32(packet, 0x4005CF00u);
+        push_u32(packet, 0x6C090102u);
+        push_u32(packet, 0u);
+        push_u32(packet, (1u << 16) | 256u);
+        push_u32(packet, (0x0010u << 16) | 1u);
+        push_u32(packet, 0x402C0345u);
+        push_u32(packet, 0x0001819Cu); // USER_SGPR=14, TGID_X/Y, LDS_SIZE=3 -> 1536 bytes
+
+        // Entry 7: meta with 0x40 header + 4 x 0x41 records (static sampler, two SRV 2D textures at +8/+16 dw, root CBV).
+        std::vector<uint8_t> meta;
+        const uint32_t rec_count = 4u;
+        push_u32(meta, 0x00000403u);
+        push_u32(meta, 4u + rec_count * 32u);
+        push_u32(meta, static_cast<uint32_t>(code.size()));
+        push_u32(meta, 0u);
+        push_u32(meta, 0u);
+        push_u32(meta, ((rec_count * 8u) << 12) | 0x440u);
+        auto push_rec41 = [&](uint8_t res_type, uint8_t root_type, uint32_t off_dw, uint32_t reg, uint32_t stride,
+                              uint8_t desc_dw, uint8_t ud, uint8_t slot) {
+            push_u32(meta, 0x41u);
+            push_u32(meta, uint32_t(res_type) | (uint32_t(root_type) << 8));
+            push_u32(meta, off_dw);
+            push_u32(meta, reg);
+            push_u32(meta, stride);
+            push_u32(meta, uint32_t(desc_dw) | (uint32_t(ud) << 8) | (uint32_t(slot) << 16));
+            push_u32(meta, 0xFFFFFFFFu);
+            push_u32(meta, 0u);
+        };
+        push_rec41(1u, 4u, 0u, 0u, 0u, 4u, 0u, 0u);   // static sampler
+        push_rec41(0u, 3u, 8u, 1u, 4u, 8u, 5u, 1u);   // SRV t1 @ table s5 +8 dw (+0x20 B)
+        push_rec41(0u, 3u, 16u, 2u, 4u, 8u, 5u, 1u);  // SRV t2 @ table s5 +16 dw (+0x40 B)
+        push_rec41(2u, 1u, 0u, 1u, 0u, 2u, 8u, 3u);   // root CBV b1 @ s[8:9], slot 3
+
+        // Build FSPX payload (3 entries: 0=packet, 6=code, 7=meta).
+        std::vector<uint8_t> fspx;
+        const uint32_t hdr_size = 0x10u + 3u * 16u;
+        const uint32_t pkt_off = hdr_size;
+        const uint32_t code_off = pkt_off + static_cast<uint32_t>(packet.size());
+        const uint32_t code_bytes = static_cast<uint32_t>(code.size() * 4u);
+        const uint32_t meta_off = code_off + code_bytes;
+        fspx.insert(fspx.end(), {'F', 'S', 'P', 'X'});
+        push_u32(fspx, 1u);
+        push_u32(fspx, 3u);
+        push_u32(fspx, meta_off + static_cast<uint32_t>(meta.size()));
+        push_u32(fspx, 0u); push_u32(fspx, pkt_off); push_u32(fspx, static_cast<uint32_t>(packet.size())); push_u32(fspx, 0u);
+        push_u32(fspx, 6u); push_u32(fspx, code_off); push_u32(fspx, code_bytes); push_u32(fspx, 0u);
+        push_u32(fspx, 7u); push_u32(fspx, meta_off); push_u32(fspx, static_cast<uint32_t>(meta.size())); push_u32(fspx, 0u);
+        fspx.insert(fspx.end(), packet.begin(), packet.end());
+        const auto* cb = reinterpret_cast<const uint8_t*>(code.data());
+        fspx.insert(fspx.end(), cb, cb + code_bytes);
+        fspx.insert(fspx.end(), meta.begin(), meta.end());
+
+        // Wrap in minimal 1-part DXBC container with ACCC chunk.
+        std::vector<uint8_t> dxbc;
+        dxbc.insert(dxbc.end(), {'D', 'X', 'B', 'C'});
+        dxbc.resize(20, 0); // 16-byte hash
+        push_u32(dxbc, 1u);
+        const uint32_t part_off = 36u;
+        const uint32_t total_size = part_off + 8u + static_cast<uint32_t>(fspx.size());
+        push_u32(dxbc, total_size);
+        push_u32(dxbc, 1u);
+        push_u32(dxbc, part_off);
+        dxbc.insert(dxbc.end(), {'A', 'C', 'C', 'C'});
+        push_u32(dxbc, static_cast<uint32_t>(fspx.size()));
+        dxbc.insert(dxbc.end(), fspx.begin(), fspx.end());
+
+        std::string err;
+        auto cont = DxbcContainer::parse(dxbc, &err);
+        if (!cont)
+        {
+            std::cerr << "[FAIL] fspx_metadata: parseDxbc failed: " << err << "\n";
+            return false;
+        }
+        auto progs = ame::shader::extractXboxPrograms(*cont, &err);
+        if (!progs || progs->size() != 1u)
+        {
+            std::cerr << "[FAIL] fspx_metadata: extractXboxPrograms failed: " << err << "\n";
+            return false;
+        }
+        const auto& prog = (*progs)[0];
+        if (prog.lds_bytes != 1536u || prog.root_layout.size() != 4u || prog.used_resources.size() != 4u)
+        {
+            std::cerr << "[FAIL] fspx_metadata: lds=" << prog.lds_bytes << " rl=" << prog.root_layout.size()
+                      << " ur=" << prog.used_resources.size() << "\n";
+            return false;
+        }
+        auto decoded = ame::shader::gfx10::decodeProgram(prog.code, &err);
+        if (!decoded)
+        {
+            std::cerr << "[FAIL] fspx_metadata: decode failed: " << err << "\n";
+            return false;
+        }
+        const auto plan =
+            ame::shader::analyzeResources(*decoded, prog.root_layout, prog.used_resources, prog.compute_pgm_rsrc2);
+        if (plan.oracle_abi)
+        {
+            std::cerr << "[FAIL] fspx_metadata: expected oracle_abi == false\n";
+            return false;
+        }
+        bool saw_t1 = false, saw_t2 = false, saw_cbv = false, saw_smp = false;
+        for (const auto& b : plan.bindings)
+        {
+            if (b.is_fallback)
+            {
+                std::cerr << "[FAIL] fspx_metadata: unexpected fallback binding " << b.debug_name << "\n";
+                return false;
+            }
+            if (b.kind == ame::shader::ResourceKind::sampled_image && b.user_data_dword == 5u &&
+                b.table_offset_bytes == 0x20u)
+            {
+                saw_t1 = true;
+            }
+            if (b.kind == ame::shader::ResourceKind::sampled_image && b.user_data_dword == 5u &&
+                b.table_offset_bytes == 0x40u)
+            {
+                saw_t2 = true;
+            }
+            if (b.is_root_descriptor && b.user_data_dword == 8u)
+            {
+                saw_cbv = true;
+            }
+            if (b.kind == ame::shader::ResourceKind::sampler && b.has_inline_desc && b.inline_desc[0] == 0x3092u &&
+                b.inline_desc[1] == 0x00FFF000u && b.inline_desc[2] == 0x18500000u && b.inline_desc[3] == 0u)
+            {
+                saw_smp = true;
+            }
+        }
+        if (!saw_t1 || !saw_t2 || !saw_cbv || !saw_smp)
+        {
+            std::cerr << "[FAIL] fspx_metadata: missing binding (t1=" << saw_t1 << " t2=" << saw_t2
+                      << " cbv=" << saw_cbv << " smp=" << saw_smp << ")\n";
+            return false;
+        }
+        auto compiled = ame::shader::compileXboxProgram(prog, &err);
+        if (!compiled || !validateSpirvWithTool(compiled->words, "fspx_metadata"))
+        {
+            std::cerr << "[FAIL] fspx_metadata: compile/validate failed: " << err << "\n";
+            return false;
+        }
+        std::cout << "[PASS] fspx_metadata (FSPX 0x41 layout, LDS, coalesced s_load_dwordx16, inline static sampler)\n";
+        return true;
+    }
 } // namespace
 
 int main()
@@ -2385,6 +2601,7 @@ int main()
     ok &= testSsaWidePhi();
     ok &= testStructuredCfg();
     ok &= testWholeHeapBindless();
+    ok &= testFspxAndCoalescedDescriptors();
     if (!ok)
     {
         std::cerr << "Shader tests FAILED.\n";

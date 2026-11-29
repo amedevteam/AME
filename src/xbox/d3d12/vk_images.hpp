@@ -13,6 +13,8 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -63,6 +65,7 @@ namespace ame::xbox::d3d12
         bool layout_ready{false}; // in VK_IMAGE_LAYOUT_GENERAL, where every image stays
         bool loaded{false};       // guest memory copied in, or the GPU produced the contents
         bool gpu_written{false};  // rendered or stored to: the shadow is newer than guest memory
+        bool zero_copy{false};    // directly bound to guest pages via VK_EXT_image_drm_format_modifier (UMA)
         // CPU-written contents, so that textures the title rewrites (video frames, streamed mips, UI atlases) are
         // uploaded again: the bytes uploaded and either a page write watch over them and their aliases, checked on
         // the first use in each ExecuteCommandLists, or where that is unavailable a fingerprint, checked on the first
@@ -113,18 +116,36 @@ namespace ame::xbox::d3d12
         // a compute shader and push constants, so callers rebind theirs afterwards.
         void prepare(VkCommandBuffer cb, VkGuestImage& img, bool load,
                      std::vector<std::function<void()>>* after_submission = nullptr);
+        // Optional submission splitter for prepareBatch(): submits the current command buffer and returns a fresh one
+        // on the same queue (with an ALL_COMMANDS barrier) so huge texture upload waves stay well below kernel/driver
+        // GPU job timeouts without multiplying staging buffers.
+        struct PrepareSplit
+        {
+            std::function<VkCommandBuffer()> split_cb{};
+            uint32_t max_tasks_per_chunk{0};
+            VkDeviceSize max_bytes_per_chunk{0};
+        };
+
         // Batched form of prepare(): batches layout transitions into one barrier and reuses a single bounded detile
         // scratch buffer across waves so preparing thousands of textures does not multiply staging allocations.
         void prepareBatch(VkCommandBuffer cb, std::span<const std::pair<VkGuestImage*, bool>> items,
-                          std::vector<std::function<void()>>* after_submission = nullptr);
+                          std::vector<std::function<void()>>* after_submission = nullptr,
+                          const PrepareSplit* split = nullptr);
         bool needsPrepare(VkGuestImage& img, bool load) noexcept;
         // PresentX: fingerprinted images are compared with guest memory again on their next use, and cold shadow
         // images / idle device-local staging buffers are demoted or trimmed under VRAM pressure.
         void nextFrame();
+        uint64_t currentFrame() const noexcept { return frame_.load(std::memory_order_relaxed); }
         // ExecuteCommandLists: watched images are checked again on their next use.
         void nextSubmission() noexcept { submission_.fetch_add(1, std::memory_order_relaxed); }
+        // Coalesced guest-write harvest (caller holds mutex()): sweeps all uffd_wp ranges in contiguous spans,
+        // marks affected images needing re-upload, and appends them to `dirty_out`. Returns false when the active
+        // write tracker does not support coalesced harvesting.
+        bool harvestGuestWrites(std::vector<VkGuestImage*>& dirty_out);
         // Monotonic counter bumped whenever the image map inserts, replaces, or forgets entries.
         uint64_t generation() const noexcept { return generation_.load(std::memory_order_relaxed); }
+        // Monotonic counter bumped only when an existing image is replaced or forgotten (never on brand-new inserts).
+        uint64_t replaceGeneration() const noexcept { return replace_generation_.load(std::memory_order_acquire); }
         // Mapping coverage of a guest range (unmapped / partial / full). When installed, prepare() skips unmapped
         // virtual textures and uploads only resident mip levels of partially-mapped (streamed) textures.
         enum class RangeMapping : uint8_t
@@ -152,6 +173,7 @@ namespace ame::xbox::d3d12
         // pattern is unknown.
         uint64_t detiledLevels() const noexcept { return detiled_levels_.load(std::memory_order_relaxed); }
         uint64_t undetiledLevels() const noexcept { return undetiled_levels_.load(std::memory_order_relaxed); }
+        uint64_t zeroCopyImages() const noexcept { return zero_copy_images_.load(std::memory_order_relaxed); }
 
         // Images overlapping [va, va + size) are dropped (resource destroyed or memory remapped); their Vulkan
         // objects go once the work submitted so far completes.
@@ -187,7 +209,11 @@ namespace ame::xbox::d3d12
             bool device_local{false};
         };
 
+        std::unique_ptr<VkGuestImage> tryCreateZeroCopy(const VkImageDesc& sanitized, ImageRole effective_role,
+                                                        uint64_t cur_frame);
         void destroy(VkGuestImage& img) noexcept;
+        void unwatchLocked(VkGuestImage& img) noexcept;
+        void detachImageLocked(VkGuestImage& img) noexcept;
         void reapLocked();
         void trimDeviceLocalStaging();
         // Marks a loaded, CPU-written image for upload when its guest memory changed since (once per frame).
@@ -227,6 +253,8 @@ namespace ame::xbox::d3d12
         VkDeviceSize staging_free_bytes_{0};
         std::atomic<uint64_t> detiled_levels_{0};
         std::atomic<uint64_t> undetiled_levels_{0};
+        std::atomic<uint64_t> zero_copy_images_{0};
+        bool zero_copy_enabled_{false};
         std::atomic<int> pins_{0};
         std::atomic<uint64_t> frame_{1};
         std::atomic<uint64_t> submission_{1};
@@ -234,11 +262,15 @@ namespace ame::xbox::d3d12
         std::atomic<uint64_t> hashed_bytes_{0};
         std::atomic<uint64_t> watch_checks_{0};
         std::atomic<uint64_t> generation_{1};
+        std::atomic<uint64_t> replace_generation_{1};
         AliasSource alias_source_{};
         MappingQuery mapping_query_{};
         uint64_t max_guest_span_{0};
         std::mutex changes_mutex_{};
         std::vector<platform::WriteRange> mapping_changes_{};
         std::atomic<bool> mapping_changes_pending_{false};
+        std::unordered_map<platform::WriteTracker::WatchId, VkGuestImage*> by_watch_{};
+        std::unordered_set<VkGuestImage*> dirty_images_{};
+        uint64_t harvested_submission_{0};
     };
 } // namespace ame::xbox::d3d12

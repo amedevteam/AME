@@ -26,6 +26,7 @@ namespace ame::xbox
     void registerWs232Exports(HleRegistry& reg);
     void registerSystemDllExports(HleRegistry& reg);
     void registerUser32Exports(HleRegistry& reg);
+    void registerFidelityfxExports(HleRegistry& reg);
 
     // Copies between host memory and console physical pages (frame numbers from XMemAllocatePhysicalPages),
     // starting `page_offset` bytes into the first page. False if a page is not allocated.
@@ -47,6 +48,8 @@ namespace ame::xbox
     // True when every byte of [va, va + size) lies inside mapped console GPU-visible memory.
     // Rejects unmapped, partially mapped, reserved-only, and PE-image ranges.
     bool xmemRangeMapped(uint64_t va, uint64_t size) noexcept;
+    // Returns the number of contiguous mapped GPU-visible bytes starting at `va`, capped at `max_bytes` (0 if unmapped).
+    uint64_t xmemMappedSpan(uint64_t va, uint64_t max_bytes) noexcept;
     // The physical page behind each mapped 64 KiB page of `va`, for GPU imports that cannot go through the
     // (possibly page-by-page) guest mapping itself. False if a page is not mapped.
     struct XmemPageView
@@ -100,6 +103,8 @@ namespace ame::xbox
     void xasyncShutdown() noexcept;
     // Stops the d3d12_xs fence waiter and drains the GPU.
     void graphicsShutdown() noexcept;
+    // Releases opt-in FidelityFX upscaler contexts.
+    void fidelityfxShutdown() noexcept;
     // Stops the GameInput device-callback thread.
     void gameinputShutdown() noexcept;
 } // namespace ame::xbox

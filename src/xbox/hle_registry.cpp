@@ -75,6 +75,7 @@ namespace ame::xbox
         registerWs232Exports(*this);
         registerSystemDllExports(*this);
         registerUser32Exports(*this);
+        registerFidelityfxExports(*this);
     }
 
     void HleRegistry::registerExport(std::string_view dll, std::string_view symbol, uint64_t fn_addr,
@@ -188,7 +189,8 @@ namespace ame::xbox
     }
 
     size_t HleRegistry::installGuestImages(nt::Vfs& fs, std::string_view system_dir,
-                                              std::span<const pe::Image* const> importers, std::string* error)
+                                           std::span<const pe::Image* const> importers, std::string* error,
+                                           std::string_view package_dir)
     {
         static std::mutex install_mutex;
         std::lock_guard lock(install_mutex);
@@ -240,6 +242,12 @@ namespace ame::xbox
         {
             dir.pop_back();
         }
+        std::string pkg_dir(package_dir);
+        while (!pkg_dir.empty() && (pkg_dir.back() == '\\' || pkg_dir.back() == '/'))
+        {
+            pkg_dir.pop_back();
+        }
+        const bool check_pkg_shadow = !pkg_dir.empty() && lower(pkg_dir) != lower(dir);
 
         // Export tables of the sysroot DLLs that forwarding DLLs point at, loaded on first use.
         std::unordered_map<std::string, std::optional<pe::Image>> host_images;
@@ -347,6 +355,15 @@ namespace ame::xbox
                 return installed;
             }
             fs.mountPath(dir + "\\" + mod.display_name, host_path);
+            if (check_pkg_shadow)
+            {
+                const std::string pkg_path = pkg_dir + "\\" + mod.display_name;
+                if (auto existing = fs.resolve(pkg_path); existing && existing->exists && !existing->is_directory)
+                {
+                    fs.mountPath(pkg_path, host_path);
+                    AME_LOG_INFO("xbox", "Shadowing package DLL %s with synthesized HLE image", pkg_path.c_str());
+                }
+            }
             ++installed;
         }
         AME_LOG_INFO("xbox", "Installed %zu synthesized HLE DLL images under %s", installed, dir.c_str());

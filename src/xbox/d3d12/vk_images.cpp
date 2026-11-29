@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <cstdio>
@@ -81,6 +82,17 @@ namespace ame::xbox::d3d12
             return (v + a - 1) / a * a;
         }
 
+        constexpr uint64_t alignDown(uint64_t v, uint64_t a) noexcept
+        {
+            return v & ~(a - 1);
+        }
+
+        // AMD DRM format modifiers matching Xbox Series / GFX10 pipe-independent swizzle modes (drm_fourcc.h):
+        //   vendor = AMD (0x02 << 56), tile_version = GFX9 (1) for pipe-independent 64KB_S (9) and 64KB_D (10).
+        constexpr uint64_t kDrmModLinear = 0ull;
+        constexpr uint64_t kDrmModAmd64kS = 0x0200000000000901ull;
+        constexpr uint64_t kDrmModAmd64kD = 0x0200000000000A01ull;
+
         bool isDepth(VkFormat f) noexcept
         {
             switch (f)
@@ -116,6 +128,14 @@ namespace ame::xbox::d3d12
         vkGetPhysicalDeviceProperties(vk_.physicalDevice(), &props);
         max_sampler_anisotropy_ = std::max(1.0f, props.limits.maxSamplerAnisotropy);
         max_sampler_lod_bias_ = std::max(0.0f, props.limits.maxSamplerLodBias);
+        const char* zc_env = std::getenv("AME_ZERO_COPY_IMAGES");
+        const bool zc_off = zc_env && (zc_env[0] == '0' || std::strcmp(zc_env, "off") == 0);
+        zero_copy_enabled_ = !zc_off && vk_.isIntegratedGpu() && vk_.isRadv() && vk_.imageDrmFormatModifier();
+        if (zero_copy_enabled_)
+        {
+            AME_LOG_INFO("d3d12_xs",
+                         "zero-copy UMA images enabled (VK_EXT_image_drm_format_modifier: LINEAR, 64KB_S, 64KB_D)");
+        }
     }
 
     VkImageCache::~VkImageCache()
@@ -329,15 +349,30 @@ namespace ame::xbox::d3d12
         if (img.memory != VK_NULL_HANDLE)
         {
             vkFreeMemory(d, img.memory, nullptr);
-            mem_stats::sub(mem_stats::Category::vk_images, static_cast<int64_t>(img.memory_bytes));
+            if (img.memory_bytes != 0)
+            {
+                mem_stats::sub(mem_stats::Category::vk_images, static_cast<int64_t>(img.memory_bytes));
+            }
         }
         img.image = VK_NULL_HANDLE;
         img.memory = VK_NULL_HANDLE;
+        detachImageLocked(img);
+    }
+
+    void VkImageCache::unwatchLocked(VkGuestImage& img) noexcept
+    {
         if (img.watch)
         {
+            by_watch_.erase(img.watch);
             platform::WriteTracker::instance().unwatch(img.watch);
             img.watch = 0;
         }
+    }
+
+    void VkImageCache::detachImageLocked(VkGuestImage& img) noexcept
+    {
+        unwatchLocked(img);
+        dirty_images_.erase(&img);
     }
 
     void VkImageCache::reapLocked()
@@ -361,6 +396,7 @@ namespace ame::xbox::d3d12
 
     VkGuestImage* VkImageCache::find(uint64_t va, uint32_t width, uint32_t height)
     {
+        applyMappingChangesLocked();
         auto [lo, hi] = images_.equal_range(va);
         for (auto it = lo; it != hi; ++it)
         {
@@ -372,8 +408,456 @@ namespace ame::xbox::d3d12
         return nullptr;
     }
 
+    std::unique_ptr<VkGuestImage> VkImageCache::tryCreateZeroCopy(const VkImageDesc& sanitized,
+                                                                  ImageRole effective_role, uint64_t cur_frame)
+    {
+        if (!zero_copy_enabled_ || sanitized.type != VK_IMAGE_TYPE_2D ||
+            sanitized.samples != VK_SAMPLE_COUNT_1_BIT || isDepth(sanitized.format) || sanitized.block_compressed)
+        {
+            return nullptr;
+        }
+        const TextureLayout* l = sanitized.layout;
+        if (!l || l->mips < sanitized.mips || l->size == 0)
+        {
+            return nullptr;
+        }
+        if (mapping_query_ && mapping_query_(sanitized.va, l->size) != RangeMapping::full)
+        {
+            return nullptr;
+        }
+
+        const uint32_t m0_sw = l->mip_levels[0].swizzle_mode;
+        uint64_t mod = 0;
+        bool explicit_linear = false;
+        if (m0_sw == xg::kSwizzleLinear)
+        {
+            if (sanitized.mips != 1u || l->mip_levels[0].pitch_bytes == 0u)
+            {
+                return nullptr;
+            }
+            if (sanitized.layers > 1u &&
+                l->array_slice_bytes != uint64_t{l->mip_levels[0].pitch_bytes} * sanitized.height)
+            {
+                return nullptr;
+            }
+            mod = kDrmModLinear;
+            explicit_linear = true;
+        }
+        else if (m0_sw == 9u || m0_sw == 10u)
+        {
+            if (l->mip_levels[0].offset != 0u || l->mip_levels[0].pitch_bytes == 0u)
+            {
+                return nullptr;
+            }
+            for (uint32_t m = 0; m < sanitized.mips; ++m)
+            {
+                if (l->mip_levels[m].swizzle_mode != m0_sw)
+                {
+                    return nullptr;
+                }
+            }
+            mod = (m0_sw == 9u) ? kDrmModAmd64kS : kDrmModAmd64kD;
+        }
+        else
+        {
+            return nullptr;
+        }
+
+        VkExternalMemoryHandleTypeFlagBits handle_type{};
+        VkDeviceSize granule = 0;
+        if (!vk_.chooseImageImportHandle(sanitized.va, l->size, handle_type, granule) || granule == 0)
+        {
+            return nullptr;
+        }
+        const uint64_t base_va = alignDown(sanitized.va, granule);
+        const uint64_t base_offset = sanitized.va - base_va;
+        if (!explicit_linear && base_offset != 0)
+        {
+            return nullptr;
+        }
+        const uint64_t plane_offset = base_offset + l->mip_levels[0].offset;
+        if (explicit_linear && (plane_offset % 256u) != 0)
+        {
+            return nullptr;
+        }
+
+        // Verify the physical device advertises this DRM modifier as single-plane with the required tiling features.
+        VkDrmFormatModifierPropertiesListEXT mod_list{};
+        mod_list.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+        VkFormatProperties2 fp2{};
+        fp2.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+        fp2.pNext = &mod_list;
+        vkGetPhysicalDeviceFormatProperties2(vk_.physicalDevice(), sanitized.format, &fp2);
+        if (mod_list.drmFormatModifierCount == 0)
+        {
+            return nullptr;
+        }
+        std::vector<VkDrmFormatModifierPropertiesEXT> mod_props(mod_list.drmFormatModifierCount);
+        mod_list.pDrmFormatModifierProperties = mod_props.data();
+        vkGetPhysicalDeviceFormatProperties2(vk_.physicalDevice(), sanitized.format, &fp2);
+        VkFormatFeatureFlags required_feats = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        if (effective_role == ImageRole::target)
+        {
+            required_feats |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+        }
+        if (effective_role == ImageRole::storage)
+        {
+            required_feats |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+        }
+        bool mod_ok = false;
+        for (const auto& mp : mod_props)
+        {
+            if (mp.drmFormatModifier == mod && mp.drmFormatModifierPlaneCount == 1u &&
+                (mp.drmFormatModifierTilingFeatures & required_feats) == required_feats)
+            {
+                mod_ok = true;
+                break;
+            }
+        }
+        if (!mod_ok)
+        {
+            return nullptr;
+        }
+
+        // Compatible mutable view formats for VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT (VUID-02313/02353 require a
+        // non-empty VkImageFormatListCreateInfo when VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT is set).
+        std::vector<VkFormat> view_formats;
+        auto add_fmt = [&](VkFormat f) {
+            if (std::find(view_formats.begin(), view_formats.end(), f) == view_formats.end())
+            {
+                view_formats.push_back(f);
+            }
+        };
+        add_fmt(sanitized.format);
+        switch (sanitized.format)
+        {
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_R8G8B8A8_SNORM:
+            add_fmt(VK_FORMAT_R8G8B8A8_UNORM);
+            add_fmt(VK_FORMAT_R8G8B8A8_SRGB);
+            add_fmt(VK_FORMAT_R8G8B8A8_UINT);
+            add_fmt(VK_FORMAT_R8G8B8A8_SINT);
+            add_fmt(VK_FORMAT_R8G8B8A8_SNORM);
+            break;
+        case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_SRGB:
+            add_fmt(VK_FORMAT_B8G8R8A8_UNORM);
+            add_fmt(VK_FORMAT_B8G8R8A8_SRGB);
+            break;
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8_UINT:
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8_SNORM:
+            add_fmt(VK_FORMAT_R8_UNORM);
+            add_fmt(VK_FORMAT_R8_UINT);
+            add_fmt(VK_FORMAT_R8_SINT);
+            add_fmt(VK_FORMAT_R8_SNORM);
+            break;
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R16_UINT:
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16_SNORM:
+        case VK_FORMAT_R16_SFLOAT:
+            add_fmt(VK_FORMAT_R16_UNORM);
+            add_fmt(VK_FORMAT_R16_UINT);
+            add_fmt(VK_FORMAT_R16_SINT);
+            add_fmt(VK_FORMAT_R16_SNORM);
+            add_fmt(VK_FORMAT_R16_SFLOAT);
+            break;
+        case VK_FORMAT_R8G8_UNORM:
+        case VK_FORMAT_R8G8_UINT:
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8_SNORM:
+            add_fmt(VK_FORMAT_R8G8_UNORM);
+            add_fmt(VK_FORMAT_R8G8_UINT);
+            add_fmt(VK_FORMAT_R8G8_SINT);
+            add_fmt(VK_FORMAT_R8G8_SNORM);
+            break;
+        case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32_SFLOAT:
+            add_fmt(VK_FORMAT_R32_UINT);
+            add_fmt(VK_FORMAT_R32_SINT);
+            add_fmt(VK_FORMAT_R32_SFLOAT);
+            break;
+        case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R16G16_UINT:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16_SNORM:
+        case VK_FORMAT_R16G16_SFLOAT:
+            add_fmt(VK_FORMAT_R16G16_UNORM);
+            add_fmt(VK_FORMAT_R16G16_UINT);
+            add_fmt(VK_FORMAT_R16G16_SINT);
+            add_fmt(VK_FORMAT_R16G16_SNORM);
+            add_fmt(VK_FORMAT_R16G16_SFLOAT);
+            break;
+        case VK_FORMAT_R16G16B16A16_UNORM:
+        case VK_FORMAT_R16G16B16A16_UINT:
+        case VK_FORMAT_R16G16B16A16_SINT:
+        case VK_FORMAT_R16G16B16A16_SNORM:
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+            add_fmt(VK_FORMAT_R16G16B16A16_UNORM);
+            add_fmt(VK_FORMAT_R16G16B16A16_UINT);
+            add_fmt(VK_FORMAT_R16G16B16A16_SINT);
+            add_fmt(VK_FORMAT_R16G16B16A16_SNORM);
+            add_fmt(VK_FORMAT_R16G16B16A16_SFLOAT);
+            break;
+        case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32_SFLOAT:
+            add_fmt(VK_FORMAT_R32G32_UINT);
+            add_fmt(VK_FORMAT_R32G32_SINT);
+            add_fmt(VK_FORMAT_R32G32_SFLOAT);
+            break;
+        case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_R32G32B32A32_SINT:
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+            add_fmt(VK_FORMAT_R32G32B32A32_UINT);
+            add_fmt(VK_FORMAT_R32G32B32A32_SINT);
+            add_fmt(VK_FORMAT_R32G32B32A32_SFLOAT);
+            break;
+        default:
+            break;
+        }
+        VkImageFormatListCreateInfo fmt_list{};
+        fmt_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+        fmt_list.viewFormatCount = static_cast<uint32_t>(view_formats.size());
+        fmt_list.pViewFormats = view_formats.data();
+
+        VkSharingMode sharing_mode = VK_SHARING_MODE_EXCLUSIVE;
+        uint32_t qf_count = 0;
+        const uint32_t* qf_indices = nullptr;
+        vk_.setSharing(sharing_mode, qf_count, qf_indices);
+
+        auto probe_ext = [&](VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties& out_ifp) {
+            VkImageFormatListCreateInfo fl = fmt_list;
+            fl.pNext = nullptr;
+            VkPhysicalDeviceImageDrmFormatModifierInfoEXT mi{};
+            mi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT;
+            mi.pNext = (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ? &fl : nullptr;
+            mi.drmFormatModifier = mod;
+            mi.sharingMode = sharing_mode;
+            mi.queueFamilyIndexCount = qf_count;
+            mi.pQueueFamilyIndices = qf_indices;
+            VkPhysicalDeviceExternalImageFormatInfo efi{};
+            efi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
+            efi.pNext = &mi;
+            efi.handleType = handle_type;
+            VkPhysicalDeviceImageFormatInfo2 ifi{};
+            ifi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+            ifi.pNext = &efi;
+            ifi.format = sanitized.format;
+            ifi.type = VK_IMAGE_TYPE_2D;
+            ifi.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+            ifi.usage = usage;
+            ifi.flags = flags;
+            VkExternalImageFormatProperties efp{};
+            efp.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+            VkImageFormatProperties2 ifp2{};
+            ifp2.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+            ifp2.pNext = &efp;
+            if (vkGetPhysicalDeviceImageFormatProperties2(vk_.physicalDevice(), &ifi, &ifp2) != VK_SUCCESS)
+            {
+                return false;
+            }
+            if ((efp.externalMemoryProperties.externalMemoryFeatures &
+                 VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) == 0)
+            {
+                return false;
+            }
+            out_ifp = ifp2.imageFormatProperties;
+            return sanitized.width <= out_ifp.maxExtent.width && sanitized.height <= out_ifp.maxExtent.height &&
+                   sanitized.mips <= out_ifp.maxMipLevels && sanitized.layers <= out_ifp.maxArrayLayers &&
+                   (out_ifp.sampleCounts & VK_SAMPLE_COUNT_1_BIT) != 0;
+        };
+
+        VkImageCreateFlags flags = view_formats.size() > 1u
+                                       ? (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)
+                                       : VkImageCreateFlags{0};
+        if (sanitized.layers >= 6u && sanitized.width == sanitized.height)
+        {
+            flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        }
+        VkImageUsageFlags usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (effective_role == ImageRole::target)
+        {
+            usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        }
+        if (effective_role == ImageRole::storage)
+        {
+            usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        }
+        VkImageFormatProperties base_ifp{};
+        if (!probe_ext(usage, flags, base_ifp))
+        {
+            bool ok = false;
+            const VkImageCreateFlags droppable[] = {
+                VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+                VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            };
+            for (VkImageCreateFlags f : droppable)
+            {
+                if ((flags & f) == 0)
+                {
+                    continue;
+                }
+                flags &= ~f;
+                if (probe_ext(usage, flags, base_ifp))
+                {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok)
+            {
+                return nullptr;
+            }
+        }
+        for (VkImageUsageFlags opt : {VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+                                      VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT)})
+        {
+            if ((usage & opt) != 0)
+            {
+                continue;
+            }
+            VkImageFormatProperties ifp{};
+            if (probe_ext(usage | opt, flags, ifp))
+            {
+                usage |= opt;
+            }
+        }
+
+        VkExternalMemoryImageCreateInfo emi{};
+        emi.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        emi.pNext = (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ? &fmt_list : nullptr;
+        emi.handleTypes = handle_type;
+
+        VkSubresourceLayout explicit_plane{};
+        explicit_plane.offset = plane_offset;
+        explicit_plane.size = 0;
+        explicit_plane.rowPitch = l->mip_levels[0].pitch_bytes;
+        explicit_plane.arrayPitch = sanitized.layers > 1u ? l->array_slice_bytes : 0u;
+        explicit_plane.depthPitch = 0;
+
+        VkImageDrmFormatModifierExplicitCreateInfoEXT exp_info{};
+        exp_info.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+        exp_info.pNext = &emi;
+        exp_info.drmFormatModifier = mod;
+        exp_info.drmFormatModifierPlaneCount = 1;
+        exp_info.pPlaneLayouts = &explicit_plane;
+
+        VkImageDrmFormatModifierListCreateInfoEXT list_info{};
+        list_info.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT;
+        list_info.pNext = &emi;
+        list_info.drmFormatModifierCount = 1;
+        list_info.pDrmFormatModifiers = &mod;
+
+        VkImageCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ci.pNext = explicit_linear ? static_cast<void*>(&exp_info) : static_cast<void*>(&list_info);
+        ci.flags = flags;
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = sanitized.format;
+        ci.extent = {sanitized.width, sanitized.height, 1};
+        ci.mipLevels = sanitized.mips;
+        ci.arrayLayers = sanitized.layers;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+        ci.usage = usage;
+        ci.sharingMode = sharing_mode;
+        ci.queueFamilyIndexCount = qf_count;
+        ci.pQueueFamilyIndices = qf_indices;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        auto img = std::make_unique<VkGuestImage>();
+        img->desc = sanitized;
+        img->aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+        img->cube_compatible = (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
+        img->usage = usage;
+
+        VkDevice dev = vk_.device();
+        if (vkCreateImage(dev, &ci, nullptr, &img->image) != VK_SUCCESS)
+        {
+            img->image = VK_NULL_HANDLE;
+            return nullptr;
+        }
+
+        VkImageMemoryRequirementsInfo2 mri{};
+        mri.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+        mri.image = img->image;
+        VkMemoryDedicatedRequirements ded_req{};
+        ded_req.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+        VkMemoryRequirements2 mr2{};
+        mr2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+        mr2.pNext = &ded_req;
+        vkGetImageMemoryRequirements2(dev, &mri, &mr2);
+        const VkMemoryRequirements& req = mr2.memoryRequirements;
+        if (ded_req.requiresDedicatedAllocation &&
+            handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
+        {
+            // VUID-VkMemoryAllocateInfo-pNext-02806 forbids VkMemoryDedicatedAllocateInfo on host-pointer imports,
+            // while VUID-vkBindImageMemory-image-01445 requires it when requiresDedicatedAllocation is set.
+            destroy(*img);
+            return nullptr;
+        }
+
+        VkImageSubresource plane_sub{VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0};
+        VkSubresourceLayout plane_lay{};
+        vkGetImageSubresourceLayout(dev, img->image, &plane_sub, &plane_lay);
+
+        // Require exact layout agreement with xg_xs before binding guest memory directly.
+        const uint64_t guest_span_from_base = base_offset + l->size;
+        const bool layout_matches =
+            req.size > 0 && (req.alignment == 0 || (base_va % req.alignment) == 0) &&
+            plane_lay.rowPitch == l->mip_levels[0].pitch_bytes &&
+            (explicit_linear ? (req.size <= guest_span_from_base && plane_lay.offset == plane_offset)
+                             : (req.size == l->size && plane_lay.offset == 0));
+        if (!layout_matches)
+        {
+            destroy(*img);
+            return nullptr;
+        }
+
+        const VkDeviceSize alloc_size = alignUp(req.size, granule);
+        if (alloc_size > alignUp(guest_span_from_base, granule))
+        {
+            destroy(*img);
+            return nullptr;
+        }
+
+        VkDeviceMemory mem = vk_.importImageMemory(base_va, alloc_size, req.memoryTypeBits, img->image, handle_type);
+        if (mem == VK_NULL_HANDLE)
+        {
+            destroy(*img);
+            return nullptr;
+        }
+        img->memory = mem;
+        if (vkBindImageMemory(dev, img->image, img->memory, 0) != VK_SUCCESS)
+        {
+            destroy(*img);
+            return nullptr;
+        }
+        img->memory_bytes = 0; // guest pages are not duplicated; avoid double-counting in vk_images stats
+        img->device_local = false;
+        img->role = effective_role;
+        img->memory_priority = memory_priority::kSampled;
+        img->last_used_frame = cur_frame;
+        img->zero_copy = true;
+        img->loaded = true;
+        img->layout_ready = false;
+        img->guest_span = l->size;
+        zero_copy_images_.fetch_add(1, std::memory_order_relaxed);
+        return img;
+    }
+
     VkGuestImage* VkImageCache::acquire(const VkImageDesc& want, ImageRole role)
     {
+        applyMappingChangesLocked();
         if (want.va == 0 || want.format == VK_FORMAT_UNDEFINED || want.width == 0 || want.height == 0 ||
             want.depth == 0 || want.layers == 0 || want.mips == 0)
         {
@@ -426,8 +910,13 @@ namespace ame::xbox::d3d12
             const bool same_class = isDepth(d.format) == isDepth(sanitized.format) &&
                                     d.texel_bytes == sanitized.texel_bytes &&
                                     d.block_compressed == sanitized.block_compressed;
-            if (same_class && d.mips >= sanitized.mips && d.layers >= sanitized.layers && d.depth >= sanitized.depth &&
-                d.samples == sanitized.samples)
+            const bool role_ok =
+                !img.zero_copy ||
+                ((effective_role != ImageRole::target ||
+                  (img.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0) &&
+                 (effective_role != ImageRole::storage || (img.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0));
+            if (same_class && role_ok && d.mips >= sanitized.mips && d.layers >= sanitized.layers &&
+                d.depth >= sanitized.depth && d.samples == sanitized.samples)
             {
                 touch(img);
                 return &img;
@@ -443,14 +932,25 @@ namespace ame::xbox::d3d12
                 }
                 Retired r{};
                 r.marks = vk_.queueMarks();
+                detachImageLocked(*it->second);
                 r.images.push_back(std::move(it->second));
                 images_.erase(it);
                 generation_.fetch_add(1, std::memory_order_relaxed);
+                replace_generation_.fetch_add(1, std::memory_order_release);
                 retired_.push_back(std::move(r));
                 break;
             }
         }
         reapLocked();
+
+        if (auto zc = tryCreateZeroCopy(sanitized, effective_role, cur_frame))
+        {
+            max_guest_span_ = std::max(max_guest_span_, zc->guest_span);
+            auto* out = zc.get();
+            images_.emplace(want.va, std::move(zc));
+            generation_.fetch_add(1, std::memory_order_relaxed);
+            return out;
+        }
 
         auto img = std::make_unique<VkGuestImage>();
         img->desc = sanitized;
@@ -870,22 +1370,41 @@ namespace ame::xbox::d3d12
             changes.swap(mapping_changes_);
             mapping_changes_pending_.store(false, std::memory_order_relaxed);
         }
+        Retired r{};
         for (const platform::WriteRange& c : changes)
         {
             const uint64_t from = c.addr > max_guest_span_ ? c.addr - max_guest_span_ : 0;
-            for (auto it = images_.lower_bound(from); it != images_.end() && it->first < c.addr + c.size; ++it)
+            for (auto it = images_.lower_bound(from); it != images_.end() && it->first < c.addr + c.size;)
             {
                 VkGuestImage& img = *it->second;
                 const uint64_t span = std::max(img.upload_bytes, img.guest_span);
                 if (span > 0 && img.desc.va + span > c.addr)
                 {
+                    if (img.zero_copy)
+                    {
+                        // Zero-copy images bind directly to the old physical pages: retire so the next acquire
+                        // imports the newly mapped pages.
+                        detachImageLocked(*it->second);
+                        r.images.push_back(std::move(it->second));
+                        it = images_.erase(it);
+                        continue;
+                    }
                     img.mapping_dirty = true;
+                    dirty_images_.insert(&img);
                     if (img.watch)
                     {
                         img.watch_stale = true;
                     }
                 }
+                ++it;
             }
+        }
+        if (!r.images.empty())
+        {
+            generation_.fetch_add(1, std::memory_order_relaxed);
+            replace_generation_.fetch_add(1, std::memory_order_release);
+            r.marks = vk_.queueMarks();
+            retired_.push_back(std::move(r));
         }
     }
 
@@ -897,13 +1416,11 @@ namespace ame::xbox::d3d12
         platform::WriteTracker& tracker = platform::WriteTracker::instance();
         if (img.watch && img.watch_stale)
         {
-            tracker.unwatch(img.watch);
-            img.watch = 0;
+            unwatchLocked(img);
         }
         if (img.watch && !watchable)
         {
-            tracker.unwatch(img.watch);
-            img.watch = 0;
+            unwatchLocked(img);
         }
         if (!img.watch && watchable && tracker.mode() != platform::WriteTracking::none)
         {
@@ -913,6 +1430,10 @@ namespace ame::xbox::d3d12
                 alias_source_(img.desc.va, img.upload_bytes, ranges);
             }
             img.watch = tracker.watch(ranges);
+            if (img.watch)
+            {
+                by_watch_[img.watch] = &img;
+            }
             img.watch_stale = false;
         }
         img.checked_submission = submission_.load(std::memory_order_relaxed);
@@ -932,8 +1453,7 @@ namespace ame::xbox::d3d12
         platform::WriteTracker& tracker = platform::WriteTracker::instance();
         if (img.watch)
         {
-            tracker.unwatch(img.watch);
-            img.watch = 0;
+            unwatchLocked(img);
         }
         img.watch_stale = false;
         if (!mapped_ranges.empty() && watchable && tracker.mode() != platform::WriteTracking::none)
@@ -947,14 +1467,66 @@ namespace ame::xbox::d3d12
                 }
             }
             img.watch = tracker.watch(ranges);
+            if (img.watch)
+            {
+                by_watch_[img.watch] = &img;
+            }
         }
         img.checked_submission = submission_.load(std::memory_order_relaxed);
         img.checked_frame = frame_.load(std::memory_order_relaxed);
     }
 
+    bool VkImageCache::harvestGuestWrites(std::vector<VkGuestImage*>& dirty_out)
+    {
+        applyMappingChangesLocked();
+        auto& tracker = platform::WriteTracker::instance();
+        std::vector<platform::WriteTracker::WatchId> pending;
+        if (!tracker.harvest(pending))
+        {
+            return false;
+        }
+        const uint64_t submission = submission_.load(std::memory_order_relaxed);
+        harvested_submission_ = submission;
+        for (const platform::WriteTracker::WatchId wid : pending)
+        {
+            const auto it = by_watch_.find(wid);
+            if (it == by_watch_.end())
+            {
+                continue;
+            }
+            VkGuestImage* img = it->second;
+            tracker.takePending(wid);
+            img->checked_submission = submission;
+            if (!img->zero_copy && !img->gpu_written && img->loaded)
+            {
+                img->loaded = false;
+                reuploads_.fetch_add(1, std::memory_order_relaxed);
+                dirty_images_.insert(img);
+            }
+        }
+        for (VkGuestImage* img : dirty_images_)
+        {
+            if (img->mapping_dirty)
+            {
+                img->mapping_dirty = false;
+                if (!img->zero_copy && !img->gpu_written && img->loaded)
+                {
+                    img->loaded = false;
+                    reuploads_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (!img->layout_ready || (!img->gpu_written && !img->loaded))
+            {
+                dirty_out.push_back(img);
+            }
+        }
+        dirty_images_.clear();
+        return true;
+    }
+
     void VkImageCache::checkGuestWrites(VkGuestImage& img) noexcept
     {
-        if (!img.loaded || img.gpu_written)
+        if (img.zero_copy || !img.loaded || img.gpu_written)
         {
             return;
         }
@@ -962,6 +1534,7 @@ namespace ame::xbox::d3d12
         if (img.mapping_dirty)
         {
             img.mapping_dirty = false;
+            dirty_images_.erase(&img);
             img.loaded = false;
             reuploads_.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -980,7 +1553,10 @@ namespace ame::xbox::d3d12
             }
             img.checked_submission = submission;
             watch_checks_.fetch_add(1, std::memory_order_relaxed);
-            changed = img.watch_stale || platform::WriteTracker::instance().takeWritten(img.watch);
+            auto& tracker = platform::WriteTracker::instance();
+            changed = img.watch_stale ||
+                      (harvested_submission_ == submission ? tracker.takePending(img.watch)
+                                                           : tracker.takeWritten(img.watch));
         }
         else if (!img.partial_upload && img.upload_bytes)
         {
@@ -1020,12 +1596,16 @@ namespace ame::xbox::d3d12
     }
 
     void VkImageCache::prepareBatch(VkCommandBuffer cb, std::span<const std::pair<VkGuestImage*, bool>> items,
-                                    std::vector<std::function<void()>>* after_submission)
+                                    std::vector<std::function<void()>>* after_submission,
+                                    const PrepareSplit* split)
     {
         if (items.empty())
         {
             return;
         }
+        const auto t_start = std::chrono::steady_clock::now();
+        const bool can_split = split && static_cast<bool>(split->split_cb);
+        uint32_t chunks_submitted = 1;
 
         // Deduplicate items within the batch, combining load flags (load = load_a || load_b).
         std::vector<std::pair<VkGuestImage*, bool>> unique_items;
@@ -1070,7 +1650,9 @@ namespace ame::xbox::d3d12
             {
                 VkImageMemoryBarrier2 b{};
                 b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                b.srcStageMask = img->zero_copy ? (VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
+                                                : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                b.srcAccessMask = img->zero_copy ? (VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) : 0u;
                 b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
                 b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
                 b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1109,6 +1691,37 @@ namespace ame::xbox::d3d12
         std::vector<DetileTask> detile_tasks;
         VkDeviceSize total_detile_bytes = 0;
         VkDeviceSize max_single_task_bytes = 0;
+        uint32_t uploaded_images = 0;
+        uint32_t bc_images = 0;
+        uint32_t mode_linear = 0;
+        uint32_t mode_4k_s = 0;
+        uint32_t mode_64k_s = 0;
+        uint32_t mode_64k_d = 0;
+        uint32_t mode_x = 0;
+        uint32_t mode_other = 0;
+        uint32_t linear_copies_total = 0;
+        uint32_t chunk_linear_copies = 0;
+        VkDeviceSize chunk_linear_bytes = 0;
+        VkDeviceSize total_linear_bytes = 0;
+
+        auto maybe_split_linear = [&] {
+            if (!can_split || chunk_linear_copies == 0)
+            {
+                return;
+            }
+            const bool over_tasks = split->max_tasks_per_chunk != 0 && chunk_linear_copies >= split->max_tasks_per_chunk;
+            const bool over_bytes = split->max_bytes_per_chunk != 0 && chunk_linear_bytes >= split->max_bytes_per_chunk;
+            if (over_tasks || over_bytes)
+            {
+                if (VkCommandBuffer next = split->split_cb(); next != VK_NULL_HANDLE)
+                {
+                    cb = next;
+                    chunk_linear_copies = 0;
+                    chunk_linear_bytes = 0;
+                    ++chunks_submitted;
+                }
+            }
+        };
 
         for (const auto& [img, load] : unique_items)
         {
@@ -1121,11 +1734,23 @@ namespace ame::xbox::d3d12
                 continue;
             }
             img->loaded = true;
+            ++uploaded_images;
             const VkImageDesc& d = img->desc;
+            if (d.block_compressed)
+            {
+                ++bc_images;
+            }
             if (d.samples != VK_SAMPLE_COUNT_1_BIT || isDepth(d.format))
             {
                 continue; // MSAA and depth/stencil targets are GPU-written, not uploaded from tiled guest memory
             }
+            const uint32_t m0_sw = (d.layout && d.layout->mips > 0) ? d.layout->mip_levels[0].swizzle_mode : 0u;
+            if (m0_sw == 0u) ++mode_linear;
+            else if (m0_sw == 5u) ++mode_4k_s;
+            else if (m0_sw == 9u) ++mode_64k_s;
+            else if (m0_sw == 10u) ++mode_64k_d;
+            else if (m0_sw >= 20u) ++mode_x;
+            else ++mode_other;
 
             const uint32_t block = d.block_compressed ? 4u : 1u;
             const bool volume = d.type == VK_IMAGE_TYPE_3D;
@@ -1161,11 +1786,7 @@ namespace ame::xbox::d3d12
             if (map_state == RangeMapping::unmapped)
             {
                 // Unmapped virtual texture: skip resolving/uploading until pages are mapped (mappingChanged reloads).
-                if (img->watch)
-                {
-                    platform::WriteTracker::instance().unwatch(img->watch);
-                    img->watch = 0;
-                }
+                unwatchLocked(*img);
                 img->upload_bytes = 0;
                 img->partial_upload = true;
                 continue;
@@ -1182,6 +1803,7 @@ namespace ame::xbox::d3d12
             std::vector<platform::WriteRange> partial_watch_ranges;
             bool partial_any_gpu_writes = false;
             size_t partial_row_copies = 0;
+            VkDeviceSize img_linear_bytes = 0;
 
             auto build_detile_task = [&](uint32_t m, const TextureLayout::Mip& lm, const SwizzlePattern& sp,
                                          const VkExtent3D& extent, uint32_t w_blocks, uint32_t h_blocks,
@@ -1312,6 +1934,7 @@ namespace ame::xbox::d3d12
                                 mc.bufferOffset = mr->offset;
                                 vkCmdCopyBufferToImage(cb, mr->buffer, img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &mc);
                                 ++partial_row_copies;
+                                img_linear_bytes += span;
                                 partial_any_gpu_writes = partial_any_gpu_writes || mr->gpu_use_writes_pages;
                                 partial_watch_ranges.push_back({slice_va, span});
                             }
@@ -1319,6 +1942,7 @@ namespace ame::xbox::d3d12
                         else
                         {
                             full_regions.push_back(c);
+                            img_linear_bytes += span;
                         }
                     }
                 }
@@ -1348,6 +1972,7 @@ namespace ame::xbox::d3d12
                                 c.bufferOffset = mr->offset;
                                 vkCmdCopyBufferToImage(cb, mr->buffer, img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
                                 ++partial_row_copies;
+                                img_linear_bytes += bytes;
                                 partial_any_gpu_writes = partial_any_gpu_writes || mr->gpu_use_writes_pages;
                                 partial_watch_ranges.push_back({mip_va, bytes});
                             }
@@ -1356,6 +1981,7 @@ namespace ame::xbox::d3d12
                     else
                     {
                         full_regions.push_back(c);
+                        img_linear_bytes += bytes;
                     }
                     offset += bytes;
                 }
@@ -1365,6 +1991,14 @@ namespace ame::xbox::d3d12
             {
                 logUpload(d, img_detiled.size(), partial_row_copies);
                 trackPartialGuestWrites(*img, partial_watch_ranges, !partial_any_gpu_writes);
+                if (partial_row_copies > 0)
+                {
+                    linear_copies_total += static_cast<uint32_t>(partial_row_copies);
+                    chunk_linear_copies += static_cast<uint32_t>(partial_row_copies);
+                    chunk_linear_bytes += img_linear_bytes;
+                    total_linear_bytes += img_linear_bytes;
+                    maybe_split_linear();
+                }
                 for (const PlannedDetile& pd : img_detiled)
                 {
                     const VkDeviceSize need = alignUp(pd.task.dst_bytes, 16);
@@ -1391,6 +2025,11 @@ namespace ame::xbox::d3d12
                     }
                     vkCmdCopyBufferToImage(cb, range->buffer, img->image, VK_IMAGE_LAYOUT_GENERAL,
                                            static_cast<uint32_t>(full_regions.size()), full_regions.data());
+                    linear_copies_total += static_cast<uint32_t>(full_regions.size());
+                    chunk_linear_copies += static_cast<uint32_t>(full_regions.size());
+                    chunk_linear_bytes += img_linear_bytes;
+                    total_linear_bytes += img_linear_bytes;
+                    maybe_split_linear();
                 }
                 for (PlannedDetile& pd : img_detiled)
                 {
@@ -1403,21 +2042,47 @@ namespace ame::xbox::d3d12
             }
         }
 
+        auto log_large_batch = [&] {
+            if (uploaded_images >= 32u || (total_detile_bytes + total_linear_bytes) >= (16ull << 20) ||
+                chunks_submitted > 1u)
+            {
+                const double elapsed_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+                AME_LOG_INFO("d3d12_xs",
+                             "image prepareBatch: %u uploaded (%zu unique, %u BC, %llu zero-copy total), modes[lin=%u "
+                             "4kS=%u 64kS=%u 64kD=%u X=%u oth=%u], %zu detile tasks (%.1f MiB), %u linear copies "
+                             "(%.1f MiB), %u chunk(s) in %.1f ms",
+                             uploaded_images, unique_items.size(), bc_images,
+                             static_cast<unsigned long long>(zero_copy_images_.load(std::memory_order_relaxed)),
+                             mode_linear, mode_4k_s, mode_64k_s, mode_64k_d, mode_x, mode_other, detile_tasks.size(),
+                             static_cast<double>(total_detile_bytes) / (1024.0 * 1024.0), linear_copies_total,
+                             static_cast<double>(total_linear_bytes) / (1024.0 * 1024.0), chunks_submitted, elapsed_ms);
+            }
+        };
+
         // Phase 3: Detile all queued tiled mips through a single bounded reusable scratch buffer in waves.
         if (detile_tasks.empty())
         {
+            log_large_batch();
             return;
         }
+        const VkDeviceSize scratch_cap =
+            (can_split && split->max_bytes_per_chunk != 0) ? std::min(kBatchScratchTarget, split->max_bytes_per_chunk)
+                                                           : kBatchScratchTarget;
         const VkDeviceSize scratch_target =
-            std::min(total_detile_bytes, std::max(kBatchScratchTarget, max_single_task_bytes));
+            std::min(total_detile_bytes, std::max(scratch_cap, max_single_task_bytes));
         std::optional<StagingBuffer> staging = detileReady() ? acquireStaging(scratch_target) : std::nullopt;
         if (!staging)
         {
             undetiled_levels_.fetch_add(detile_tasks.size(), std::memory_order_relaxed);
+            log_large_batch();
             return;
         }
-        const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        vk_.vkCmdBindShadersEXT(cb, 1, &stage, &detile_shader_);
+        auto bind_detile = [&] {
+            const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            vk_.vkCmdBindShadersEXT(cb, 1, &stage, &detile_shader_);
+        };
+        bind_detile();
 
         struct QueuedCopy
         {
@@ -1477,12 +2142,55 @@ namespace ame::xbox::d3d12
             }
         };
 
+        uint32_t chunk_tasks = chunk_linear_copies;
+        VkDeviceSize chunk_bytes = chunk_linear_bytes;
         for (DetileTask& t : detile_tasks)
         {
             const VkDeviceSize need = alignUp(t.dst_bytes, 16);
-            if (cursor > 0 && cursor + need > staging->size)
+            const bool scratch_full = cursor > 0 && cursor + need > staging->size;
+            const bool chunk_full =
+                can_split && chunk_tasks > 0 &&
+                ((split->max_tasks_per_chunk != 0 && chunk_tasks >= split->max_tasks_per_chunk) ||
+                 (split->max_bytes_per_chunk != 0 && chunk_bytes + need > split->max_bytes_per_chunk));
+            if (scratch_full || chunk_full)
             {
-                flush_wave(true);
+                if (can_split)
+                {
+                    // Submit the finished copies in this wave and open a fresh CB on the same queue. The ALL_COMMANDS
+                    // barrier at the start of the new CB orders prior COPY reads before the next wave's COMPUTE writes
+                    // into the reused staging buffer, which is released only after the final chunk completes.
+                    flush_wave(false);
+                    if (VkCommandBuffer next = split->split_cb(); next != VK_NULL_HANDLE)
+                    {
+                        cb = next;
+                        bind_detile();
+                        chunk_tasks = 0;
+                        chunk_bytes = 0;
+                        ++chunks_submitted;
+                    }
+                    else
+                    {
+                        if (vk_.deviceLost())
+                        {
+                            break;
+                        }
+                        VkMemoryBarrier2 reuse{};
+                        reuse.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                        reuse.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                        reuse.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                        reuse.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        reuse.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                        VkDependencyInfo rdi{};
+                        rdi.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                        rdi.memoryBarrierCount = 1;
+                        rdi.pMemoryBarriers = &reuse;
+                        vkCmdPipelineBarrier2(cb, &rdi);
+                    }
+                }
+                else
+                {
+                    flush_wave(true);
+                }
             }
             t.params.dst = staging->address + cursor;
             vkCmdPushConstants(cb, detile_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DetileParams), &t.params);
@@ -1490,11 +2198,14 @@ namespace ame::xbox::d3d12
             t.copy.bufferOffset = cursor;
             wave_copies.push_back({t.image, t.copy});
             cursor += need;
+            ++chunk_tasks;
+            chunk_bytes += need;
         }
         flush_wave(false);
 
         detiled_levels_.fetch_add(detile_tasks.size(), std::memory_order_relaxed);
         after_submission->push_back([this, s = *staging] { releaseStaging(s); });
+        log_large_batch();
     }
 
     void VkImageCache::forget(uint64_t va, uint64_t size)
@@ -1514,6 +2225,7 @@ namespace ame::xbox::d3d12
             const uint64_t img_end = img.desc.va > UINT64_MAX - span ? UINT64_MAX : img.desc.va + span;
             if (img_end > va)
             {
+                detachImageLocked(*it->second);
                 r.images.push_back(std::move(it->second));
                 it = images_.erase(it);
             }
@@ -1525,6 +2237,7 @@ namespace ame::xbox::d3d12
         if (!r.images.empty())
         {
             generation_.fetch_add(1, std::memory_order_relaxed);
+            replace_generation_.fetch_add(1, std::memory_order_release);
             r.marks = vk_.queueMarks();
             retired_.push_back(std::move(r));
         }

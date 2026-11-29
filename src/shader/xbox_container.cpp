@@ -294,12 +294,62 @@ namespace ame::shader
             prog.wave32 = (flags & (1u << 4)) != 0;
             const uint32_t granules = (rsrc1 & 0x3Fu) + 1u;
             prog.vgpr_count = std::min<uint32_t>(granules * (prog.wave32 ? 8u : 4u), 256u);
+            prog.lds_bytes = ((rsrc2 >> 15) & 0x1FFu) * 512u;
             prog.compute_pgm_rsrc2 = rsrc2;
             prog.threadgroup_size[0] = pr.readAt<uint16_t>(0x0C).value_or(1);
             prog.threadgroup_size[1] = pr.readAt<uint16_t>(0x0E).value_or(1);
             prog.threadgroup_size[2] = pr.readAt<uint16_t>(0x10).value_or(1);
             prog.code.resize(code->size() / 4);
             std::memcpy(prog.code.data(), code->data(), code->size());
+
+            // Entry kind 7 holds the compiler metadata block: a 0x14-byte header (magic 0x403, payload size, code
+            // dword count), a 0x40 block header word (payload dword count in bits [31:12]), and 32-byte tagged
+            // records. Tag 0x41 carries the same 20-byte UsedResourceEntry layout as FSSM at offset +4.
+            ByteReader mr(*meta);
+            if (mr.inBounds(0, 0x18))
+            {
+                const uint32_t block_hdr = mr.readAt<uint32_t>(0x14).value_or(0);
+                if ((block_hdr & 0xFFu) == 0x40u)
+                {
+                    const size_t records_bytes =
+                        std::min<size_t>(static_cast<size_t>(block_hdr >> 12) * 4u, meta->size() - 0x18);
+                    for (size_t off = 0x18; off + 0x20 <= 0x18 + records_bytes; off += 0x20)
+                    {
+                        if (mr.readAt<uint32_t>(off).value_or(0) != 0x41u)
+                        {
+                            continue;
+                        }
+                        const size_t e = off + 4u;
+                        UsedResourceEntry ur{};
+                        ur.resource_type = mr.readAt<uint8_t>(e + 0).value_or(0);
+                        ur.root_type = mr.readAt<uint8_t>(e + 1).value_or(0);
+                        ur.table_offset_dwords = mr.readAt<uint32_t>(e + 4).value_or(0);
+                        ur.lower_bound = mr.readAt<uint32_t>(e + 8).value_or(0);
+                        ur.stride = mr.readAt<uint32_t>(e + 12).value_or(0);
+                        ur.descriptor_dwords = mr.readAt<uint8_t>(e + 16).value_or(0);
+                        ur.first_user_data_dword = mr.readAt<uint8_t>(e + 17).value_or(0);
+                        ur.root_slot = mr.readAt<uint8_t>(e + 18).value_or(0);
+                        prog.used_resources.push_back(ur);
+
+                        RootLayoutEntry rl{};
+                        rl.root_type = ur.root_type;
+                        rl.table_offset_dwords = ur.table_offset_dwords;
+                        rl.base_register = ur.lower_bound;
+                        rl.first_user_data_dword = ur.first_user_data_dword;
+                        rl.root_slot = ur.root_slot;
+                        switch (ur.root_type)
+                        {
+                        case 0: rl.user_sgprs = ur.descriptor_dwords; break;
+                        case 1: rl.user_sgprs = 2u; break;
+                        case 3:
+                        case 5:
+                        case 6: rl.user_sgprs = 1u; break;
+                        default: rl.user_sgprs = 0u; break;
+                        }
+                        prog.root_layout.push_back(rl);
+                    }
+                }
+            }
 
             out_programs.push_back(std::move(prog));
             return true;

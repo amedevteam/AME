@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstring>
 
 namespace ame::xbox::d3d12
@@ -479,7 +480,7 @@ namespace ame::xbox::d3d12
 
         res_slots_.assign(res_pool_slots_, {});
         next_res_slot_ = 1u;
-        last_pool_import_gen_ = vk.importGeneration();
+        last_pool_import_gen_ = vk.importRetireGeneration();
         AME_LOG_INFO("d3d12_xs",
                      "bindless resource pool: %u interned slots (%.1f MiB descriptors, %.1f MiB typed table)",
                      res_pool_slots_, static_cast<double>(res_desc_buf_.size) / (1024.0 * 1024.0),
@@ -559,15 +560,49 @@ namespace ame::xbox::d3d12
                     default_sampler_desc_.data(), default_sampler_desc_.size());
     }
 
+    void BindlessHeapSystem::addActiveImageSlotLocked(uint32_t pool_slot, VkImage handle, bool allow_uav)
+    {
+        if (active_image_slots_.insert(pool_slot).second && handle != VK_NULL_HANDLE)
+        {
+            ++active_image_handle_refs_[handle];
+        }
+        unready_image_slots_.insert(pool_slot);
+        if (allow_uav)
+        {
+            active_uav_image_slots_.insert(pool_slot);
+        }
+    }
+
+    void BindlessHeapSystem::removeActiveImageSlotLocked(uint32_t pool_slot)
+    {
+        if (active_image_slots_.erase(pool_slot) != 0)
+        {
+            const VkImage handle = res_slots_[pool_slot].image_handle;
+            if (handle != VK_NULL_HANDLE)
+            {
+                if (auto it = active_image_handle_refs_.find(handle); it != active_image_handle_refs_.end())
+                {
+                    if (--it->second == 0u)
+                    {
+                        active_image_handle_refs_.erase(it);
+                    }
+                }
+            }
+        }
+        unready_image_slots_.erase(pool_slot);
+        unwatched_image_slots_.erase(pool_slot);
+        active_uav_image_slots_.erase(pool_slot);
+    }
+
     bool BindlessHeapSystem::populateResourceSlotLocked(uint32_t pool_slot, const ResourceKey& key)
     {
         using namespace shader::bindless_layout;
         VkBackend& vk = *dev_.vk;
         ResourcePoolSlot& slot = res_slots_[pool_slot];
-        active_image_slots_.erase(pool_slot);
-        active_uav_image_slots_.erase(pool_slot);
+        removeActiveImageSlotLocked(pool_slot);
         slot.resource_va = 0;
         slot.resource_end = 0;
+        slot.buffer_address = 0;
         slot.image_va = 0;
         slot.image_width = 0;
         slot.image_height = 0;
@@ -595,6 +630,7 @@ namespace ame::xbox::d3d12
             }
             slot.resource_va = bd.va;
             slot.resource_end = bd.va + bd.bytes;
+            slot.buffer_address = r->address;
 
             // Storage buffer descriptor (aligned down for lowered typed buffer table).
             const VkDeviceSize align = vk.minStorageBufferAlignment();
@@ -756,11 +792,7 @@ namespace ame::xbox::d3d12
             slot.image_height = img->desc.height;
             slot.image_handle = img->image;
             slot.allow_uav = allow_uav;
-            active_image_slots_.insert(pool_slot);
-            if (allow_uav)
-            {
-                active_uav_image_slots_.insert(pool_slot);
-            }
+            addActiveImageSlotLocked(pool_slot, img->image, allow_uav);
             return true;
         }
         return false;
@@ -886,8 +918,7 @@ namespace ame::xbox::d3d12
         {
             res_by_key_.erase(s.key);
         }
-        active_image_slots_.erase(pool_slot);
-        active_uav_image_slots_.erase(pool_slot);
+        removeActiveImageSlotLocked(pool_slot);
         s.resource_va = 0;
         s.resource_end = 0;
         s.image_va = 0;
@@ -1195,14 +1226,15 @@ namespace ame::xbox::d3d12
                 // Drop stale Vulkan handles and write null descriptors immediately (R7), but mark the slot `stale`
                 // rather than permanently poisoning it (P1) so overlapping live resources or recreated UI textures
                 // at the same VA cleanly re-materialize if their guest memory is still mapped.
-                active_image_slots_.erase(p);
-                active_uav_image_slots_.erase(p);
+                removeActiveImageSlotLocked(p);
+                s.buffer_address = 0;
                 s.image_va = 0;
                 s.image_width = 0;
                 s.image_height = 0;
                 s.image_handle = VK_NULL_HANDLE;
                 s.allow_uav = false;
                 s.stale = true;
+                has_stale_slots_ = true;
                 if (res_desc_buf_.mapped)
                 {
                     writeNullResourceSlotLocked(p);
@@ -1229,8 +1261,7 @@ namespace ame::xbox::d3d12
             }
             if (s.resource_va < end && s.resource_end > va)
             {
-                active_image_slots_.erase(p);
-                active_uav_image_slots_.erase(p);
+                removeActiveImageSlotLocked(p);
                 s.image_handle = VK_NULL_HANDLE;
                 s.stale = true;
                 has_stale_slots_ = true;
@@ -1319,7 +1350,7 @@ namespace ame::xbox::d3d12
         }
     }
 
-    void BindlessHeapSystem::scanHeapWritesLocked(HeapMirror& m)
+    void BindlessHeapSystem::scanHeapWritesLocked(HeapMirror& m, bool use_harvested)
     {
         const uint32_t dwords = m.increment / 4u;
         const auto* guest = reinterpret_cast<const uint32_t*>(m.base_va);
@@ -1357,7 +1388,7 @@ namespace ame::xbox::d3d12
             }
             else if (ch.watch != 0)
             {
-                need_scan = tracker.takeWritten(ch.watch);
+                need_scan = use_harvested ? tracker.takePending(ch.watch) : tracker.takeWritten(ch.watch);
             }
             else
             {
@@ -1387,9 +1418,9 @@ namespace ame::xbox::d3d12
 
     void BindlessHeapSystem::refreshStaleResourceSlotsLocked(std::vector<uint32_t>& touched_image_slots)
     {
-        const uint64_t cur_gen = dev_.vk->importGeneration();
-        const bool imports_changed = (cur_gen != last_pool_import_gen_);
-        if (!has_stale_slots_ && !imports_changed)
+        const uint64_t cur_gen = dev_.vk->importRetireGeneration();
+        const bool imports_retired = (cur_gen != last_pool_import_gen_);
+        if (!has_stale_slots_ && !imports_retired)
         {
             return;
         }
@@ -1403,13 +1434,29 @@ namespace ame::xbox::d3d12
             {
                 continue;
             }
-            if (s.stale || (imports_changed && s.key.kind == 1u))
+            if (s.stale)
             {
                 populateResourceSlotLocked(p, s.key);
                 if (s.image_handle != VK_NULL_HANDLE)
                 {
                     touched_image_slots.push_back(p);
                 }
+                continue;
+            }
+            if (imports_retired && s.key.kind == 1u)
+            {
+                // Slots with no live import (buffer_address == 0) cannot be invalidated by retiring another import;
+                // newly mapped memory arrives via onMappingChanged() -> s.stale.
+                if (s.resource_va == 0u || s.resource_end <= s.resource_va || s.buffer_address == 0u)
+                {
+                    continue;
+                }
+                if (auto addr = dev_.vk->lookupImportedAddress(s.resource_va, s.resource_end - s.resource_va);
+                    addr && *addr == s.buffer_address)
+                {
+                    continue;
+                }
+                populateResourceSlotLocked(p, s.key);
             }
         }
     }
@@ -1430,13 +1477,22 @@ namespace ame::xbox::d3d12
         {
             return res;
         }
+        const auto t_start = std::chrono::steady_clock::now();
+        const size_t pending_before = pending_images.size();
+        uint32_t dirty_slots_synced = 0;
         HeapMirror& m = *it->second;
         std::vector<uint32_t> retired;
         refreshExcludedRangesLocked(m, retired);
+        std::vector<VkGuestImage*> harvested_dirty;
+        if (last_harvest_token_ != sync_token)
+        {
+            last_harvest_ok_ = dev_.images->harvestGuestWrites(harvested_dirty);
+            last_harvest_token_ = sync_token;
+        }
         if (m.last_scanned_token != sync_token)
         {
             m.last_scanned_token = sync_token;
-            scanHeapWritesLocked(m);
+            scanHeapWritesLocked(m, last_harvest_ok_);
         }
         std::vector<uint32_t> touched_image_slots;
         refreshStaleResourceSlotsLocked(touched_image_slots);
@@ -1467,6 +1523,7 @@ namespace ame::xbox::d3d12
                     {
                         break;
                     }
+                    ++dirty_slots_synced;
                     if (!m.excluded_slot_ranges.empty() && slotInRanges(m.excluded_slot_ranges, s))
                     {
                         if (const uint32_t old_pool = m.slot_pool[s]; old_pool != 0u)
@@ -1510,28 +1567,55 @@ namespace ame::xbox::d3d12
         }
 
         // Verify live images against VkImageCache (handles acquire() replacement without storing raw pointers) and
-        // collect any images needing upload/transition or UAV write marking. Sweep all active slots at most once per
-        // submission (or when VkImageCache mutates); subsequent draws in the same submission inspect only newly
-        // populated slots and UAV-capable slots.
+        // collect any images needing upload/transition or UAV write marking. When coalesced uffd_wp harvesting is
+        // active and VkImageCache did not replace/retire any entry, inspect only harvested dirty images, unready
+        // slots, newly touched slots, and (once per frame) any unwatched fingerprinted slots.
+        bool did_full_sweep = false;
+        size_t checked_slots = 0;
         if (!active_image_slots_.empty())
         {
-            const uint64_t cur_img_gen = dev_.images->generation();
-            const bool full_sweep = (last_prepared_token_ != sync_token || last_image_cache_gen_ != cur_img_gen);
+            const uint64_t cur_img_gen = dev_.images->replaceGeneration();
+            const uint64_t cur_frame = dev_.images->currentFrame();
+            const bool full_sweep =
+                (last_image_cache_gen_ != cur_img_gen) || (!last_harvest_ok_ && last_prepared_token_ != sync_token);
+            did_full_sweep = full_sweep;
+            std::unordered_set<VkGuestImage*> seen_pending;
             std::vector<uint32_t> check_slots;
             if (full_sweep)
             {
                 check_slots.assign(active_image_slots_.begin(), active_image_slots_.end());
             }
-            else if (!touched_image_slots.empty())
+            else
             {
-                check_slots = std::move(touched_image_slots);
+                for (VkGuestImage* img : harvested_dirty)
+                {
+                    if (img && active_image_handle_refs_.count(img->image) != 0 && seen_pending.insert(img).second)
+                    {
+                        pending_images.emplace_back(img, !img->gpu_written);
+                    }
+                }
+                if (!unready_image_slots_.empty())
+                {
+                    check_slots.insert(check_slots.end(), unready_image_slots_.begin(), unready_image_slots_.end());
+                }
+                if (!touched_image_slots.empty())
+                {
+                    check_slots.insert(check_slots.end(), touched_image_slots.begin(), touched_image_slots.end());
+                }
+                if (!unwatched_image_slots_.empty() && last_unwatched_frame_ != cur_frame)
+                {
+                    check_slots.insert(check_slots.end(), unwatched_image_slots_.begin(), unwatched_image_slots_.end());
+                    last_unwatched_frame_ = cur_frame;
+                }
             }
-            std::unordered_set<VkGuestImage*> seen_pending;
+            checked_slots = check_slots.size();
             for (uint32_t p : check_slots)
             {
                 ResourcePoolSlot& s = res_slots_[p];
                 if (s.refcount == 0u || s.destroyed || s.image_va == 0u)
                 {
+                    unready_image_slots_.erase(p);
+                    unwatched_image_slots_.erase(p);
                     continue;
                 }
                 VkGuestImage* img = dev_.images->find(s.image_va, s.image_width, s.image_height);
@@ -1547,15 +1631,32 @@ namespace ame::xbox::d3d12
                         continue;
                     }
                 }
-                if (seen_pending.insert(img).second && dev_.images->needsPrepare(*img, !img->gpu_written))
+                if (dev_.images->needsPrepare(*img, !img->gpu_written))
                 {
-                    pending_images.emplace_back(img, !img->gpu_written);
+                    if (seen_pending.insert(img).second)
+                    {
+                        pending_images.emplace_back(img, !img->gpu_written);
+                    }
+                    unready_image_slots_.insert(p);
+                }
+                else
+                {
+                    unready_image_slots_.erase(p);
+                    if (!img->zero_copy && !img->gpu_written && !img->watch && !img->partial_upload && img->upload_bytes)
+                    {
+                        unwatched_image_slots_.insert(p);
+                    }
+                    else
+                    {
+                        unwatched_image_slots_.erase(p);
+                    }
                 }
             }
+            last_prepared_token_ = sync_token;
             if (full_sweep)
             {
-                last_prepared_token_ = sync_token;
-                last_image_cache_gen_ = dev_.images->generation();
+                last_image_cache_gen_ = cur_img_gen;
+                last_unwatched_frame_ = cur_frame;
             }
             if (has_storage_writes && (!active_uav_image_slots_.empty() || !m.uav_slots.empty()))
             {
@@ -1597,6 +1698,16 @@ namespace ame::xbox::d3d12
                 }
             }
         }
+        const auto elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+        const size_t pending_added = pending_images.size() - pending_before;
+        if (dirty_slots_synced >= 64u || pending_added >= 32u || elapsed_ms >= 100.0)
+        {
+            AME_LOG_INFO("d3d12_xs",
+                         "bindless sync: %u dirty slots, %zu active images (%s, checked %zu, spans %zu), %zu pending uploads, %u pool slots in %.1f ms",
+                         dirty_slots_synced, active_image_slots_.size(), did_full_sweep ? "full sweep" : "incremental",
+                         checked_slots, platform::WriteTracker::instance().coalescedSpanCount(), pending_added,
+                         next_res_slot_ > 0 ? next_res_slot_ - 1u : 0u, elapsed_ms);
+        }
         res.indir_address = m.indir_buf.address;
         res.indir_size = m.indir_buf.size;
         return res;
@@ -1620,7 +1731,7 @@ namespace ame::xbox::d3d12
         if (m.last_scanned_token != sync_token)
         {
             m.last_scanned_token = sync_token;
-            scanHeapWritesLocked(m);
+            scanHeapWritesLocked(m, last_harvest_token_ == sync_token && last_harvest_ok_);
         }
 
         if (m.dirty_word_lo < m.dirty_word_hi)

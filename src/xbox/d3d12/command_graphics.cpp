@@ -1,0 +1,990 @@
+// Graphics dynamic rendering, pipeline state binding, draws, indirect execution, clears, and draw tracing.
+
+#include "xbox/d3d12/command_execute_internal.hpp"
+#include "xbox/d3d12/texture_layout.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <utility>
+
+namespace ame::xbox::d3d12
+{
+    namespace
+    {
+        VkPrimitiveTopology vkTopology(uint32_t t) noexcept
+        {
+            switch (t)
+            {
+            case 1: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+            case 2: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+            case 3: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+            case 5: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+            case kTopologyTriangleFan: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+            case 10: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY;
+            case 11: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
+            case 12: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY;
+            case 13: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
+            default: return t >= 33 && t <= 64 ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            }
+        }
+
+        bool stripTopology(VkPrimitiveTopology t) noexcept
+        {
+            return t == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+                   t == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
+                   t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
+        }
+
+        VkBlendFactor vkBlend(uint32_t b) noexcept
+        {
+            switch (b)
+            {
+            case 1: return VK_BLEND_FACTOR_ZERO;
+            case 3: return VK_BLEND_FACTOR_SRC_COLOR;
+            case 4: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+            case 5: return VK_BLEND_FACTOR_SRC_ALPHA;
+            case 6: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            case 7: return VK_BLEND_FACTOR_DST_ALPHA;
+            case 8: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+            case 9: return VK_BLEND_FACTOR_DST_COLOR;
+            case 10: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+            case 11: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+            case 14: return VK_BLEND_FACTOR_CONSTANT_COLOR;
+            case 15: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+            case 16: return VK_BLEND_FACTOR_SRC1_COLOR;
+            case 17: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+            case 18: return VK_BLEND_FACTOR_SRC1_ALPHA;
+            case 19: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+            case 20: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+            case 21: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+            default: return VK_BLEND_FACTOR_ONE;
+            }
+        }
+
+        // An A8_UNORM target is backed by R8_UNORM (the PS exports alpha into both .r and .a). When moving the alpha
+        // blend equation into the color slot, destination alpha lives in .r (attachment alpha is always 1) and
+        // D3D12_BLEND_BLEND_FACTOR / SRC_ALPHA_SATURATE keep their alpha-slot semantics.
+        VkBlendFactor a8ColorBlendFactor(VkBlendFactor f) noexcept
+        {
+            switch (f)
+            {
+            case VK_BLEND_FACTOR_DST_ALPHA: return VK_BLEND_FACTOR_DST_COLOR;
+            case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+            case VK_BLEND_FACTOR_CONSTANT_COLOR: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+            case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+            case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return VK_BLEND_FACTOR_ONE;
+            default: return f;
+            }
+        }
+
+        VkBlendOp vkBlendOp(uint32_t op) noexcept
+        {
+            switch (op)
+            {
+            case 2: return VK_BLEND_OP_SUBTRACT;
+            case 3: return VK_BLEND_OP_REVERSE_SUBTRACT;
+            case 4: return VK_BLEND_OP_MIN;
+            case 5: return VK_BLEND_OP_MAX;
+            default: return VK_BLEND_OP_ADD;
+            }
+        }
+
+        // D3D12_COMPARISON_FUNC (1 never .. 8 always) and D3D12_STENCIL_OP (1 keep .. 8 decr) are VkCompareOp /
+        // VkStencilOp + 1. The Xbox-only stencil ops (9-16) have no Vulkan equivalent.
+        VkCompareOp vkCompare(uint32_t f) noexcept
+        {
+            return f >= 1 && f <= 8 ? static_cast<VkCompareOp>(f - 1) : VK_COMPARE_OP_ALWAYS;
+        }
+
+        VkStencilOp vkStencilOp(uint32_t op) noexcept
+        {
+            return op >= 1 && op <= 8 ? static_cast<VkStencilOp>(op - 1) : VK_STENCIL_OP_KEEP;
+        }
+    } // namespace
+
+    void Translation::traceDraw(const GraphicsPipeline& p, const std::vector<const GraphicsShader*>& shaders,
+                                const Cmd& c, const GraphicsState& g)
+    {
+        endRendering();
+        const uint32_t index = traced_draws++;
+        std::string desc;
+        for (const GraphicsShader* sh : shaders)
+        {
+            char part[64];
+            std::snprintf(part, sizeof(part), " %s %016llx",
+                          sh->stage == VK_SHADER_STAGE_FRAGMENT_BIT   ? "PS"
+                          : sh->stage == VK_SHADER_STAGE_GEOMETRY_BIT ? "GS"
+                          : sh->stage == VK_SHADER_STAGE_MESH_BIT_EXT ? "MS"
+                                                                      : "VS",
+                          static_cast<unsigned long long>(shader::programCodeHash(sh->program.code)));
+            desc += part;
+        }
+        for (size_t i = 0; i < colors.size(); ++i)
+        {
+            const Attachment& a = colors[i];
+            if (!a.image)
+            {
+                continue;
+            }
+            char part[96];
+            std::snprintf(part, sizeof(part), " RT%zu %011llx %ux%u f%d", i,
+                          static_cast<unsigned long long>(a.image->desc.va), a.width, a.height, a.format);
+            desc += part;
+            const VkImageDesc& d = a.image->desc;
+            if (d.type != VK_IMAGE_TYPE_2D || d.samples != VK_SAMPLE_COUNT_1_BIT || !frameDumpSupported(d.format))
+            {
+                continue;
+            }
+            if (auto rb = recordReadback(vk, cb, a.image->image, d.format, d.width, d.height))
+            {
+                char name[64];
+                std::snprintf(name, sizeof(name), "d%03u_rt%zu_%011llx.png", index, i,
+                              static_cast<unsigned long long>(d.va));
+                rb->name = name;
+                rb->what = "draw target";
+                draw_readbacks.push_back(std::move(rb));
+            }
+        }
+        // Images: VA, size, format, and G when the GPU produced the contents (C: uploaded from guest memory).
+        for (const VkGuestImage* img : std::exchange(traced_images, {}))
+        {
+            char part[96];
+            std::snprintf(part, sizeof(part), " tex %011llx %ux%u f%d %s",
+                          static_cast<unsigned long long>(img->desc.va), img->desc.width, img->desc.height,
+                          img->desc.format, img->gpu_written ? "G" : "C");
+            desc += part;
+        }
+        // Vertex inputs: location, Vulkan format, offset, slot, the slot's stride and its first vertex.
+        for (const auto& a : p.attributes)
+        {
+            const VertexBufferView& v = g.vertex_buffers[a.binding];
+            char part[160];
+            int n = std::snprintf(part, sizeof(part), " in%u f%d +%u slot%u stride %u size %u", a.location, a.format,
+                                  a.offset, a.binding, v.stride_in_bytes, v.size_in_bytes);
+            if (v.buffer_location && a.offset + 16 <= v.size_in_bytes)
+            {
+                const auto* b = reinterpret_cast<const uint8_t*>(v.buffer_location + a.offset);
+                n += std::snprintf(part + n, sizeof(part) - n, " [%02x%02x%02x%02x %02x%02x%02x%02x]", b[0], b[1],
+                                   b[2], b[3], b[4], b[5], b[6], b[7]);
+            }
+            desc += part;
+        }
+        AME_LOG_INFO("d3d12_xs", "frame dump: draw %u op %u topology %u pso %p:%s", index,
+                     static_cast<unsigned>(c.op), st_topology, static_cast<const void*>(&p), desc.c_str());
+    }
+
+    void Translation::endRendering()
+    {
+        if (rendering)
+        {
+            vkCmdEndRendering(cb);
+            rendering = false;
+            attachments_written = true;
+        }
+    }
+
+    void Translation::orderAttachments()
+    {
+        if (!attachments_written)
+        {
+            return;
+        }
+        attachments_written = false;
+        VkMemoryBarrier2 mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        mb.srcStageMask = kAttachmentStages | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        mb.dstStageMask = kAttachmentStages;
+        mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        VkDependencyInfo di{};
+        di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        di.memoryBarrierCount = 1;
+        di.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cb, &di);
+    }
+
+    Attachment Translation::target(const TargetViewDescriptor& v, bool depth_view)
+    {
+        Attachment a{};
+        if (v.magic != kTargetViewMagic || v.va == 0)
+        {
+            return a;
+        }
+        VkImageDesc want = dev.imageDescAt(v.va, nullptr);
+        if (want.format == VK_FORMAT_UNDEFINED)
+        {
+            // The resource is gone or never registered: describe the image from the view's copy of it
+            // locally without inserting a stale unowned entry into dev.textures (R3).
+            want = dev.imageDescFromResource(v.va, v.resource, nullptr, false);
+        }
+        if (depth_view)
+        {
+            want.format = depthFormatFor(v.resource.format);
+            if (want.format == VK_FORMAT_UNDEFINED)
+            {
+                want.format = depthFormatFor(v.format);
+            }
+        }
+        a.image = dev.images->acquire(want, ImageRole::target);
+        if (!a.image)
+        {
+            return a;
+        }
+        a.format = depth_view ? a.image->desc.format : dxgiFormat(v.format).vk;
+        if (!depth_view && vkFormatBytes(a.format) != vkFormatBytes(a.image->desc.format))
+        {
+            a.format = a.image->desc.format;
+        }
+        const bool array = v.slices > 1;
+        a.view = dev.images->view(*a.image, array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, a.format,
+                                  depth_view ? a.image->aspects : VK_IMAGE_ASPECT_COLOR_BIT, VkComponentMapping{},
+                                  v.mip, 1, v.first_slice, v.slices);
+        a.width = std::max(1u, a.image->desc.width >> std::min(v.mip, 15u));
+        a.height = std::max(1u, a.image->desc.height >> std::min(v.mip, 15u));
+        return a;
+    }
+
+    // Opens a rendering scope over the bound targets (reusing the open one when it matches).
+    bool Translation::beginRendering(const GraphicsState& g)
+    {
+        std::vector<Attachment> want_colors;
+        for (const auto& v : g.rtvs)
+        {
+            want_colors.push_back(target(v, false));
+        }
+        const Attachment want_depth = target(g.dsv, true);
+        if (rendering && want_colors == colors && want_depth == depth)
+        {
+            return true;
+        }
+        endRendering();
+        bool prepared = false;
+        for (auto* a : {&want_depth})
+        {
+            if (a->image && dev.images->needsPrepare(*a->image, false))
+            {
+                dev.images->prepare(cb, *a->image, false);
+                prepared = true;
+            }
+        }
+        for (auto& a : want_colors)
+        {
+            if (a.image && dev.images->needsPrepare(*a.image, false))
+            {
+                dev.images->prepare(cb, *a.image, false);
+                prepared = true;
+            }
+        }
+        if (prepared)
+        {
+            recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        }
+        colors = want_colors;
+        depth = want_depth;
+        uint32_t w = UINT32_MAX;
+        uint32_t h = UINT32_MAX;
+        std::vector<VkRenderingAttachmentInfo> ca(colors.size());
+        for (size_t i = 0; i < colors.size(); ++i)
+        {
+            ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            ca[i].imageView = colors[i].view;
+            ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            if (colors[i].view != VK_NULL_HANDLE)
+            {
+                w = std::min(w, colors[i].width);
+                h = std::min(h, colors[i].height);
+                colors[i].image->loaded = colors[i].image->gpu_written = true;
+                touched.push_back(colors[i].image);
+            }
+        }
+        VkRenderingAttachmentInfo da{};
+        da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        da.imageView = depth.view;
+        da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (depth.view != VK_NULL_HANDLE)
+        {
+            w = std::min(w, depth.width);
+            h = std::min(h, depth.height);
+            depth.image->gpu_written = true;
+            touched.push_back(depth.image);
+        }
+        if (w == UINT32_MAX)
+        {
+            // No targets (e.g. a UAV-only pass): a render area still has to exist.
+            w = 1;
+            h = 1;
+            if (!g.viewports.empty())
+            {
+                w = std::max(1u, static_cast<uint32_t>(g.viewports[0].width));
+                h = std::max(1u, static_cast<uint32_t>(g.viewports[0].height));
+            }
+        }
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {w, h}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = static_cast<uint32_t>(ca.size());
+        ri.pColorAttachments = ca.data();
+        const bool has_depth = depth.view != VK_NULL_HANDLE;
+        ri.pDepthAttachment = has_depth && (depth.image->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? &da : nullptr;
+        ri.pStencilAttachment = has_depth && (depth.image->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? &da : nullptr;
+        orderAttachments();
+        vkCmdBeginRendering(cb, &ri);
+        rendering = true;
+        return true;
+    }
+
+    void Translation::setGraphicsState(const ExecState& st, const GraphicsPipeline& p)
+    {
+        const GraphicsState& g = st.gfx;
+        // D3D's viewport y grows down with clip-space y up: flip with a negative-height Vulkan viewport.
+        std::vector<VkViewport> vps;
+        for (const Viewport& v : g.viewports)
+        {
+            vps.push_back({v.top_left_x, v.top_left_y + v.height, v.width, -v.height, v.min_depth, v.max_depth});
+        }
+        if (vps.empty())
+        {
+            vps.push_back({0, 1, 1, -1, 0, 1});
+        }
+        vkCmdSetViewportWithCount(cb, static_cast<uint32_t>(vps.size()), vps.data());
+        std::vector<VkRect2D> sc;
+        for (const Rect& r : g.scissors)
+        {
+            sc.push_back({{std::max(0, r.left), std::max(0, r.top)},
+                          {static_cast<uint32_t>(std::max(0, r.right - std::max(0, r.left))),
+                           static_cast<uint32_t>(std::max(0, r.bottom - std::max(0, r.top)))}});
+        }
+        // D3D12 culls everything without a scissor; GTA 6 always sets one, so mirror the viewport count.
+        while (sc.size() < vps.size())
+        {
+            sc.push_back({{0, 0}, {16384, 16384}});
+        }
+        sc.resize(vps.size());
+        vkCmdSetScissorWithCount(cb, static_cast<uint32_t>(sc.size()), sc.data());
+
+        const RasterizerDesc& r = p.rasterizer;
+        vkCmdSetRasterizerDiscardEnable(cb, VK_FALSE);
+        vk.vkCmdSetPolygonModeEXT(cb, r.fill_mode == 2 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
+        vkCmdSetCullMode(cb, r.cull_mode == 2 ? VK_CULL_MODE_FRONT_BIT
+                             : r.cull_mode == 3 ? VK_CULL_MODE_BACK_BIT
+                                                : VK_CULL_MODE_NONE);
+        vkCmdSetFrontFace(cb, r.front_counter_clockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+        const bool bias = r.depth_bias != 0 || r.slope_scaled_depth_bias != 0.0f;
+        vkCmdSetDepthBiasEnable(cb, bias ? VK_TRUE : VK_FALSE);
+        if (bias)
+        {
+            vkCmdSetDepthBias(cb, static_cast<float>(r.depth_bias), r.depth_bias_clamp, r.slope_scaled_depth_bias);
+        }
+        vk.vkCmdSetDepthClampEnableEXT(cb, r.depth_clip_enable ? VK_FALSE : VK_TRUE);
+        if (vk.depthClipControl())
+        {
+            vk.vkCmdSetDepthClipEnableEXT(cb, r.depth_clip_enable ? VK_TRUE : VK_FALSE);
+        }
+        vkCmdSetLineWidth(cb, 1.0f);
+
+        const VkSampleCountFlagBits samples =
+            static_cast<VkSampleCountFlagBits>(std::clamp<uint32_t>(p.sample.count, 1, 16));
+        vk.vkCmdSetRasterizationSamplesEXT(cb, samples);
+        const VkSampleMask mask = p.sample_mask;
+        vk.vkCmdSetSampleMaskEXT(cb, samples, &mask);
+        vk.vkCmdSetAlphaToCoverageEnableEXT(cb, p.blend.alpha_to_coverage_enable ? VK_TRUE : VK_FALSE);
+        vk.vkCmdSetAlphaToOneEnableEXT(cb, VK_FALSE);
+
+        const DepthStencilDesc1& ds = p.depth_stencil;
+        const bool has_depth = depth.view != VK_NULL_HANDLE;
+        vkCmdSetDepthTestEnable(cb, has_depth && ds.depth_enable ? VK_TRUE : VK_FALSE);
+        vkCmdSetDepthWriteEnable(cb, has_depth && ds.depth_enable && ds.depth_write_mask ? VK_TRUE : VK_FALSE);
+        vkCmdSetDepthCompareOp(cb, vkCompare(ds.depth_func));
+        vkCmdSetDepthBoundsTestEnable(cb, has_depth && ds.depth_bounds_test_enable ? VK_TRUE : VK_FALSE);
+        vkCmdSetDepthBounds(cb, std::clamp(g.depth_bounds[0], 0.0f, 1.0f), std::clamp(g.depth_bounds[1], 0.0f, 1.0f));
+        vkCmdSetStencilTestEnable(cb, has_depth && ds.stencil_enable ? VK_TRUE : VK_FALSE);
+        vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, vkStencilOp(ds.front_face.stencil_fail_op),
+                          vkStencilOp(ds.front_face.stencil_pass_op), vkStencilOp(ds.front_face.stencil_depth_fail_op),
+                          vkCompare(ds.front_face.stencil_func));
+        vkCmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, vkStencilOp(ds.back_face.stencil_fail_op),
+                          vkStencilOp(ds.back_face.stencil_pass_op), vkStencilOp(ds.back_face.stencil_depth_fail_op),
+                          vkCompare(ds.back_face.stencil_func));
+        vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, ds.stencil_read_mask);
+        vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, ds.stencil_write_mask);
+        vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, g.stencil_ref);
+
+        const VkPrimitiveTopology topo = vkTopology(g.topology);
+        vkCmdSetPrimitiveTopology(cb, topo);
+        // D3D12 restarts strips at the cut value only; list restart is not a D3D12 feature.
+        vkCmdSetPrimitiveRestartEnable(cb, p.ib_strip_cut != 0 && stripTopology(topo) ? VK_TRUE : VK_FALSE);
+
+        const uint32_t count = static_cast<uint32_t>(colors.size());
+        if (count)
+        {
+            std::vector<VkBool32> enables(count);
+            std::vector<VkColorBlendEquationEXT> eqs(count);
+            std::vector<VkColorComponentFlags> masks(count);
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const RenderTargetBlendDesc& b = p.blend.render_target[std::min(i, kMaxRenderTargets - 1)];
+                // Integer targets cannot blend.
+                const bool integer = dxgiFormat(p.rt_formats.formats[std::min(i, kMaxRenderTargets - 1)]).cls !=
+                                     FormatClass::fp;
+                enables[i] = b.blend_enable && !integer ? VK_TRUE : VK_FALSE;
+                eqs[i] = {vkBlend(b.src_blend), vkBlend(b.dest_blend), vkBlendOp(b.blend_op),
+                          vkBlend(b.src_blend_alpha), vkBlend(b.dest_blend_alpha), vkBlendOp(b.blend_op_alpha)};
+                masks[i] = b.render_target_write_mask & 0xFu;
+                if (p.rt_formats.formats[std::min(i, kMaxRenderTargets - 1)] == kDxgiFormatA8Unorm)
+                {
+                    // The alpha channel lives in the attachment's red channel (the PS exports it there).
+                    eqs[i].srcColorBlendFactor = a8ColorBlendFactor(eqs[i].srcAlphaBlendFactor);
+                    eqs[i].dstColorBlendFactor = a8ColorBlendFactor(eqs[i].dstAlphaBlendFactor);
+                    eqs[i].colorBlendOp = eqs[i].alphaBlendOp;
+                    masks[i] = (masks[i] & VK_COLOR_COMPONENT_A_BIT) ? VK_COLOR_COMPONENT_R_BIT : 0u;
+                }
+                if (colors[i].view == VK_NULL_HANDLE)
+                {
+                    masks[i] = 0;
+                }
+            }
+            vk.vkCmdSetColorBlendEnableEXT(cb, 0, count, enables.data());
+            vk.vkCmdSetColorBlendEquationEXT(cb, 0, count, eqs.data());
+            vk.vkCmdSetColorWriteMaskEXT(cb, 0, count, masks.data());
+        }
+        vk.vkCmdSetLogicOpEnableEXT(cb, VK_FALSE);
+        vkCmdSetBlendConstants(cb, g.blend_factor);
+
+        if (!p.mesh)
+        {
+            std::vector<VkVertexInputBindingDescription2EXT> bindings;
+            for (uint32_t slot = 0; slot < kMaxVertexBuffers; ++slot)
+            {
+                if (!(p.slots_used & (1u << slot)))
+                {
+                    continue;
+                }
+                VkVertexInputBindingDescription2EXT b{};
+                b.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
+                b.binding = slot;
+                b.stride = g.vertex_buffers[slot].stride_in_bytes;
+                b.inputRate = p.slot_divisor[slot] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
+                b.divisor = 1;
+                if (p.slot_divisor[slot] > 1)
+                {
+                    static std::atomic<bool> logged{false};
+                    logOnce(logged, "instance step rate %u treated as 1", p.slot_divisor[slot]);
+                }
+                bindings.push_back(b);
+            }
+            vk.vkCmdSetVertexInputEXT(cb, static_cast<uint32_t>(bindings.size()), bindings.data(),
+                                      static_cast<uint32_t>(p.attributes.size()), p.attributes.data());
+            for (const auto& b : bindings)
+            {
+                const VertexBufferView& v = g.vertex_buffers[b.binding];
+                // D3D12: a zero-size vertex buffer view is empty/null (BufferLocation need not be valid).
+                auto range = (v.buffer_location && v.size_in_bytes > 0) ? vk.resolve(v.buffer_location, v.size_in_bytes)
+                                                                        : std::nullopt;
+                if (range)
+                {
+                    const VkDeviceSize size = v.size_in_bytes;
+                    vkCmdBindVertexBuffers2(cb, b.binding, 1, &range->buffer, &range->offset, &size, nullptr);
+                }
+            }
+        }
+    }
+
+    void Translation::draw(const ExecState& st, const Cmd& c, const CommandListStream* list)
+    {
+        PipelineStateObj* pso = st.gfx_pso;
+        if (!pso || !pso->graphics || pso->graphics->shaders.empty())
+        {
+            ++dev.draws_skipped;
+            static std::atomic<bool> logged{false};
+            logOnce(logged, "draw skipped: pipeline %p has no translated graphics shaders", static_cast<void*>(pso));
+            return;
+        }
+        const GraphicsPipeline& p = *pso->graphics;
+        const bool mesh_draw = c.op == Cmd::Kind::dispatch_mesh || (c.op == Cmd::Kind::execute_indirect && p.mesh);
+        if (mesh_draw != p.mesh)
+        {
+            static std::atomic<bool> logged{false};
+            logOnce(logged, "draw skipped: %s PSO used with the other draw kind", p.mesh ? "mesh" : "vertex");
+            return;
+        }
+        std::lock_guard il(dev.images->mutex());
+        if ((p.has_bindless_resources || p.has_bindless_samplers) &&
+            !prepareBindless(st, p.has_bindless_resources, p.has_bindless_samplers, p.has_bindless_storage_images))
+        {
+            return;
+        }
+        std::array<std::pair<VkDeviceSize, VkDeviceSize>, kGraphicsStageSets> set_sizes{};
+        size_t set_count = 0;
+        for (const auto& sh : p.shaders)
+        {
+            set_sizes[set_count++] = {std::max<VkDeviceSize>(sh->set_extent, 1), sh->set_layout_size};
+        }
+        if (!reserveDescriptors(std::span(set_sizes.data(), set_count)))
+        {
+            return;
+        }
+        std::array<VkDeviceSize, kGraphicsSets> offsets{};
+        std::array<uint32_t, kGraphicsUserDataDwords * 2> user{};
+        for (const auto& sh : p.shaders)
+        {
+            table_remaps = sh == p.shaders.front() && !p.geo_table_remap.empty() ? &p.geo_table_remap : nullptr;
+            const bool set_written = writeSet(st, st.graphics, sh->program, sh->plan, sh->set_extent,
+                                              sh->set_layout_size, sh->binding_offsets, sh->binding_counts,
+                                              offsets[sh->set]);
+            table_remaps = nullptr;
+            if (!set_written)
+            {
+                return;
+            }
+            const uint32_t base = shader::graphicsUserDataOffsetDwords(sh->iface.stage);
+            userData(st, st.graphics, sh->program, user.data() + base, kGraphicsUserDataDwords);
+        }
+        flushPending();
+        if (c.op == Cmd::Kind::execute_indirect && mark_queue)
+        {
+            // The argument record the draw consumes, copied before the draw for the device-loss report.
+            if (auto args = vk.resolve(c.b, 16))
+            {
+                endRendering();
+                mark_snapshot = vk.snapshotIndirect(cb, args->buffer, args->offset);
+            }
+        }
+        beginRendering(st.gfx);
+        ++dev.draws;
+        ++dev.draws_total;
+        setGraphicsState(st, p);
+
+        // Sets without shaders use the empty layout; sets 3/4 bind the persistent bindless heap pools.
+        const std::array<uint32_t, kGraphicsSets> buffers{0u, 0u, 0u, p.has_bindless_resources ? res_pool_buf_index : 0u,
+                                                          p.has_bindless_samplers ? smp_pool_buf_index : 0u};
+        vk.vkCmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, kGraphicsSets,
+                                              buffers.data(), offsets.data());
+        vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_MESH_BIT_EXT, 0,
+                           kGraphicsPushBytes, user.data());
+
+        std::vector<VkShaderStageFlagBits> stages = {VK_SHADER_STAGE_VERTEX_BIT,
+                                                     VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+                                                     VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+                                                     VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+        if (vk.meshShaders())
+        {
+            stages.push_back(VK_SHADER_STAGE_TASK_BIT_EXT);
+            stages.push_back(VK_SHADER_STAGE_MESH_BIT_EXT);
+        }
+        std::vector<VkShaderEXT> shaders(stages.size(), VK_NULL_HANDLE);
+        // RECTLIST: the VS variant feeding the rectangle geometry shader, over a triangle list.
+        const bool rect_list = st.gfx.topology == kTopologyRectList && p.rect_gs;
+        if (st.gfx.topology == kTopologyRectList && !p.rect_gs)
+        {
+            static std::atomic<bool> logged{false};
+            logOnce(logged, "draw: RECTLIST with a PSO of topology type %u draws triangles", p.topology_type);
+        }
+        std::vector<const GraphicsShader*> bound;
+        for (const auto& sh : p.shaders)
+        {
+            bound.push_back(rect_list && sh->stage == VK_SHADER_STAGE_VERTEX_BIT ? p.rect_vs.get() : sh.get());
+        }
+        if (rect_list)
+        {
+            bound.push_back(p.rect_gs.get());
+        }
+        for (const GraphicsShader* sh : bound)
+        {
+            for (size_t i = 0; i < stages.size(); ++i)
+            {
+                if (stages[i] == sh->stage)
+                {
+                    shaders[i] = sh->shader;
+                }
+            }
+        }
+        vk.vkCmdBindShadersEXT(cb, static_cast<uint32_t>(stages.size()), stages.data(), shaders.data());
+
+        switch (c.op)
+        {
+        case Cmd::Kind::draw: {
+            DrawArguments a{};
+            std::memcpy(&a, list->data.data() + c.data_offset, sizeof(a));
+            vkCmdDraw(cb, a.vertex_count_per_instance, a.instance_count, a.start_vertex_location,
+                      a.start_instance_location);
+            mark_args = {a.vertex_count_per_instance, a.instance_count, 0};
+            break;
+        }
+        case Cmd::Kind::draw_indexed: {
+            DrawIndexedArguments a{};
+            std::memcpy(&a, list->data.data() + c.data_offset, sizeof(a));
+            if (bindIndexBuffer(st.gfx))
+            {
+                vkCmdDrawIndexed(cb, a.index_count_per_instance, a.instance_count, a.start_index_location,
+                                 a.base_vertex_location, a.start_instance_location);
+                mark_args = {a.index_count_per_instance, a.instance_count, 0};
+            }
+            break;
+        }
+        case Cmd::Kind::dispatch_mesh:
+            vk.vkCmdDrawMeshTasksEXT(cb, c.xyz[0], c.xyz[1], c.xyz[2]);
+            mark_args = {c.xyz[0], c.xyz[1], c.xyz[2]};
+            break;
+        default: drawIndirect(st, c); break;
+        }
+        if (trace_draws)
+        {
+            st_topology = st.gfx.topology;
+            traceDraw(p, bound, c, st.gfx);
+        }
+    }
+
+    bool Translation::bindIndexBuffer(const GraphicsState& g)
+    {
+        const IndexBufferView& ib = g.index_buffer;
+        if (!ib.buffer_location || !ib.size_in_bytes)
+        {
+            return false;
+        }
+        auto range = vk.resolve(ib.buffer_location, ib.size_in_bytes);
+        if (!range)
+        {
+            return false;
+        }
+        vkCmdBindIndexBuffer(cb, range->buffer, range->offset,
+                             ib.format == 42 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+        return true;
+    }
+
+    void Translation::drawIndirect(const ExecState& st, const Cmd& c)
+    {
+        const auto* sig = reinterpret_cast<const CommandSignatureObj*>(c.a);
+        const uint32_t type = sig->arguments.empty() ? 0u : sig->arguments.back().type;
+        auto args = vk.resolve(c.b, uint64_t(sig->byte_stride) * c.count);
+        auto count = c.size ? vk.resolve(c.size, 4) : std::nullopt;
+        if (!args)
+        {
+            return;
+        }
+        switch (type)
+        {
+        case kIndirectArgumentDraw:
+            if (count)
+                vkCmdDrawIndirectCount(cb, args->buffer, args->offset, count->buffer, count->offset, c.count,
+                                       sig->byte_stride);
+            else
+                vkCmdDrawIndirect(cb, args->buffer, args->offset, c.count, sig->byte_stride);
+            break;
+        case kIndirectArgumentDrawIndexed:
+            if (!bindIndexBuffer(st.gfx))
+                break;
+            if (count)
+                vkCmdDrawIndexedIndirectCount(cb, args->buffer, args->offset, count->buffer, count->offset, c.count,
+                                              sig->byte_stride);
+            else
+                vkCmdDrawIndexedIndirect(cb, args->buffer, args->offset, c.count, sig->byte_stride);
+            break;
+        case kIndirectArgumentDispatchMesh:
+            if (count)
+                vk.vkCmdDrawMeshTasksIndirectCountEXT(cb, args->buffer, args->offset, count->buffer, count->offset,
+                                                      c.count, sig->byte_stride);
+            else
+                vk.vkCmdDrawMeshTasksIndirectEXT(cb, args->buffer, args->offset, c.count, sig->byte_stride);
+            break;
+        default: break;
+        }
+    }
+
+    void Translation::executeIndirect(const ExecState& st, const Cmd& c)
+    {
+        const auto* sig = reinterpret_cast<const CommandSignatureObj*>(c.a);
+        if (sig->arguments.size() != 1)
+        {
+            static std::atomic<bool> logged{false};
+            logOnce(logged, "ExecuteIndirect with %zu arguments per command is not supported", sig->arguments.size());
+            return;
+        }
+        switch (sig->arguments[0].type)
+        {
+        case kIndirectArgumentDispatch:
+        case kIndirectArgumentXboxDispatchX:
+        case kIndirectArgumentXboxDispatchSingle: {
+            if (c.size != 0)
+            {
+                // Do not read GPU-written count buffers on the CPU at translate time (P11).
+                static std::atomic<bool> logged{false};
+                logOnce(logged, "ExecuteIndirect dispatch count buffer 0x%llX ignored; running max_count",
+                        static_cast<unsigned long long>(c.size));
+            }
+            for (uint32_t i = 0; i < c.count; ++i)
+            {
+                Cmd one = c;
+                one.b = c.b + uint64_t(i) * sig->byte_stride;
+                dispatch(st, one);
+            }
+            break;
+        }
+        case kIndirectArgumentDraw:
+        case kIndirectArgumentDrawIndexed:
+        case kIndirectArgumentDispatchMesh: draw(st, c, nullptr); break;
+        default: {
+            static std::atomic<bool> logged{false};
+            logOnce(logged, "ExecuteIndirect argument type %u is not supported", sig->arguments[0].type);
+            break;
+        }
+        }
+    }
+
+    void Translation::clearRtv(const Cmd& c, const CommandListStream& list)
+    {
+        TargetViewDescriptor v{};
+        float color[4]{};
+        std::memcpy(&v, list.data.data() + c.data_offset, sizeof(v));
+        std::memcpy(color, list.data.data() + c.data_offset + sizeof(v), sizeof(color));
+        endRendering();
+        std::lock_guard il(dev.images->mutex());
+        Attachment a = target(v, false);
+        if (!a.image)
+        {
+            return;
+        }
+        dev.images->prepare(cb, *a.image, false);
+        VkClearColorValue value{};
+        if (v.format == kDxgiFormatA8Unorm)
+        {
+            std::fill_n(value.float32, 4, color[3]);
+        }
+        else
+        {
+            std::copy(color, color + 4, value.float32);
+            if (dxgiFormat(v.format).cls != FormatClass::fp)
+            {
+                for (int i = 0; i < 4; ++i)
+                {
+                    value.uint32[i] = static_cast<uint32_t>(color[i]);
+                }
+            }
+        }
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, v.mip, 1, v.first_slice, v.slices};
+        recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        if (c.count == 0)
+        {
+            vkCmdClearColorImage(cb, a.image->image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+            attachments_written = true;
+        }
+        else
+        {
+            clearRects(a, nullptr, value, {}, c, list, sizeof(v) + sizeof(color));
+        }
+        a.image->loaded = a.image->gpu_written = true;
+        touched.push_back(a.image);
+    }
+
+    void Translation::clearDsv(const Cmd& c, const CommandListStream& list)
+    {
+        TargetViewDescriptor v{};
+        float values[4]{};
+        std::memcpy(&v, list.data.data() + c.data_offset, sizeof(v));
+        std::memcpy(values, list.data.data() + c.data_offset + sizeof(v), sizeof(values));
+        endRendering();
+        std::lock_guard il(dev.images->mutex());
+        Attachment a = target(v, true);
+        if (!a.image)
+        {
+            return;
+        }
+        dev.images->prepare(cb, *a.image, false);
+        VkImageAspectFlags aspects = 0;
+        if (c.index & kClearFlagDepth)
+        {
+            aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        }
+        if (c.index & kClearFlagStencil)
+        {
+            aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        }
+        aspects &= a.image->aspects;
+        if (!aspects)
+        {
+            return;
+        }
+        const VkClearDepthStencilValue value{values[0], static_cast<uint32_t>(values[1])};
+        recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        if (c.count == 0)
+        {
+            const VkImageSubresourceRange range{aspects, v.mip, 1, v.first_slice, v.slices};
+            vkCmdClearDepthStencilImage(cb, a.image->image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+            attachments_written = true;
+        }
+        else
+        {
+            clearRects(a, &aspects, {}, value, c, list, sizeof(v) + sizeof(values));
+        }
+        a.image->gpu_written = true;
+        touched.push_back(a.image);
+    }
+
+    void Translation::clearUav(const Cmd& c, const CommandListStream& list)
+    {
+        ClearUavPayload p{};
+        std::memcpy(&p, list.data.data() + c.data_offset, sizeof(p));
+        endRendering();
+        if (p.resource_desc.dimension == kResourceDimensionBuffer)
+        {
+            BufferDescriptor bd{};
+            uint64_t va = p.resource_va;
+            uint64_t bytes = p.resource_size;
+            if (isPlausibleBufferDescriptor(p.descriptor, bd))
+            {
+                va = bd.va;
+                bytes = bd.bytes;
+            }
+            auto dst = vk.resolve(va, bytes);
+            if (!dst || bytes < 4u || (dst->offset & 3u) != 0u)
+            {
+                return;
+            }
+            const uint64_t fill_bytes = bytes & ~uint64_t{3};
+            recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            copies_written = true;
+            const bool uniform =
+                p.values[0] == p.values[1] && p.values[1] == p.values[2] && p.values[2] == p.values[3];
+            const uint32_t stride_dwords =
+                (!uniform && bd.stride >= 8u && bd.stride <= 16u && (bd.stride & 3u) == 0u) ? (bd.stride / 4u) : 1u;
+            if (uniform || stride_dwords == 1u)
+            {
+                vkCmdFillBuffer(cb, dst->buffer, dst->offset, fill_bytes, p.values[0]);
+            }
+            else
+            {
+                constexpr uint64_t kMaxUpdate = 65536u;
+                const uint64_t chunk_bytes = std::min(fill_bytes, kMaxUpdate);
+                std::vector<uint32_t> pattern(chunk_bytes / 4u);
+                for (size_t i = 0; i < pattern.size(); ++i)
+                {
+                    pattern[i] = p.values[i % stride_dwords];
+                }
+                for (uint64_t off = 0; off < fill_bytes; off += chunk_bytes)
+                {
+                    const uint64_t n = std::min(chunk_bytes, fill_bytes - off);
+                    vkCmdUpdateBuffer(cb, dst->buffer, dst->offset + off, n, pattern.data());
+                }
+            }
+            return;
+        }
+        std::lock_guard il(dev.images->mutex());
+        TextureDescriptor t{};
+        const bool have_tsharp = isPlausibleTextureDescriptor(p.descriptor, t);
+        const VkImageDesc want =
+            dev.imageDescFromResource(p.resource_va, p.resource_desc, have_tsharp ? &t : nullptr, false);
+        VkGuestImage* img = dev.images->acquire(want, ImageRole::storage);
+        if (!img)
+        {
+            return;
+        }
+        dev.images->prepare(cb, *img, false);
+        const uint32_t mip = have_tsharp ? std::min(t.base_level, img->desc.mips - 1u) : 0u;
+        const bool layered = img->desc.type != VK_IMAGE_TYPE_3D;
+        const uint32_t first_layer = (layered && have_tsharp) ? std::min(t.base_array, img->desc.layers - 1u) : 0u;
+        const uint32_t layer_count =
+            layered ? (have_tsharp ? std::min(t.depth - std::min(t.depth, first_layer) + 1u, img->desc.layers - first_layer)
+                                   : img->desc.layers)
+                    : 1u;
+        VkClearColorValue value{};
+        if (p.is_float)
+        {
+            std::memcpy(value.float32, p.values, sizeof(value.float32));
+        }
+        else
+        {
+            std::memcpy(value.uint32, p.values, sizeof(value.uint32));
+        }
+        recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        if (c.count == 0)
+        {
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, mip, 1u, first_layer, layer_count};
+            vkCmdClearColorImage(cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+            attachments_written = true;
+        }
+        else
+        {
+            const VkFormat fmt =
+                have_tsharp && textureViewFormat(t) != VK_FORMAT_UNDEFINED ? textureViewFormat(t) : img->desc.format;
+            const VkImageViewType vt = layer_count > 1u ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+            const VkImageView view = dev.images->view(*img, vt, fmt, VK_IMAGE_ASPECT_COLOR_BIT, VkComponentMapping{},
+                                                      mip, 1u, first_layer, layer_count);
+            if (view != VK_NULL_HANDLE)
+            {
+                Attachment a{img, view, fmt, std::max(1u, img->desc.width >> mip), std::max(1u, img->desc.height >> mip)};
+                clearRects(a, nullptr, value, {}, c, list, sizeof(p));
+            }
+        }
+        img->loaded = img->gpu_written = true;
+        touched.push_back(img);
+    }
+
+    // Rect clears run inside a one-attachment rendering scope with vkCmdClearAttachments.
+    void Translation::clearRects(const Attachment& a, const VkImageAspectFlags* depth_aspects, VkClearColorValue color,
+                                 VkClearDepthStencilValue ds, const Cmd& c, const CommandListStream& list, size_t skip)
+    {
+        VkRenderingAttachmentInfo at{};
+        at.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        at.imageView = a.view;
+        at.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        at.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {a.width, a.height}};
+        ri.layerCount = 1;
+        if (depth_aspects)
+        {
+            ri.pDepthAttachment = (a.image->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? &at : nullptr;
+            ri.pStencilAttachment = (a.image->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? &at : nullptr;
+        }
+        else
+        {
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &at;
+        }
+        recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        vkCmdBeginRendering(cb, &ri);
+        VkClearAttachment ca{};
+        ca.aspectMask = depth_aspects ? *depth_aspects : VK_IMAGE_ASPECT_COLOR_BIT;
+        ca.colorAttachment = 0;
+        if (depth_aspects)
+        {
+            ca.clearValue.depthStencil = ds;
+        }
+        else
+        {
+            ca.clearValue.color = color;
+        }
+        std::vector<VkClearRect> rects;
+        for (uint32_t i = 0; i < c.count; ++i)
+        {
+            Rect r{};
+            std::memcpy(&r, list.data.data() + c.data_offset + skip + i * sizeof(Rect), sizeof(r));
+            const int32_t x0 = std::clamp(r.left, 0, static_cast<int32_t>(a.width));
+            const int32_t y0 = std::clamp(r.top, 0, static_cast<int32_t>(a.height));
+            const int32_t x1 = std::clamp(r.right, x0, static_cast<int32_t>(a.width));
+            const int32_t y1 = std::clamp(r.bottom, y0, static_cast<int32_t>(a.height));
+            if (x1 > x0 && y1 > y0)
+            {
+                rects.push_back({{{x0, y0}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}}, 0, 1});
+            }
+        }
+        if (!rects.empty())
+        {
+            vkCmdClearAttachments(cb, 1, &ca, static_cast<uint32_t>(rects.size()), rects.data());
+        }
+        vkCmdEndRendering(cb);
+        attachments_written = true;
+    }
+} // namespace ame::xbox::d3d12

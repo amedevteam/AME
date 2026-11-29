@@ -123,6 +123,7 @@ namespace ame::xbox::d3d12
             ResourceKey key{};
             uint64_t resource_va{0};
             uint64_t resource_end{0};
+            VkDeviceAddress buffer_address{0};
             // Image identity (never caches a raw VkGuestImage* across image-cache mutex unlocks).
             uint64_t image_va{0};
             uint32_t image_width{0};
@@ -186,8 +187,10 @@ namespace ame::xbox::d3d12
         void releaseSamplerSlotLocked(uint32_t pool_slot, std::vector<uint32_t>& retired);
         void setDirtyBitLocked(HeapMirror& m, uint32_t slot) noexcept;
         void markDirtyLocked(uint64_t cpu_va, uint32_t count, bool is_uav);
+        void addActiveImageSlotLocked(uint32_t pool_slot, VkImage handle, bool allow_uav);
+        void removeActiveImageSlotLocked(uint32_t pool_slot);
         void refreshExcludedRangesLocked(HeapMirror& m, std::vector<uint32_t>& retired);
-        void scanHeapWritesLocked(HeapMirror& m);
+        void scanHeapWritesLocked(HeapMirror& m, bool use_harvested);
         void refreshStaleResourceSlotsLocked(std::vector<uint32_t>& touched_image_slots);
         void destroyHeapMirrorLocked(HeapMirror& m);
 
@@ -225,9 +228,15 @@ namespace ame::xbox::d3d12
         std::vector<uint32_t> res_free_{};
         uint32_t next_res_slot_{1};
         std::unordered_set<uint32_t> active_image_slots_{};
+        std::unordered_set<uint32_t> unready_image_slots_{};
+        std::unordered_set<uint32_t> unwatched_image_slots_{};
+        std::unordered_map<VkImage, uint32_t> active_image_handle_refs_{};
         std::unordered_set<uint32_t> active_uav_image_slots_{};
         uint64_t last_pool_import_gen_{0};
         uint64_t last_prepared_token_{0};
+        uint64_t last_harvest_token_{0};
+        bool last_harvest_ok_{false};
+        uint64_t last_unwatched_frame_{0};
         uint64_t last_image_cache_gen_{0};
         bool has_stale_slots_{false};
 

@@ -1,6 +1,6 @@
 <img src="assets/banner.png" width="100%" alt="AME"/>
 
-### An ultra-lightweight compatibility runner for the Xbox Series S|X version of a certain AAA game based in fictional Florida.
+### A lightweight compatibility runner for the Xbox Series S|X version of a certain AAA game based in fictional Florida.
 
 AME runs the game's own x86-64 code natively on x86-64 Linux and takes over what the console normally does, with no CPU emulation. Drop your copy of the game into the folder with the `ame` binary and run it. Shaders and pipelines are translated the first time they are used.
 
@@ -16,6 +16,8 @@ Loads in-game with major visual glitches. Very experimental.
 
 All shaders translate successfully. See [notes/shader-coverage.md](notes/shader-coverage.md) for the shader and hardware coverage census.
 
+Audio and input is fully implemented.
+
 ## Getting started
 
 Minimum requirements:
@@ -23,6 +25,7 @@ Minimum requirements:
 - 16 GB of RAM, more if you use a discrete GPU
 - a CPU with the x86-64-v3 instruction set (AVX2), the ISA level of the console's Zen 2 CPU. A weaker host prints a warning at startup and the game then mostly crashes
 - a GPU with RDNA2 capabilities. NVIDIA works too, with each 64-lane wave emulated as two lanes per shader invocation
+- as the original game relies on the unified memory model, a strong integrated GPU is currently recommended over discrete GPU.
 
 Nothing else needs installing. AME bundles the rest.
 

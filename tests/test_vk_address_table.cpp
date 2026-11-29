@@ -2,6 +2,7 @@
 // writes imported host memory through the guest address table. An address outside guest memory must be
 // rejected. Skips (77) without Vulkan.
 
+#include "common/mem_stats.hpp"
 #include "shader/compiler.hpp"
 #include "shader/resource_tracker.hpp"
 #include "xbox/d3d12/vk_backend.hpp"
@@ -12,6 +13,10 @@
 #include <cstring>
 #include <memory>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 namespace
 {
@@ -247,6 +252,104 @@ int main()
         vkEndCommandBuffer(cb2);
         vk->submit(queue, {&cb2, 1}, {}, {}, [&vk, &queue, cb2] { vk->freeCommands(queue, cb2); });
     }
+    // Regression: a failed import of a range crossing into an unmapped page must not poison smaller valid subranges
+    // inside the mapped prefix (writeRootDescriptor probes 64 KiB, then tail-of-page, then 4 bytes), and brand-new
+    // imports must not bump importRetireGeneration() while forget() must.
+#if !defined(_WIN32)
+    {
+        void* region = ::mmap(nullptr, kBlock * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (region == MAP_FAILED)
+        {
+            return fail("mmap for failed-range regression test failed");
+        }
+        auto* bytes = static_cast<uint8_t*>(region);
+        bytes[0] = 0x5Au;
+        if (::munmap(bytes + kBlock, kBlock) != 0)
+        {
+            ::munmap(region, kBlock * 2);
+            return fail("munmap trailing page failed");
+        }
+        const uint64_t base = reinterpret_cast<uint64_t>(region);
+        const uint64_t probe_va = base + 0x5CE0u;
+        const uint64_t retire_before = vk->importRetireGeneration();
+        if (vk->resolve(probe_va, kBlock).has_value())
+        {
+            ::munmap(region, kBlock);
+            return fail("resolve() unexpectedly succeeded across an unmapped trailing page");
+        }
+        const auto tail = vk->resolve(probe_va, kBlock - 0x5CE0u);
+        if (!tail.has_value())
+        {
+            ::munmap(region, kBlock);
+            return fail("failed large probe poisoned a smaller mapped subrange");
+        }
+        if (vk->importRetireGeneration() != retire_before)
+        {
+            ::munmap(region, kBlock);
+            return fail("brand-new import bumped importRetireGeneration()");
+        }
+        const auto looked = vk->lookupImportedAddress(probe_va, 4);
+        if (!looked.has_value() || *looked != tail->address)
+        {
+            ::munmap(region, kBlock);
+            return fail("lookupImportedAddress() did not match resolved device address");
+        }
+        vk->forget(base, kBlock);
+        if (vk->importRetireGeneration() == retire_before)
+        {
+            ::munmap(region, kBlock);
+            return fail("forget() did not bump importRetireGeneration()");
+        }
+        if (vk->lookupImportedAddress(probe_va, 4).has_value())
+        {
+            ::munmap(region, kBlock);
+            return fail("lookupImportedAddress() returned an address after forget()");
+        }
+        vk->waitIdle();
+        ::munmap(region, kBlock);
+    }
+    // Regression: reapRetiredLocked() must honor virtual_queues_ marks from queueMarks() so an import retired during
+    // a multi-piece (cut()) submission or parked virtual queue is not destroyed while that virtual queue still holds
+    // its GPU device address.
+    {
+        auto vq_mark = vk->registerVirtualQueue();
+        const uint64_t seq = vq_mark->issue();
+        auto buf = std::unique_ptr<uint8_t[], AlignedFree>(static_cast<uint8_t*>(std::aligned_alloc(kBlock, kBlock)));
+        std::memset(buf.get(), 0x3C, kBlock);
+        const uint64_t va = reinterpret_cast<uint64_t>(buf.get());
+        auto r = vk->resolve(va, kBlock);
+        if (!r.has_value())
+        {
+            vq_mark->complete(seq);
+            return fail("resolve() failed for virtual-queue retire regression test");
+        }
+        const VkDeviceAddress addr_before = r->address;
+        const int64_t retired_before = mem_stats::get(mem_stats::Category::vk_retired).bytes.load();
+        vk->forget(va, kBlock);
+        // Trigger reapRetiredLocked() while the virtual queue mark is still open: physical queues are idle, so only
+        // the virtual queue mark keeps the retired import alive.
+        for (int i = 0; i < 260; ++i)
+        {
+            (void)vk->resolve(src_va, 64);
+        }
+        if (mem_stats::get(mem_stats::Category::vk_retired).bytes.load() <= retired_before)
+        {
+            vq_mark->complete(seq);
+            return fail("reapRetiredLocked() destroyed a retired import while a virtual queue mark was still open");
+        }
+        // Complete the virtual queue mark and verify a subsequent reap destroys the retired import cleanly.
+        vq_mark->complete(seq);
+        for (int i = 0; i < 260; ++i)
+        {
+            (void)vk->resolve(src_va, 64);
+        }
+        if (mem_stats::get(mem_stats::Category::vk_retired).bytes.load() > retired_before)
+        {
+            return fail("reapRetiredLocked() failed to reap a retired import after virtual queue mark completed");
+        }
+        (void)addr_before;
+    }
+#endif
     vk->waitIdle();
     vk->vkDestroyShaderEXT(dev, shader, nullptr);
     vkDestroyPipelineLayout(dev, layout, nullptr);

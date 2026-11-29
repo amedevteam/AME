@@ -25,9 +25,9 @@ typedef struct
     uint32_t unknown_release;
     uint32_t dev_create_queue, dev_create_allocator, dev_create_list_x, dev_create_committed, dev_create_fence;
     uint32_t res_map, res_gpu_va;
-    uint32_t list_close, list_copy_buffer, list_write32_bop, list_write64_bop, list_wait32, list_wait64;
+    uint32_t list_close, list_reset, list_copy_buffer, list_write32_bop, list_write64_bop, list_wait32, list_wait64;
     uint32_t queue_execute, queue_signal, queue_wait;
-    uint32_t fence_set_event, fence_get_completed;
+    uint32_t fence_set_event, fence_get_completed, fence_signal;
     uint32_t failed_check; // out: which check failed
 } fixture_context;
 
@@ -88,6 +88,8 @@ typedef HRESULT (*create_fence_fn)(void*, uint64_t, uint32_t, const GUID*, void*
 typedef HRESULT (*map_fn)(void*, uint32_t, const void*, void**);
 typedef uint64_t (*gpu_va_fn)(void*);
 typedef HRESULT (*void_hr_fn)(void*);
+typedef HRESULT (*reset_fn)(void*, void*, void*);
+typedef HRESULT (*fence_signal_fn)(void*, uint64_t);
 typedef void (*copy_fn)(void*, void*, uint64_t, void*, uint64_t, uint64_t);
 typedef void (*write32_fn)(void*, uint64_t, uint32_t, uint32_t, uint32_t);
 typedef void (*write64_fn)(void*, uint64_t, uint64_t, uint32_t, uint32_t);
@@ -340,10 +342,51 @@ uint64_t main_entry(const fixture_context* ctx, uint64_t unused1, uint64_t unuse
                   ((set_event_fn)FN(consumer_fence, ctx->fence_set_event))(consumer_fence, 6, 0) >= 0);
     CHECK(41, stack_sync[0] == 11ull && stack_sync[1] == 22ull);
 
-    void* objects[] = {c1,   c2,      c3,   c4,   c5,   r6a,  r6b,  co1,  co2,  p1,   p2,   src.res,
-                       mid.res, flag.res, early.res, out.res, cotenant_fence, cotenant_alloc,
-                       extra_q[0], extra_q[1], extra_q[2], extra_q[3],
-                       producer_fence, consumer_fence, producer_alloc, consumer_alloc, producer, consumer, dev};
+    // (d) Immutable closed-list stream across Reset() while parked on CPU gate (Step 4 / R7): Reset() and overwrite
+    // the list immediately after ExecuteCommandLists while still parked; the parked submission must still run its
+    // original recorded copy.
+    memset((void*)out.cpu, 0, BYTES);
+    fill(mid.cpu, 0xDEAD0000u);
+    void* c6 = new_list(ctx, dev, LIST_COMPUTE, consumer_alloc);
+    CHECK(42, c6 != 0);
+    ((wait64_fn)FN(c6, ctx->list_wait64))(c6, flag.va + 64, CMP_GREATER_EQUAL, 123, 0);
+    ((copy_fn)FN(c6, ctx->list_copy_buffer))(c6, out.res, 0, src.res, 0, BYTES);
+    CHECK(43, submit(ctx, consumer, c6, consumer_fence, 7));
+    // Immediately reset `c6` while `consumer` is still parked on flag+64 >= 123, and record a conflicting copy.
+    CHECK(44, ((reset_fn)FN(c6, ctx->list_reset))(c6, consumer_alloc, 0) >= 0);
+    ((copy_fn)FN(c6, ctx->list_copy_buffer))(c6, out.res, 0, mid.res, 0, BYTES);
+    ((void_hr_fn)FN(c6, ctx->list_close))(c6);
+    *(volatile uint64_t*)(flag.cpu + 16) = 123ull;
+    CHECK(45, ((set_event_fn)FN(consumer_fence, ctx->fence_set_event))(consumer_fence, 7, 0) >= 0);
+    CHECK(46, all(out.cpu, 0x50000000u));
+
+    // (e) Fences as plain guest words — backwards reset (Step 6 / R4 / P10): cotenant_fence is currently 77; reset to
+    // 0 via Fence::Signal(0), then Queue::Wait(5) MUST block until Queue::Signal(7) lands.
+    CHECK(47, ((completed_fn)FN(cotenant_fence, ctx->fence_get_completed))(cotenant_fence) == 77ull);
+    CHECK(48, ((fence_signal_fn)FN(cotenant_fence, ctx->fence_signal))(cotenant_fence, 0) >= 0 &&
+                  ((completed_fn)FN(cotenant_fence, ctx->fence_get_completed))(cotenant_fence) == 0ull);
+    memset((void*)out.cpu, 0, BYTES);
+    fill(mid.cpu, 0xDEAD0000u);
+    void* c7 = new_list(ctx, dev, LIST_COMPUTE, consumer_alloc);
+    void* p3 = new_list(ctx, dev, LIST_DIRECT, producer_alloc);
+    CHECK(49, c7 != 0 && p3 != 0);
+    ((copy_fn)FN(c7, ctx->list_copy_buffer))(c7, out.res, 0, mid.res, 0, BYTES);
+    ((void_hr_fn)FN(c7, ctx->list_close))(c7);
+    CHECK(50, ((signal_fn)FN(consumer, ctx->queue_wait))(consumer, cotenant_fence, 5) >= 0);
+    ((execute_fn)FN(consumer, ctx->queue_execute))(consumer, 1, &c7);
+    CHECK(51, ((signal_fn)FN(consumer, ctx->queue_signal))(consumer, consumer_fence, 8) >= 0);
+    delay();
+    CHECK(52, out.cpu[0] == 0 && ((completed_fn)FN(consumer_fence, ctx->fence_get_completed))(consumer_fence) < 8);
+    ((copy_fn)FN(p3, ctx->list_copy_buffer))(p3, mid.res, 0, src.res, 0, BYTES);
+    CHECK(53, submit(ctx, producer, p3, cotenant_fence, 7));
+    CHECK(54, ((set_event_fn)FN(consumer_fence, ctx->fence_set_event))(consumer_fence, 8, 0) >= 0);
+    CHECK(55, all(out.cpu, 0x50000000u) &&
+                  ((completed_fn)FN(cotenant_fence, ctx->fence_get_completed))(cotenant_fence) == 7ull);
+
+    void* objects[] = {c1,      c2,       c3,        c4,       c5,      c6,   c7,   r6a,  r6b,  co1,  co2,  p1,
+                       p2,      p3,       src.res,   mid.res,  flag.res, early.res, out.res, cotenant_fence,
+                       cotenant_alloc, extra_q[0], extra_q[1], extra_q[2], extra_q[3], producer_fence, consumer_fence,
+                       producer_alloc, consumer_alloc, producer, consumer, dev};
     for (size_t i = 0; i < sizeof(objects) / sizeof(objects[0]); ++i)
     {
         ((release_fn)FN(objects[i], ctx->unknown_release))(objects[i]);

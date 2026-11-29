@@ -9,6 +9,7 @@
 
 #include "nt/ldr.hpp"
 #include "nt/runtime.hpp"
+#include "platform/host_vm.hpp"
 #include "platform/host_write_tracker.hpp"
 #include "platform/native_exec.hpp"
 #include "xbox/d3d12/d3d12x_internal.hpp"
@@ -425,7 +426,8 @@ namespace
         {
             tiled_levels += l->mip_levels[m].swizzle_mode != xg::kSwizzleLinear ? 1u : 0u;
         }
-        CHECK(g.images->detiledLevels() - detiled_before == tiled_levels);
+        CHECK(img->zero_copy ? (g.images->detiledLevels() == detiled_before)
+                             : (g.images->detiledLevels() - detiled_before == tiled_levels));
         const int before = g_failures;
         for (uint32_t m = 0; m < mips; ++m)
         {
@@ -456,8 +458,8 @@ namespace
         g.keep.push_back(std::move(readback));
         if (g_failures == before)
         {
-            std::printf("[PASS] detile  %-36s mode %2u mips %2u: %9" PRIu64 " bytes bit-exact", tc.name,
-                        l->mip_levels[0].swizzle_mode, mips, linear_bytes);
+            std::printf("[PASS] detile  %-36s mode %2u mips %2u: %9" PRIu64 " bytes bit-exact%s", tc.name,
+                        l->mip_levels[0].swizzle_mode, mips, linear_bytes, img->zero_copy ? " (zero-copy)" : "");
             if (timed)
             {
                 std::printf(" (%.1f ms for upload + readback)", ms);
@@ -544,6 +546,7 @@ namespace
         };
         upload_and_read();
         // RADV imports this private memory as a userptr, whose GPU use reads as writes: fingerprints there.
+        const bool zero_copy = img->zero_copy;
         const bool tracked = img->watch != 0;
         CHECK(readback[0] == 1 && readback[kBytes - 1] == 1);
         (void)g.images->takeWriteStats();
@@ -553,14 +556,28 @@ namespace
         CHECK(!needs_upload());
         guest[lm.offset + 17 * lm.pitch_bytes + 200] = 0x5A; // one texel, as a glyph added to an atlas
         next();
-        CHECK(needs_upload());
+        if (zero_copy)
+        {
+            CHECK(!needs_upload());
+        }
+        else
+        {
+            CHECK(needs_upload());
+        }
         upload_and_read();
         CHECK(readback[17 * 256 + 200] == 0x5A && readback[17 * 256 + 199] == 1);
         next();
         CHECK(!needs_upload());
         const d3d::VkImageCache::WriteStats ws = g.images->takeWriteStats();
-        CHECK(ws.reuploads == 1);
-        CHECK(tracked ? ws.watch_checks >= 3 && ws.hashed_bytes == 0 : ws.hashed_bytes > 0);
+        if (zero_copy)
+        {
+            CHECK(ws.reuploads == 0);
+        }
+        else
+        {
+            CHECK(ws.reuploads == 1);
+            CHECK(tracked ? ws.watch_checks >= 3 && ws.hashed_bytes == 0 : ws.hashed_bytes > 0);
+        }
         {
             std::lock_guard il(g.images->mutex());
             g.images->forget(want.va, l->size);
@@ -570,8 +587,382 @@ namespace
         g.keep.push_back(std::move(guest));
         g.keep.push_back(std::move(readback));
         std::printf("[PASS] re-upload after a CPU write (%s)\n",
-                    tracked ? ame::platform::writeTrackingName(ame::platform::WriteTracker::instance().mode())
-                            : "fingerprints");
+                    zero_copy ? "zero-copy live coherent"
+                              : (tracked ? ame::platform::writeTrackingName(ame::platform::WriteTracker::instance().mode())
+                                         : "fingerprints"));
+    }
+
+    // Multi-chunk prepareBatch() with PrepareSplit: splits detile waves across multiple submissions on the same queue
+    // while reusing one staging buffer, and verifies VkImageCache::replaceGeneration() ignores brand-new inserts.
+    void checkSplitPrepareBatch(Gpu& g)
+    {
+        const d3d::ResourceDesc rd = tex(k2D, 128, 128, 1, 3, 28, k4KB_S);
+        const d3d::TextureLayout* l = d3d::textureLayoutOf(rd);
+        if (!l || l->size == 0 || l->mips < 3)
+        {
+            CHECK(l != nullptr);
+            return;
+        }
+        constexpr size_t kImages = 4;
+        const size_t tiled_bytes = alignUp(l->size, 65536);
+        const size_t level0_bytes = 128u * 128u * 4u;
+        const size_t readback_bytes = alignUp(level0_bytes, 65536);
+
+        std::array<HostBlock, kImages> guests{};
+        std::array<HostBlock, kImages> readbacks{};
+        std::array<d3d::VkGuestImage*, kImages> imgs{};
+        std::array<std::pair<d3d::VkGuestImage*, bool>, kImages> batch{};
+
+        const uint64_t replace_before = g.images->replaceGeneration();
+        for (size_t i = 0; i < kImages; ++i)
+        {
+            guests[i] = allocBlock(tiled_bytes);
+            readbacks[i] = allocBlock(readback_bytes);
+            std::memset(guests[i].get(), 0, tiled_bytes);
+            std::memset(readbacks[i].get(), 0, readback_bytes);
+            // Fill tiled mip 0 with a per-image pattern through TextureLayout::elementOffset().
+            for (uint32_t y = 0; y < 128; ++y)
+            {
+                for (uint32_t x = 0; x < 128; ++x)
+                {
+                    const uint64_t off = l->elementOffset(0, x, y, 0);
+                    const uint32_t v = static_cast<uint32_t>((i + 1) * 0x01000000u + (y << 8) + x);
+                    std::memcpy(guests[i].get() + off, &v, 4);
+                }
+            }
+            d3d::VkImageDesc want{};
+            want.va = reinterpret_cast<uint64_t>(guests[i].get());
+            want.type = VK_IMAGE_TYPE_2D;
+            want.format = VK_FORMAT_R8G8B8A8_UNORM;
+            want.width = 128;
+            want.height = 128;
+            want.mips = 3;
+            want.texel_bytes = 4;
+            want.layout = l;
+            std::lock_guard il(g.images->mutex());
+            imgs[i] = g.images->acquire(want);
+            CHECK(imgs[i] != nullptr);
+            batch[i] = {imgs[i], true};
+        }
+        CHECK(g.images->replaceGeneration() == replace_before);
+
+        d3d::VkQueueState& q = g.vk->universalQueue();
+        std::vector<std::function<void()>> after;
+        uint32_t splits = 0;
+        {
+            std::lock_guard ql(q.submit_mutex);
+            VkCommandBuffer cb = g.vk->beginCommands(q);
+            CHECK(cb != VK_NULL_HANDLE);
+            d3d::VkBackend* vk = g.vk.get();
+            d3d::VkImageCache::PrepareSplit split{};
+            split.max_tasks_per_chunk = 3; // 4 images * 3 mips = 12 tasks -> 4 chunks (3 splits)
+            split.max_bytes_per_chunk = 64ull << 20;
+            split.split_cb = [&]() -> VkCommandBuffer {
+                VkMemoryBarrier2 mb{};
+                mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+                mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+                mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT |
+                                   VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+                VkDependencyInfo di{};
+                di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                di.memoryBarrierCount = 1;
+                di.pMemoryBarriers = &mb;
+                vkCmdPipelineBarrier2(cb, &di);
+                vkEndCommandBuffer(cb);
+                const VkCommandBuffer piece = cb;
+                VkCommandBuffer next = g.vk->beginCommands(q);
+                if (next == VK_NULL_HANDLE)
+                {
+                    return VK_NULL_HANDLE;
+                }
+                g.vk->submit(q, std::span(&piece, 1), {}, {}, [vk, &q, piece] { vk->freeCommands(q, piece); });
+                cb = next;
+                vkCmdPipelineBarrier2(cb, &di);
+                ++splits;
+                return cb;
+            };
+            {
+                std::lock_guard il(g.images->mutex());
+                g.images->prepareBatch(cb, batch, &after, &split);
+            }
+            VkMemoryBarrier2 mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            VkDependencyInfo di{};
+            di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            di.memoryBarrierCount = 1;
+            di.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cb, &di);
+            for (size_t i = 0; i < kImages; ++i)
+            {
+                auto out = g.vk->resolve(reinterpret_cast<uint64_t>(readbacks[i].get()), readback_bytes);
+                CHECK(out.has_value());
+                if (out)
+                {
+                    VkBufferImageCopy r{};
+                    r.bufferOffset = out->offset;
+                    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    r.imageExtent = {128, 128, 1};
+                    vkCmdCopyImageToBuffer(cb, imgs[i]->image, VK_IMAGE_LAYOUT_GENERAL, out->buffer, 1, &r);
+                }
+            }
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+            vkCmdPipelineBarrier2(cb, &di);
+            vkEndCommandBuffer(cb);
+            g.vk->submit(q, std::span(&cb, 1), {}, {}, [vk, &q, cb] { vk->freeCommands(q, cb); });
+        }
+        CHECK(splits == 3);
+        CHECK(g.vk->waitSubmitted(q, 10'000'000'000ull));
+        for (auto& fn : after)
+        {
+            fn();
+        }
+        for (size_t i = 0; i < kImages; ++i)
+        {
+            for (uint32_t y = 0; y < 128; ++y)
+            {
+                for (uint32_t x = 0; x < 128; ++x)
+                {
+                    uint32_t got = 0;
+                    std::memcpy(&got, readbacks[i].get() + (size_t(y) * 128u + x) * 4u, 4);
+                    const uint32_t want = static_cast<uint32_t>((i + 1) * 0x01000000u + (y << 8) + x);
+                    if (got != want)
+                    {
+                        std::fprintf(stderr, "[FAIL] split prepareBatch img %zu (%u,%u): got 0x%08X want 0x%08X\n", i, x,
+                                     y, got, want);
+                        ++g_failures;
+                        goto done_verify;
+                    }
+                }
+            }
+        }
+    done_verify:
+        for (size_t i = 0; i < kImages; ++i)
+        {
+            const uint64_t va = reinterpret_cast<uint64_t>(guests[i].get());
+            {
+                std::lock_guard il(g.images->mutex());
+                g.images->forget(va, l->size);
+            }
+            g.vk->forget(va, tiled_bytes);
+            g.vk->forget(reinterpret_cast<uint64_t>(readbacks[i].get()), readback_bytes);
+            g.keep.push_back(std::move(guests[i]));
+            g.keep.push_back(std::move(readbacks[i]));
+        }
+        CHECK(g.images->replaceGeneration() > replace_before);
+        std::printf("[PASS] split prepareBatch (%zu images across %u chunks, single staging buffer)\n", kImages,
+                    splits + 1);
+    }
+
+    // Zero-copy UMA dma-buf path (LINEAR, 64KB_S, 64KB_D): binds guest memfd pages directly via udmabuf +
+    // VK_EXT_image_drm_format_modifier without shadow VRAM allocation, detiling, or write-tracking re-uploads,
+    // and retires cleanly on mappingChanged().
+    void checkZeroCopyDmaBuf(Gpu& g)
+    {
+        if (!g.vk->isIntegratedGpu() || !g.vk->isRadv() || !g.vk->imageDrmFormatModifier())
+        {
+            return;
+        }
+        const auto limits = ame::platform::vmDmabufLimits();
+        if (limits.max_bytes < (1ull << 20))
+        {
+            return;
+        }
+        constexpr uint64_t kPage = 64 * 1024;
+        constexpr uint64_t kSectionBytes = 1024 * 1024; // 1 MiB (16 x 64 KiB pages)
+        const ame::platform::VmSectionHandle sec = ame::platform::vmSectionCreate(kSectionBytes);
+        if (sec == ame::platform::kInvalidVmSection)
+        {
+            return;
+        }
+        void* placeholder = ame::platform::vmReservePlaceholder(kSectionBytes, kPage);
+        if (!placeholder)
+        {
+            ame::platform::vmSectionClose(sec);
+            return;
+        }
+        void* view = ame::platform::vmMapView(sec, 0, kSectionBytes, placeholder, ame::platform::VmPlacement::replace,
+                                              ame::platform::VmProt::read | ame::platform::VmProt::write);
+        if (!view)
+        {
+            ame::platform::vmReleasePlaceholder(placeholder, kSectionBytes);
+            ame::platform::vmSectionClose(sec);
+            return;
+        }
+        const uint64_t view_va = reinterpret_cast<uint64_t>(view);
+        g.vk->setPageSource([sec, view_va](uint64_t va, size_t pages, d3d::VkHostPage* out) {
+            if (va < view_va || va + pages * kPage > view_va + kSectionBytes)
+            {
+                return false;
+            }
+            for (size_t i = 0; i < pages; ++i)
+            {
+                const uint64_t off = (va - view_va) + i * kPage;
+                out[i] = {va + i * kPage, sec, off};
+            }
+            return true;
+        });
+
+        struct ZcCase
+        {
+            const char* name;
+            d3d::ResourceDesc desc;
+            VkFormat fmt;
+            uint32_t bpe;
+        };
+        const ZcCase zc_cases[] = {
+            {"2D RGBA8 256x256 64KB_S (udmabuf)", tex(k2D, 256, 256, 1, 1, 28, k64KB_S), VK_FORMAT_R8G8B8A8_UNORM, 4},
+            {"2D R16 128x128 x2 64KB_D (udmabuf)", tex(k2D, 128, 128, 2, 1, 56, k64KB_D), VK_FORMAT_R16_UNORM, 2},
+            {"2D RGBA8 256x64 LINEAR (udmabuf)", tex(k2D, 256, 64, 1, 1, 28, xg::kSwizzleLinear),
+             VK_FORMAT_R8G8B8A8_UNORM, 4},
+        };
+        d3d::VkQueueState& q = g.vk->universalQueue();
+        auto* bytes = static_cast<uint8_t*>(view);
+        for (const auto& tc : zc_cases)
+        {
+            const d3d::TextureLayout* l = d3d::textureLayoutOf(tc.desc);
+            CHECK(l != nullptr && l->size <= kSectionBytes);
+            if (!l || l->size > kSectionBytes)
+            {
+                continue;
+            }
+            std::memset(bytes, 0, l->size);
+            const uint32_t layers = tc.desc.depth_or_array_size;
+            for (uint32_t layer = 0; layer < layers; ++layer)
+            {
+                for (uint32_t y = 0; y < tc.desc.height; ++y)
+                {
+                    for (uint32_t x = 0; x < tc.desc.width; ++x)
+                    {
+                        const uint64_t off = l->elementOffset(0, x, y, layer);
+                        const uint32_t v = (layer + 1u) * 0x1000000u + (y << 8) + x;
+                        std::memcpy(bytes + off, &v, tc.bpe);
+                    }
+                }
+            }
+            d3d::VkImageDesc want{};
+            want.va = view_va;
+            want.type = VK_IMAGE_TYPE_2D;
+            want.format = tc.fmt;
+            want.width = static_cast<uint32_t>(tc.desc.width);
+            want.height = tc.desc.height;
+            want.layers = layers;
+            want.mips = 1;
+            want.texel_bytes = tc.bpe;
+            want.layout = l;
+
+            const uint64_t detiled_before = g.images->detiledLevels();
+            const uint64_t zc_before = g.images->zeroCopyImages();
+            d3d::VkGuestImage* img = nullptr;
+            {
+                std::lock_guard il(g.images->mutex());
+                img = g.images->acquire(want);
+            }
+            CHECK(img != nullptr && img->zero_copy);
+            CHECK(g.images->zeroCopyImages() == zc_before + 1);
+            if (!img)
+            {
+                continue;
+            }
+            const size_t rb_bytes = alignUp(uint64_t{want.width} * want.height * layers * tc.bpe, kPage);
+            HostBlock rb = allocBlock(rb_bytes);
+            auto out = g.vk->resolve(reinterpret_cast<uint64_t>(rb.get()), rb_bytes);
+            CHECK(out.has_value());
+            auto run_readback = [&] {
+                std::vector<std::function<void()>> after;
+                std::lock_guard il(g.images->mutex());
+                {
+                    std::lock_guard ql(q.submit_mutex);
+                    VkCommandBuffer cb = g.vk->beginCommands(q);
+                    g.images->prepare(cb, *img, true, &after);
+                    VkMemoryBarrier2 mb{};
+                    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                    mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+                    mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+                    VkDependencyInfo di{};
+                    di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                    di.memoryBarrierCount = 1;
+                    di.pMemoryBarriers = &mb;
+                    vkCmdPipelineBarrier2(cb, &di);
+                    VkBufferImageCopy r{};
+                    r.bufferOffset = out->offset;
+                    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers};
+                    r.imageExtent = {want.width, want.height, 1};
+                    vkCmdCopyImageToBuffer(cb, img->image, VK_IMAGE_LAYOUT_GENERAL, out->buffer, 1, &r);
+                    mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+                    mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+                    vkCmdPipelineBarrier2(cb, &di);
+                    vkEndCommandBuffer(cb);
+                    d3d::VkBackend* vk = g.vk.get();
+                    g.vk->submit(q, std::span(&cb, 1), {}, {}, [vk, &q, cb] { vk->freeCommands(q, cb); });
+                }
+                CHECK(g.vk->waitSubmitted(q, 10'000'000'000ull));
+                for (auto& fn : after)
+                {
+                    fn();
+                }
+            };
+            run_readback();
+            CHECK(g.images->detiledLevels() == detiled_before);
+            bool ok = true;
+            for (uint32_t layer = 0; layer < layers && ok; ++layer)
+            {
+                for (uint32_t y = 0; y < want.height && ok; ++y)
+                {
+                    for (uint32_t x = 0; x < want.width; ++x)
+                    {
+                        uint32_t got = 0;
+                        const size_t idx = (size_t(layer) * want.height * want.width + size_t(y) * want.width + x) * tc.bpe;
+                        std::memcpy(&got, rb.get() + idx, tc.bpe);
+                        const uint32_t mask = tc.bpe == 2 ? 0xFFFFu : 0xFFFFFFFFu;
+                        const uint32_t exp = ((layer + 1u) * 0x1000000u + (y << 8) + x) & mask;
+                        if (got != exp)
+                        {
+                            std::fprintf(stderr, "[FAIL] zero-copy %s (%u,%u,L%u): got 0x%X want 0x%X\n", tc.name, x, y,
+                                         layer, got, exp);
+                            ++g_failures;
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            // Live CPU write coherence: write a new texel directly into guest memory and read back without re-upload.
+            const uint32_t new_val = tc.bpe == 2 ? 0xBEEFu : 0xDEADBEEFu;
+            std::memcpy(bytes + l->elementOffset(0, 7, 5, 0), &new_val, tc.bpe);
+            run_readback();
+            uint32_t got_live = 0;
+            std::memcpy(&got_live, rb.get() + (size_t(5) * want.width + 7) * tc.bpe, tc.bpe);
+            CHECK(got_live == new_val);
+            // mappingChanged() must retire a zero-copy image so a subsequent find() forces fresh page import.
+            const uint64_t rep_before = g.images->replaceGeneration();
+            g.images->mappingChanged(view_va, l->size);
+            {
+                std::lock_guard il(g.images->mutex());
+                CHECK(g.images->find(view_va, want.width, want.height) == nullptr);
+            }
+            CHECK(g.images->replaceGeneration() > rep_before);
+            g.vk->forget(reinterpret_cast<uint64_t>(rb.get()), rb_bytes);
+            g.keep.push_back(std::move(rb));
+            if (ok)
+            {
+                std::printf("[PASS] zero-copy %-38s mode %2u: bit-exact + live coherent + remap-safe\n", tc.name,
+                            l->mip_levels[0].swizzle_mode);
+            }
+        }
+        g.vk->waitIdle();
+        g.vk->setPageSource({});
+        ame::platform::vmUnmapView(view, kSectionBytes, true);
+        ame::platform::vmReleasePlaceholder(placeholder, kSectionBytes);
+        ame::platform::vmSectionClose(sec);
     }
 } // namespace
 
@@ -729,9 +1120,12 @@ int main(int argc, char** argv)
         {
             checkDetile(create_fn, g, tc);
         }
-        // Throughput: a 64 MiB 4KB_S texture (title streaming sizes).
+        // Throughput: a 64 MiB 4KB_S texture (title streaming sizes), plus 64KB_S multi-mip zero-copy check.
+        checkDetile(create_fn, g, {"2D RGBA8 512x512 64KB_S mips 5", tex(k2D, 512, 512, 1, 5, 28, k64KB_S)});
         checkDetile(create_fn, g, {"2D RGBA8 4096x4096 4KB_S (timed)", tex(k2D, 4096, 4096, 1, 1, 28, k4KB_S)}, true);
         checkReupload(g);
+        checkSplitPrepareBatch(g);
+        checkZeroCopyDmaBuf(g);
         g.images.reset();
         g.vk->waitIdle();
     }

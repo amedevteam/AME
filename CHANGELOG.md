@@ -2,6 +2,51 @@
 
 This contains LLM generated summaries of changes made in recent revisions. Might be inaccurate.
 
+## 11/29/2026-C
+
+### GPU synchronization / memory waits
+
+- Replace the per-address pending-write queue with a virtual-queue write ledger. Each producer entry moves through `snapshotted` -> `translated` -> `submitted` and records its owning VQ, timeline and point, so a wait can pass, chain onto a producer's own timeline semaphore, or park.
+- Honor stream order for same-VQ waits, pick the newest non-superseded submitted producer on another VQ under the wait mask, and mark VAs used by non-monotonic comparisons (`<`, `==`, `<=`, `!=`) so producer segments cut right after the write.
+- Resolve cross-queue waits on a shared `VkQueue` on the CPU through a completion monitor (`VK_SEMAPHORE_WAIT_ANY_BIT`) before submitting, so a parked queue cannot head-of-line block co-tenant queues.
+- Make `ID3D12Fence::Signal` write the fence word unconditionally. `CommandQueue::Signal` writes the mirror through the queue's own virtual-queue timeline and promotes its ledger entry, and a null-event `Wait` blocks on the guest word through the ledger instead of a dedicated timeline semaphore.
+- Add a wait-for-graph watchdog that dumps every parked D3D12 VQ, its word and its ledger on a stall. `AME_GPU_WAIT_TIMEOUT_MS` now only releases the wait when explicitly set; otherwise stalls are reported, not released.
+- Count tenants per `VkQueueState` for shared-queue decisions, wake on `WAIT_ANY` completions (`pendingQueueNextValues`/`reapCompletedQueues`), and let fence waiters sleep on the completion monitor instead of polling.
+
+### Shaders
+
+- Parse FSPX entry kind 7 (`0x40` block with 32-byte `0x41` records) into `used_resources` and `root_layout` so FidelityFX/ACCC shaders bind their real resources instead of the oracle ABI.
+- Read `COMPUTE_PGM_RSRC2.LDS_SIZE` from FSPX kind 0 so programs declaring more than 4 KiB LDS get their allocation.
+- Follow coalesced `s_load_dwordx16` descriptor-table fetches, fold `s_bfm_b32`/`s_mov_b64` inline static sampler constants, and resolve indexed `s_buffer_load` bindings.
+- Bound root SRVs/UAVs by the live buffer, import or XMem tail up to `maxStorageBufferRange` instead of 64 KiB (CBVs stay at 64 KiB), and zero `prim_indices` for every output primitive slot while setting `cull_prim` across lane groups.
+
+### Images / bindless
+
+- Import UMA guest textures zero-copy with `VK_EXT_image_drm_format_modifier` (`LINEAR`, `64KB_S`, `64KB_D`) over udmabuf on RADV, with remap-safe retirement.
+- Split large `prepareBatch` upload waves across `cut()` submissions and reuse one staging buffer (512 tasks / 32 MiB on iGPU, 1024 / 64 MiB on dGPU), flushing pending uploads before descriptor allocation.
+- Harvest guest writes once per submission and make `syncResourceHeap()` O(dirty) incremental.
+- Fix the GPUVM UAF in `reapRetiredLocked()` by honoring virtual-queue completion marks, fix the backwards `failed_` witness cache in `resolve()`, skip zero-address stale slot refresh and partial 64 KiB probes, drain device-lost paths, and record dispatch grid sizes in GPU markers.
+
+### Platform / write tracking
+
+- Add `WriteTracker::harvest`, `takePending`, `markWritten` and `coalescedSpanCount` to scan coalesced `PAGEMAP_SCAN` spans instead of one ioctl per watch, with `rearm_on_fail=false` so a remapped sub-range falls back to per-watch scans without clearing sibling dirty bits.
+- Drop scattered 64 KiB `hostPageLocked` views from `xmemPageAliases()` and mark mapped page views dirty directly in `xmemCopyPhysical()`.
+
+### Command execution
+
+- Split `command_execute.cpp` into `command_descriptors.cpp`, `command_graphics.cpp`, `command_queue_exec.cpp` and `submission_crumbs.cpp` behind a shared `command_execute_internal.hpp`.
+
+### FidelityFX
+
+- Add an opt-in HLE for `amd_fidelityfx_loader_xbox.dll` (FidelityFX API v2). `AME_UPSCALER=native` (the default) registers nothing; `noop` and `passthrough` implement `ffxConfigure`, `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery` and `ffxDispatch` for the upscale and reactive-mask descriptors.
+- Scale the color resource in `passthrough` with `vkCmdBlitImage` when the queue and formats allow it, falling back to a bilinear compute pass (`texture_blit.comp`), recorded into the title's command list via a new `blit_texture` command and blit state in the executor.
+- Shadow package DLLs with the synthesized HLE image so a title load from the package still reaches the stub.
+
+### Tests
+
+- Add `d3d12_mesh` (DispatchMesh, indirect DispatchMesh fed by bindless `s_buffer_load`, root SRV larger than 64 KiB, PerVertexKHR PS, depth-only MS) and `fidelityfx` (context/query/dispatch, quality-mode math, noop and passthrough blit), each with AMD and validation variants.
+- Extend the write tracker, D3D12 memory-wait, XG detile, Vulkan address-table and shader tests with coalesced harvest, zero-copy dma-buf import, split upload waves, failed-import witnesses, VQ retirement and FSPX coverage.
+
 ## 11/29/2026-B
 
 ### Memory waits / queues

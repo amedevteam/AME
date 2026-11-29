@@ -302,6 +302,11 @@ namespace ame::xbox::d3d12
     struct TextureDescriptor;
     struct GraphicsShader;
     struct ComputeShaderObject;
+    struct TextureBlitState;
+    struct TextureBlitStateDeleter
+    {
+        void operator()(TextureBlitState* state) const noexcept;
+    };
 
     struct Device : Object<DeviceFields>
     {
@@ -338,6 +343,7 @@ namespace ame::xbox::d3d12
         std::unique_ptr<SpillChunk> acquireSpillChunk(uint64_t min_bytes);
         void releaseSpillChunks(std::vector<std::unique_ptr<SpillChunk>> chunks);
         std::unique_ptr<VkImageCache> images{}; // shadow images of textures / targets (vk_images.hpp)
+        std::unique_ptr<TextureBlitState, TextureBlitStateDeleter> blit_state{}; // lazy compute blit fallback
         std::unique_ptr<BindlessHeapSystem> bindless{}; // whole-heap bindless descriptor pools & indirection tables
         std::map<uint64_t, ResourceDesc> textures{}; // live texture resources by VA (mutex), for T# decoding
         // Live buffer resources by VA (mutex): what raw global addresses may reach, imported before a program with
@@ -362,6 +368,8 @@ namespace ame::xbox::d3d12
         bool isKnownTexture(uint64_t va);
         // True when [va, va + size) lies inside GPU-visible guest memory (XMem, live buffers, or descriptor heaps).
         bool isGpuAddressMapped(uint64_t va, uint64_t size);
+        // Remaining bytes from `va` to the end of the live registered D3D12 buffer containing `va` (0 if none).
+        uint64_t bufferTailAt(uint64_t va);
         // Sorted, merged [start, end) byte ranges of live BUFFER resources overlapping [va, va + size), plus the
         // current memory_generation snapshot under `mutex`.
         uint64_t bufferSubrangesOverlapping(uint64_t va, uint64_t size,
@@ -575,15 +583,10 @@ namespace ame::xbox::d3d12
     struct FenceObj : Object<PlainFields>
     {
         using Iface = slots::ID3D12Fence1;
-        VkSemaphore semaphore{VK_NULL_HANDLE}; // strictly monotonic internal timeline semaphore (P10)
         uint32_t flags{0};
-        std::mutex mutex{};
-        uint64_t last_signaled{0};
-        std::atomic<bool> non_monotonic{false}; // true if Signal ever moved equal/backwards
-        // GetGpuAddressX: guest memory mirroring the value. GPU signals write it before the semaphore signal,
-        // CPU signals store it directly.
+        // GetGpuAddressX: single-source-of-truth 64-bit guest word (Step 6 / R4). GPU signals write it bottom-of-pipe
+        // with a ledger entry; CPU signals store it directly; backwards Signal values work naturally.
         uint64_t* value_mirror{nullptr};
-        ~FenceObj();
     };
 
     struct CommandAllocatorObj : Object<PlainFields>
@@ -661,6 +664,7 @@ namespace ame::xbox::d3d12
             end_query,
             resolve_query,     // a = heap, b = dst VA, index = first, count = number, xyz[0] = type
             copy_texture,      // TextureCopyPayload
+            blit_texture,      // TextureBlitPayload
             wait_value,        // a = VA, b = reference, size = mask, count = 4 / 8, index = D3D12_COMPARISON_FUNC
         };
         Kind op{};
@@ -703,7 +707,35 @@ namespace ame::xbox::d3d12
         Box src_box;
     };
 
+    // HLE scaled linear blit (texture_blit.cpp): source/destination resources captured at record time.
+    struct TextureBlitPayload
+    {
+        GpuVa src_va;
+        ResourceDesc src_resource;
+        GpuVa dst_va;
+        ResourceDesc dst_resource;
+        uint32_t src_width;
+        uint32_t src_height;
+        uint32_t dst_width;
+        uint32_t dst_height;
+        uint32_t src_dxgi_format;
+        uint32_t dst_dxgi_format;
+    };
+
     struct CommandQueueObj;
+
+    // Immutable-once-closed recorded command payload, shared by ref so ID3D12GraphicsCommandList::Reset immediately
+    // after ExecuteCommandLists detaches cleanly without mutating CPU-parked or in-flight lists (Step 4 / R7).
+    struct CommandListStream
+    {
+        std::vector<RecordedCommand> commands{};
+        std::vector<uint32_t> constants{};
+        std::vector<uint8_t> data{}; // payloads of graphics commands
+        std::vector<PipelineStateObj*> referenced_psos{}; // AddRef'd while live
+        std::vector<QueryHeapObj*> referenced_queries{};  // AddRef'd while live
+        void clear();
+        ~CommandListStream();
+    };
 
     struct CommandListObj : Object<CommandListFields>
     {
@@ -714,11 +746,7 @@ namespace ame::xbox::d3d12
         CommandAllocatorObj* allocator{nullptr}; // from creation or the last Reset; the title keeps it alive
         CommandQueueObj* attached_queue{nullptr}; // open list attached by execute-before-close (C5)
         size_t submitted_commands{0};             // commands already flushed while open (C5)
-        std::vector<RecordedCommand> commands{};
-        std::vector<uint32_t> constants{};
-        std::vector<uint8_t> data{}; // payloads of graphics commands
-        std::vector<PipelineStateObj*> referenced_psos{}; // AddRef'd while recorded
-        std::vector<QueryHeapObj*> referenced_queries{};  // AddRef'd while recorded (safe across CPU parking)
+        std::shared_ptr<CommandListStream> stream{std::make_shared<CommandListStream>()};
         void clearRecording();
         ~CommandListObj();
     };
@@ -728,12 +756,14 @@ namespace ame::xbox::d3d12
         using Iface = slots::ID3D12CommandQueue;
         CommandQueueDesc desc{};
         VkQueueState* queue{nullptr};
+        uint64_t vq_id{0};
+        VkSemaphore vq_timeline{VK_NULL_HANDLE};
+        std::atomic<uint64_t> vq_submitted{0};
         std::shared_ptr<VkVirtualQueueMark> vq_mark{};
         bool suspended{false}; // SuspendX / ResumeX (Q13)
         // Persisted command-list ExecState across MINIMAL_STATE lists on this queue (C12).
         std::shared_ptr<void> persisted_state{};
-        // Fence waits (Wait) for this queue's next submission, under queue->submit_mutex: a semaphore wait only
-        // orders the batch it is in, so a wait in a batch of its own would not hold back the work after it.
+        // Fence / cross-queue timeline waits for this queue's next submission, under queue->submit_mutex.
         std::vector<std::pair<VkSemaphore, uint64_t>> waits{};
         // Per-D3D-queue CPU-parked submissions and dedicated executor thread (eliminates shared-VkQueue wait
         // deadlocks W1/R1 and avoids blocking the global waiter thread behind PSO compiles).
@@ -745,7 +775,7 @@ namespace ame::xbox::d3d12
             uint32_t gate_func{0};
             uint64_t gate_reference{0};
             uint64_t gate_mask{~uint64_t{0}};
-            uint64_t gate_not_before{0};
+            uint64_t gate_own_entry_id{0};
             // Returns a continuation ParkedItem if execution paused again at another memory/fence wait.
             std::function<std::optional<ParkedItem>(std::optional<std::pair<VkSemaphore, uint64_t>>)> run{};
         };
@@ -775,6 +805,14 @@ namespace ame::xbox::d3d12
                                                             void** out);
     const uint64_t* commandListTable() noexcept;
     const uint64_t* commandQueueTable() noexcept;
+    const uint64_t* resourceTable() noexcept;
+    struct TextureBlitResult
+    {
+        VkGuestImage* dst_image{nullptr};
+        bool rebound_descriptors{false};
+    };
+    TextureBlitResult executeTextureBlit(Device& dev, VkCommandBuffer cb, bool queue_has_graphics,
+                                         const TextureBlitPayload& p, std::vector<std::function<void()>>& completions);
     void executeCommandLists(CommandQueueObj& queue, uint32_t count, CommandListObj* const* lists);
     void flushOpenCommandList(CommandQueueObj& queue, CommandListObj& list);
     // Runs `fn` immediately on `queue` or queues it in FIFO order behind any CPU-parked memory/fence waits on `queue`.

@@ -340,6 +340,7 @@ namespace ame::xbox::d3d12
                 be->vendor_id_ = props.vendorID;
                 be->submit_split_draws_ = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 16 : 0;
                 be->min_ssbo_alignment_ = std::max<VkDeviceSize>(4, props.limits.minStorageBufferOffsetAlignment);
+                be->max_ssbo_range_ = std::max<VkDeviceSize>(props.limits.maxStorageBufferRange, 128u << 20);
                 be->can_present_ = presents;
             }
         }
@@ -383,6 +384,7 @@ namespace ame::xbox::d3d12
         vkGetPhysicalDeviceProperties2(be->physical_, &props2);
         be->min_subgroup_ = p13.minSubgroupSize;
         be->radv_ = p12.driverID == VK_DRIVER_ID_MESA_RADV;
+        be->integrated_gpu_ = props2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         const bool nvidia = p12.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
         const uint64_t memory = platform::vmMemoryLimit();
         const uint32_t hw_threads = std::max(1u, std::thread::hardware_concurrency());
@@ -525,6 +527,11 @@ namespace ame::xbox::d3d12
             const auto limits = platform::vmDmabufLimits();
             be->dma_buf_max_bytes_ = limits.max_bytes;
             be->dma_buf_max_parts_ = limits.max_parts;
+        }
+        be->drm_format_modifier_ = has_ext(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+        if (be->drm_format_modifier_)
+        {
+            dev_exts.push_back(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
         }
         // On a device loss, the fault addresses are mapped back to guest imports (reportDeviceFault).
         const bool has_fault = has_ext(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
@@ -677,6 +684,7 @@ namespace ame::xbox::d3d12
         mesh.primitiveFragmentShadingRateMeshShader = VK_FALSE; // needs VK_KHR_fragment_shading_rate
         be->mesh_shaders_ = has_mesh && mesh.meshShader;
         be->geometry_shaders_ = f2.features.geometryShader;
+        be->storage_image_write_without_format_ = f2.features.shaderStorageImageWriteWithoutFormat != VK_FALSE;
         be->depth_clip_ = has_clip && clip.depthClipEnable;
         be->custom_border_color_ =
             has_custom_border && custom_border.customBorderColors && custom_border.customBorderColorWithoutFormat;
@@ -744,11 +752,12 @@ namespace ame::xbox::d3d12
         }
         std::array<float, kMaxComputeQueues> prio{};
         prio.fill(1.0f);
+        const uint32_t universal_count = std::min(families[*universal].queueCount, 2u);
         VkDeviceQueueCreateInfo qci[3]{};
         uint32_t qci_count = 1;
         qci[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
         qci[0].queueFamilyIndex = *universal;
-        qci[0].queueCount = 1;
+        qci[0].queueCount = universal_count;
         qci[0].pQueuePriorities = prio.data();
         uint32_t compute_count = 0;
         if (compute)
@@ -844,9 +853,9 @@ namespace ame::xbox::d3d12
         auto add_queue = [&](uint32_t family, uint32_t index) {
             auto q = std::make_unique<VkQueueState>();
             q->family = family;
+            q->has_graphics = (families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
             vkGetDeviceQueue(be->device_, family, index, &q->queue);
             q->progress = be->createTimeline(0);
-            q->hold = be->createTimeline(0);
             VkCommandPoolCreateInfo pci{};
             pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
             pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -856,7 +865,11 @@ namespace ame::xbox::d3d12
             be->queues_.push_back(std::move(q));
         };
         be->universal_family_ = *universal;
-        add_queue(*universal, 0);
+        be->universal_count_ = universal_count;
+        for (uint32_t i = 0; i < universal_count; ++i)
+        {
+            add_queue(*universal, i);
+        }
         for (uint32_t i = 0; i < compute_count; ++i)
         {
             add_queue(*compute, i);
@@ -946,7 +959,6 @@ namespace ame::xbox::d3d12
                 q->retire.clear();
                 vkDestroyCommandPool(device_, q->pool, nullptr);
                 vkDestroySemaphore(device_, q->progress, nullptr);
-                vkDestroySemaphore(device_, q->hold, nullptr);
             }
             for (auto& [base, imp] : imports_)
             {
@@ -1095,11 +1107,18 @@ namespace ame::xbox::d3d12
     VkQueueState& VkBackend::acquireQueue(uint32_t command_list_type)
     {
         std::lock_guard lock(queue_mutex_);
-        // DIRECT (0) queues record graphics work, which only the universal queue runs.
-        // COMPUTE (2) queues rotate over the compute family from the front so up to 4 async compute queues stay
-        // unshared on RADV (4 compute VkQueues) and up to 8 on NVIDIA.
-        // COPY (3) queues take from the back of the compute family when there are >4 compute queues (NVIDIA: 8), or
-        // share universal (queue 0) when there are <=4 (RADV: 4), so COPY never collides with a held compute queue (W1).
+        const char* type_name = command_list_type == 0 ? "DIRECT" : command_list_type == 3 ? "COPY" : "COMPUTE";
+        auto assign = [&](VkQueueState& q) -> VkQueueState& {
+            const uint32_t n = q.tenants.fetch_add(1, std::memory_order_relaxed) + 1;
+            AME_LOG_INFO("d3d12_xs", "D3D12 %s queue -> VkQueue %u (family %u, %s)", type_name, q.index, q.family,
+                         n > 1 ? "shared" : "dedicated");
+            return q;
+        };
+        // Host queue mapping (Step 8 / Rule 5):
+        //   - DIRECT (0): universal #0.
+        //   - COPY (3): universal #1 when 2 universal queues exist (NVIDIA); otherwise shares the last compute
+        //     VkQueue (RADV), never sharing with DIRECT (which parks on the title's CPU gate every frame).
+        //   - COMPUTE (2): rotates across compute VkQueues (queues_[universal_count_ .. end)).
         if (command_list_type == 0)
         {
             if (universal_taken_)
@@ -1107,26 +1126,29 @@ namespace ame::xbox::d3d12
                 AME_LOG_WARN("d3d12_xs", "another DIRECT queue shares the universal VkQueue");
             }
             universal_taken_ = true;
-            return *queues_[0];
+            return assign(*queues_[0]);
         }
-        if (queues_.size() == 1)
+        if (command_list_type == 3 && universal_count_ >= 2 && !copy_universal_taken_)
         {
-            return *queues_[0];
+            copy_universal_taken_ = true;
+            return assign(*queues_[1]);
         }
-        const size_t compute_queues = queues_.size() - 1;
+        if (queues_.size() <= universal_count_)
+        {
+            return assign(*queues_.back());
+        }
+        const size_t compute_base = universal_count_;
+        const size_t compute_queues = queues_.size() - compute_base;
         if (command_list_type == 3)
         {
-            // Share COPY with the last compute VkQueue rather than DIRECT: DIRECT parks on the title's CPU gate
-            // every frame and runs heavy graphics submissions on universal queue 0.
-            return *queues_.back();
+            if (universal_count_ >= 2 && compute_queues > 4)
+            {
+                return assign(*queues_.back());
+            }
+            return assign(*queues_.back());
         }
-        const size_t compute_slots = compute_queues > 4 ? compute_queues - 1 : compute_queues;
-        const size_t idx = 1 + (next_queue_++ % compute_slots);
-        if (next_queue_ > compute_slots)
-        {
-            AME_LOG_WARN("d3d12_xs", "more D3D12 compute queues than VkQueues; queue %zu is shared", idx);
-        }
-        return *queues_[idx];
+        const size_t idx = compute_base + (next_queue_++ % compute_queues);
+        return assign(*queues_[idx]);
     }
 
     std::optional<uint32_t> VkBackend::findMemoryType(uint32_t bits, VkMemoryPropertyFlags flags,
@@ -1455,24 +1477,30 @@ namespace ame::xbox::d3d12
         {
             return std::nullopt;
         }
-        if (auto f = failed_.upper_bound(va); f != failed_.begin())
+        // A failed witness [f_base, f_end) only implies failure for supersets covering it (req_base <= f_base &&
+        // req_end >= f_end), never for smaller subranges that may stop before an unmapped page boundary.
+        const uint64_t req_base = alignDown(va, host_pointer_alignment_);
+        const uint64_t req_end = alignUp(va + size, host_pointer_alignment_);
+        for (auto f = failed_.lower_bound(req_base); f != failed_.end() && f->first < req_end;)
         {
-            --f;
-            if (va + size <= f->first + f->second.size)
+            const uint64_t f_end = f->first + f->second.size;
+            if (f_end <= req_end)
             {
                 if (now - f->second.time_ns < kFailedRetryNs)
                 {
                     return std::nullopt;
                 }
-                failed_.erase(f);
+                f = failed_.erase(f);
+                continue;
             }
+            ++f;
         }
 
         // UMA: the guest pages themselves become the GPU allocation. Overlapping imports of the same pages are
         // fine; lookups take the first one that covers the range.
         VkImport imp{};
-        imp.base = alignDown(va, host_pointer_alignment_);
-        imp.size = alignUp(va + size, host_pointer_alignment_) - imp.base;
+        imp.base = req_base;
+        imp.size = req_end - req_base;
         last_failure_ = ImportFailure::none;
         if (!importHostRange(imp))
         {
@@ -1488,7 +1516,12 @@ namespace ame::xbox::d3d12
             if (!importPhysicalRange(imp))
             {
                 ++import_failures_;
-                failed_[imp.base] = FailedImport{imp.size, now, last_failure_};
+                const uint64_t fail_size = req_end - req_base;
+                auto [fit, finserted] = failed_.emplace(req_base, FailedImport{fail_size, now, last_failure_});
+                if (!finserted && (fail_size < fit->second.size || now - fit->second.time_ns >= kFailedRetryNs))
+                {
+                    fit->second = FailedImport{fail_size, now, last_failure_};
+                }
                 // Every distinct range once, then every 256th failure.
                 static std::atomic<uint64_t> logged{0};
                 if (logged.fetch_add(1) < 256 || (import_failures_ & 255) == 0)
@@ -1526,6 +1559,7 @@ namespace ame::xbox::d3d12
                 retired_.push_back(std::move(r));
                 slot->second = std::move(imp);
                 linkPagesLocked(slot->second);
+                import_retire_generation_.fetch_add(1, std::memory_order_release);
             }
             else
             {
@@ -1588,7 +1622,8 @@ namespace ame::xbox::d3d12
         families = count ? queue_families_.data() : nullptr;
     }
 
-    VkDeviceMemory VkBackend::importHostMemory(void* host, VkDeviceSize size, uint32_t type_bits)
+    VkDeviceMemory VkBackend::importHostMemory(void* host, VkDeviceSize size, uint32_t type_bits,
+                                               VkImage /*dedicated_image*/)
     {
         if (!host_import_)
         {
@@ -1609,6 +1644,7 @@ namespace ame::xbox::d3d12
         VkMemoryAllocateFlagsInfo flags{};
         flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
         flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        // VUID-VkMemoryAllocateInfo-pNext-02806: host-pointer imports must not chain VkMemoryDedicatedAllocateInfo.
         VkImportMemoryHostPointerInfoEXT host_info{};
         host_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
         host_info.pNext = &flags;
@@ -1664,7 +1700,8 @@ namespace ame::xbox::d3d12
         return true;
     }
 
-    VkDeviceMemory VkBackend::importDmaBuf(std::span<const VkHostPage> pages, uint32_t type_bits)
+    VkDeviceMemory VkBackend::importDmaBuf(std::span<const VkHostPage> pages, uint32_t type_bits,
+                                           VkImage dedicated_image)
     {
         if (!dma_buf_import_ || dma_buf_max_bytes_ == 0 || pages.empty())
         {
@@ -1708,8 +1745,16 @@ namespace ame::xbox::d3d12
                               ? findMemoryType(type_bits & props.memoryTypeBits, 0)
                               : std::nullopt;
         // A successful import owns the fd; otherwise it is closed here.
+        VkMemoryAllocateFlagsInfo flags{};
+        flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryDedicatedAllocateInfo dedicated{};
+        dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated.pNext = &flags;
+        dedicated.image = dedicated_image;
         VkImportMemoryFdInfoKHR import{};
         import.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+        import.pNext = dedicated_image != VK_NULL_HANDLE ? static_cast<void*>(&dedicated) : static_cast<void*>(&flags);
         import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
         import.fd = fd;
         VkMemoryAllocateInfo mai{};
@@ -1717,10 +1762,6 @@ namespace ame::xbox::d3d12
         mai.pNext = &import;
         mai.allocationSize = size;
         mai.memoryTypeIndex = type.value_or(0);
-        VkMemoryAllocateFlagsInfo flags{};
-        flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
-        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-        import.pNext = &flags;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         if (!type || vkAllocateMemory(device_, &mai, nullptr, &memory) != VK_SUCCESS)
         {
@@ -1729,6 +1770,72 @@ namespace ame::xbox::d3d12
             return VK_NULL_HANDLE;
         }
         return memory;
+    }
+
+    bool VkBackend::chooseImageImportHandle(uint64_t va, VkDeviceSize size,
+                                            VkExternalMemoryHandleTypeFlagBits& handle_type,
+                                            VkDeviceSize& base_granule) const
+    {
+        if (!va || size == 0 || va > UINT64_MAX - size)
+        {
+            return false;
+        }
+        if (dma_buf_import_ && dma_buf_max_bytes_ > 0 && page_source_)
+        {
+            const uint64_t base = alignDown(va, kSparsePage);
+            const uint64_t aligned = alignUp(va + size, kSparsePage) - base;
+            if (aligned <= dma_buf_max_bytes_)
+            {
+                const size_t count = static_cast<size_t>(aligned / kSparsePage);
+                std::vector<VkHostPage> pages(count);
+                if (page_source_(base, count, pages.data()))
+                {
+                    handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                    base_granule = kSparsePage;
+                    return true;
+                }
+            }
+        }
+        if (host_import_)
+        {
+            handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+            base_granule = host_pointer_alignment_;
+            return true;
+        }
+        return false;
+    }
+
+    VkDeviceMemory VkBackend::importImageMemory(uint64_t base_va, VkDeviceSize alloc_size, uint32_t type_bits,
+                                                VkImage dedicated_image, VkExternalMemoryHandleTypeFlagBits handle_type)
+    {
+        if (!base_va || alloc_size == 0 || lost_.load(std::memory_order_acquire))
+        {
+            return VK_NULL_HANDLE;
+        }
+        if (handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+        {
+            if (!dma_buf_import_ || !page_source_ || (base_va % kSparsePage) != 0 || (alloc_size % kSparsePage) != 0)
+            {
+                return VK_NULL_HANDLE;
+            }
+            const size_t count = static_cast<size_t>(alloc_size / kSparsePage);
+            std::vector<VkHostPage> pages(count);
+            if (!page_source_(base_va, count, pages.data()))
+            {
+                return VK_NULL_HANDLE;
+            }
+            return importDmaBuf(pages, type_bits, dedicated_image);
+        }
+        if (handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
+        {
+            if (!host_import_ || (base_va % host_pointer_alignment_) != 0 ||
+                (alloc_size % host_pointer_alignment_) != 0)
+            {
+                return VK_NULL_HANDLE;
+            }
+            return importHostMemory(reinterpret_cast<void*>(base_va), alloc_size, type_bits, dedicated_image);
+        }
+        return VK_NULL_HANDLE;
     }
 
     VkDeviceMemory VkBackend::importPages(std::span<const VkHostPage> pages, uint32_t type_bits)
@@ -1906,6 +2013,7 @@ namespace ame::xbox::d3d12
         unlinkPagesLocked(it->second);
         r.imports.push_back(std::move(it->second));
         ++import_generation_;
+        import_retire_generation_.fetch_add(1, std::memory_order_release);
         return imports_.erase(it);
     }
 
@@ -1960,13 +2068,18 @@ namespace ame::xbox::d3d12
 
     void VkBackend::forget(uint64_t va, uint64_t size)
     {
+        if (size == 0)
+        {
+            return;
+        }
+        const uint64_t end = va > UINT64_MAX - size ? UINT64_MAX : va + size;
         std::lock_guard lock(import_mutex_);
         reapRetiredLocked();
-        std::erase_if(failed_, [&](const auto& f) { return f.first < va + size && va < f.first + f.second.size; });
+        std::erase_if(failed_, [&](const auto& f) { return f.first < end && va < f.first + f.second.size; });
         RetiredImports r{};
         // Imports are keyed by base and none is larger than max_import_size_, so only those from here can overlap.
         auto it = imports_.lower_bound(va > max_import_size_ ? va - max_import_size_ : 0);
-        while (it != imports_.end() && it->first < va + size)
+        while (it != imports_.end() && it->first < end)
         {
             if (va < it->second.base + it->second.size)
             {
@@ -1991,6 +2104,44 @@ namespace ame::xbox::d3d12
     {
         std::lock_guard lock(import_mutex_);
         return import_generation_;
+    }
+
+    std::optional<VkDeviceAddress> VkBackend::lookupImportedAddress(uint64_t va, uint64_t size)
+    {
+        if (!va || size == 0 || va > UINT64_MAX - size)
+        {
+            return std::nullopt;
+        }
+        std::lock_guard lock(import_mutex_);
+        auto it = imports_.upper_bound(va);
+        if (it != imports_.begin())
+        {
+            const VkImport& imp = std::prev(it)->second;
+            if (va >= imp.base && va + size <= imp.base + imp.size)
+            {
+                return imp.address + (va - imp.base);
+            }
+        }
+        return std::nullopt;
+    }
+
+    uint64_t VkBackend::importedTailAt(uint64_t va)
+    {
+        if (!va)
+        {
+            return 0;
+        }
+        std::lock_guard lock(import_mutex_);
+        auto it = imports_.upper_bound(va);
+        if (it != imports_.begin())
+        {
+            const VkImport& imp = std::prev(it)->second;
+            if (va >= imp.base && va < imp.base + imp.size)
+            {
+                return imp.base + imp.size - va;
+            }
+        }
+        return 0;
     }
 
     std::optional<VkGpuRange> VkBackend::addressTable(VkDeviceSize* size)
@@ -2085,10 +2236,26 @@ namespace ame::xbox::d3d12
         {
             vkGetSemaphoreCounterValue(device_, queues_[i]->progress, &done[i]);
         }
+        std::vector<uint64_t> vq_done;
+        {
+            std::lock_guard lock(queue_mutex_);
+            vq_done.reserve(virtual_queues_.size());
+            for (const auto& vq : virtual_queues_)
+            {
+                vq_done.push_back(vq->completedNow());
+            }
+        }
         std::erase_if(retired_, [&](RetiredImports& r) {
-            for (size_t i = 0; i < queues_.size(); ++i)
+            for (size_t i = 0; i < queues_.size() && i < r.queue_values.size(); ++i)
             {
                 if (done[i] < r.queue_values[i])
+                {
+                    return false;
+                }
+            }
+            for (size_t j = 0; j < vq_done.size() && queues_.size() + j < r.queue_values.size(); ++j)
+            {
+                if (vq_done[j] < r.queue_values[queues_.size() + j])
                 {
                     return false;
                 }
@@ -2168,6 +2335,10 @@ namespace ame::xbox::d3d12
 
     bool VkBackend::waitValue(VkQueueState& queue, uint64_t value, uint64_t timeout_ns)
     {
+        if (lost_.load(std::memory_order_acquire))
+        {
+            return false;
+        }
         VkSemaphoreWaitInfo wi{};
         wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
         wi.semaphoreCount = 1;
@@ -3094,6 +3265,42 @@ namespace ame::xbox::d3d12
         for (auto& fn : ready)
         {
             fn();
+        }
+    }
+
+    std::vector<std::pair<VkSemaphore, uint64_t>> VkBackend::pendingQueueNextValues() const
+    {
+        std::vector<std::pair<VkSemaphore, uint64_t>> out;
+        if (deviceLost())
+        {
+            return out;
+        }
+        for (const auto& q : queues_)
+        {
+            const uint64_t submitted = q->last_submitted.load(std::memory_order_acquire);
+            if (submitted == 0)
+            {
+                continue;
+            }
+            uint64_t done = 0;
+            if (vkGetSemaphoreCounterValue(device_, q->progress, &done) == VK_SUCCESS && done < submitted)
+            {
+                out.emplace_back(q->progress, done + 1);
+            }
+        }
+        return out;
+    }
+
+    void VkBackend::reapCompletedQueues()
+    {
+        reapDeferred();
+        for (auto& q : queues_)
+        {
+            std::unique_lock lock(q->submit_mutex, std::try_to_lock);
+            if (lock.owns_lock() && !q->retire.empty())
+            {
+                collect(*q);
+            }
         }
     }
 

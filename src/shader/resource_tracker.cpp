@@ -1498,7 +1498,7 @@ namespace ame::shader
                     const uint8_t dw = std::max<uint8_t>(1u, inst.data_dwords);
 
                     if (!is_buf_load && base < kMaxSgprs && st[base].kind == SgprKind::root_table_ptr &&
-                        (dw == 4u || dw == 8u))
+                        (dw == 4u || dw == 8u || dw == 16u))
                     {
                         uint32_t byte_off = st[base].offset_bytes;
                         if (inst.simm >= 0)
@@ -1525,52 +1525,105 @@ namespace ame::shader
                                 }
                             }
                         }
-                        uint32_t array_stride = 0u;
-                        if (dynamic)
+                        if (dw == 16u && !dynamic)
                         {
-                            // Without a traced scale, assume a tightly packed descriptor array.
-                            if (shift == 0u)
+                            // Coalesced fetch of adjacent descriptors from a static table offset: two 8-dword
+                            // CBV/SRV/UAV slots (32 bytes each), or four 4-dword sampler slots (16 bytes each).
+                            const uint8_t table_dword = st[base].user_dword;
+                            const auto* mid_ur = matchUsedResource(used_resources, table_dword, byte_off + 16u);
+                            const uint8_t slot_dw = (mid_ur != nullptr && mid_ur->descriptor_dwords == 4u) ? 4u : 8u;
+                            uint32_t first_b_idx = 0u;
+                            for (uint8_t slot_off_dw = 0u; slot_off_dw < 16u; slot_off_dw = static_cast<uint8_t>(slot_off_dw + slot_dw))
                             {
-                                shift = log2Floor(dw * 4u);
+                                const uint32_t slot_byte_off = byte_off + static_cast<uint32_t>(slot_off_dw) * 4u;
+                                const auto* slot_ur = matchUsedResource(used_resources, table_dword, slot_byte_off);
+                                const uint8_t desc_dw =
+                                    (slot_ur != nullptr && slot_ur->descriptor_dwords == 4u) ? 4u : slot_dw;
+                                const uint32_t b_idx = get_or_create_table_binding(table_dword, slot_byte_off, desc_dw, 0u);
+                                if (slot_off_dw == 0u)
+                                {
+                                    first_b_idx = b_idx;
+                                }
+                                const ResourceKind rk = binding_ref(b_idx).kind;
+                                const uint32_t stride = binding_ref(b_idx).stride_bytes;
+
+                                SgprValue head{};
+                                head.kind = (desc_dw >= 8u || isImageKind(rk)) ? SgprKind::image_desc : SgprKind::buffer_desc;
+                                head.binding = b_idx;
+                                head.res_kind = rk;
+                                head.stride_bytes = stride;
+                                writeSgpr(st, static_cast<uint32_t>(sdata) + slot_off_dw, head);
+                                for (uint8_t k = 1u; k < slot_dw; ++k)
+                                {
+                                    SgprValue tail{};
+                                    tail.kind = SgprKind::desc_tail;
+                                    tail.binding = b_idx;
+                                    tail.res_kind = rk;
+                                    writeSgpr(st, static_cast<uint32_t>(sdata) + slot_off_dw + k, tail);
+                                }
                             }
-                            array_stride = 1u << shift;
+                            if (record)
+                            {
+                                InstResourceInfo info{};
+                                info.binding = first_b_idx;
+                                info.kind = binding_ref(first_b_idx).kind;
+                                info.stride_bytes = binding_ref(first_b_idx).stride_bytes;
+                                info.is_descriptor_fetch = true;
+                                info.resolved = true;
+                                plan.inst_map[inst.offset_bytes] = info;
+                            }
+                            return;
                         }
-
-                        const uint32_t b_idx = get_or_create_table_binding(st[base].user_dword, byte_off, dw, array_stride);
-                        const ResourceKind rk = binding_ref(b_idx).kind;
-                        const uint32_t stride = binding_ref(b_idx).stride_bytes;
-
-                        SgprValue head{};
-                        head.kind = (dw >= 8u || isImageKind(rk)) ? SgprKind::image_desc : SgprKind::buffer_desc;
-                        head.binding = b_idx;
-                        head.res_kind = rk;
-                        head.stride_bytes = stride;
-                        head.indexed = dynamic;
-                        head.non_uniform = non_uniform;
-                        writeSgpr(st, sdata, head);
-                        for (uint8_t k = 1; k < dw; ++k)
+                        if (dw == 4u || dw == 8u)
                         {
-                            SgprValue tail{};
-                            tail.kind = SgprKind::desc_tail;
-                            tail.binding = b_idx;
-                            tail.res_kind = rk;
-                            writeSgpr(st, static_cast<uint32_t>(sdata) + k, tail);
-                        }
+                            uint32_t array_stride = 0u;
+                            if (dynamic)
+                            {
+                                // Without a traced scale, assume a tightly packed descriptor array.
+                                if (shift == 0u)
+                                {
+                                    shift = log2Floor(dw * 4u);
+                                }
+                                array_stride = 1u << shift;
+                            }
 
-                        if (record)
-                        {
-                            InstResourceInfo info{};
-                            info.binding = b_idx;
-                            info.kind = rk;
-                            info.stride_bytes = stride;
-                            info.is_descriptor_fetch = true;
-                            info.resolved = true;
-                            info.indexed = dynamic;
-                            info.index_shift = shift;
-                            info.index_non_uniform = non_uniform;
-                            plan.inst_map[inst.offset_bytes] = info;
+                            const uint32_t b_idx =
+                                get_or_create_table_binding(st[base].user_dword, byte_off, dw, array_stride);
+                            const ResourceKind rk = binding_ref(b_idx).kind;
+                            const uint32_t stride = binding_ref(b_idx).stride_bytes;
+
+                            SgprValue head{};
+                            head.kind = (dw >= 8u || isImageKind(rk)) ? SgprKind::image_desc : SgprKind::buffer_desc;
+                            head.binding = b_idx;
+                            head.res_kind = rk;
+                            head.stride_bytes = stride;
+                            head.indexed = dynamic;
+                            head.non_uniform = non_uniform;
+                            writeSgpr(st, sdata, head);
+                            for (uint8_t k = 1; k < dw; ++k)
+                            {
+                                SgprValue tail{};
+                                tail.kind = SgprKind::desc_tail;
+                                tail.binding = b_idx;
+                                tail.res_kind = rk;
+                                writeSgpr(st, static_cast<uint32_t>(sdata) + k, tail);
+                            }
+
+                            if (record)
+                            {
+                                InstResourceInfo info{};
+                                info.binding = b_idx;
+                                info.kind = rk;
+                                info.stride_bytes = stride;
+                                info.is_descriptor_fetch = true;
+                                info.resolved = true;
+                                info.indexed = dynamic;
+                                info.index_shift = shift;
+                                info.index_non_uniform = non_uniform;
+                                plan.inst_map[inst.offset_bytes] = info;
+                            }
+                            return;
                         }
-                        return;
                     }
 
                     // Scalar data load (s_load_* from data pointer OR s_buffer_load_* from V#).
@@ -1578,17 +1631,23 @@ namespace ame::shader
                     ResourceKind resolved_kind = ResourceKind::ssbo_ro;
                     uint32_t resolved_stride = 0u;
                     bool found = false;
+                    bool resolved_indexed = false;
+                    bool resolved_non_uniform = false;
 
                     if (base < kMaxSgprs)
                     {
                         const auto& bv = st[base];
+                        const bool indexed_buf = is_buf_load && (bv.res_kind == ResourceKind::ssbo_ro ||
+                                                                 bv.res_kind == ResourceKind::ssbo_rw);
                         if ((bv.kind == SgprKind::oracle_in_lo || bv.kind == SgprKind::oracle_out_lo ||
                              bv.kind == SgprKind::buffer_desc) &&
-                            !bv.indexed)
+                            (!bv.indexed || indexed_buf))
                         {
                             resolved_binding = bv.binding;
                             resolved_kind = bv.res_kind;
                             resolved_stride = bv.stride_bytes;
+                            resolved_indexed = bv.indexed;
+                            resolved_non_uniform = bv.non_uniform;
                             found = true;
                         }
                         else if (bv.kind == SgprKind::root_va_lo)
@@ -1633,6 +1692,8 @@ namespace ame::shader
                         info.kind = resolved_kind;
                         info.stride_bytes = resolved_stride;
                         info.resolved = !via_table;
+                        info.indexed = resolved_indexed;
+                        info.index_non_uniform = resolved_non_uniform;
                         info.raw_address = via_table;
                         plan.inst_map[inst.offset_bytes] = info;
                     }
@@ -1954,6 +2015,27 @@ namespace ame::shader
                         writeSgpr(st, d, st[inst.src[0].reg]);
                         writeSgpr(st, d + 1u, st[inst.src[0].reg + 1u]);
                     }
+                    else if (inst.src_count >= 1 &&
+                             (inst.src[0].type == gfx10::Operand::Kind::inline_int ||
+                              inst.src[0].type == gfx10::Operand::Kind::literal ||
+                              inst.src[0].type == gfx10::Operand::Kind::null_reg))
+                    {
+                        const uint32_t lo_val =
+                            (inst.src[0].type == gfx10::Operand::Kind::null_reg) ? 0u : inst.src[0].imm_u32;
+                        const uint32_t hi_val =
+                            (inst.src[0].type == gfx10::Operand::Kind::inline_int &&
+                             static_cast<int32_t>(lo_val) < 0 && static_cast<int32_t>(lo_val) >= -16)
+                                ? 0xFFFFFFFFu
+                                : 0u;
+                        SgprValue lo{};
+                        lo.kind = SgprKind::const_u32;
+                        lo.const_val = lo_val;
+                        SgprValue hi{};
+                        hi.kind = SgprKind::const_u32;
+                        hi.const_val = hi_val;
+                        writeSgpr(st, d, lo);
+                        writeSgpr(st, d + 1u, hi);
+                    }
                     else
                     {
                         clearSgprRange(st, d, 2u);
@@ -2112,6 +2194,23 @@ namespace ame::shader
                     cv.kind = SgprKind::const_u32;
                     cv.const_val = inst.id == OpId::s_not_b32 ? ~c : bitReverse(c);
                     writeSgpr(st, d, cv);
+                }
+                else if (inst.id == OpId::s_bfm_b32 && inst.src_count >= 2)
+                {
+                    // Static samplers also build S# word1 (MAX_LOD mask) via s_bfm_b32 width, offset.
+                    const auto c0 = evalConstOperand(inst.src[0], st);
+                    const auto c1 = evalConstOperand(inst.src[1], st);
+                    if (c0 && c1)
+                    {
+                        SgprValue cv{};
+                        cv.kind = SgprKind::const_u32;
+                        cv.const_val = ((1u << (*c0 & 31u)) - 1u) << (*c1 & 31u);
+                        writeSgpr(st, d, cv);
+                    }
+                    else
+                    {
+                        writeSgpr(st, d, {});
+                    }
                 }
                 else if (inst.id == OpId::s_bitset1_b32 && st[d].kind == SgprKind::root_va_hi)
                 {

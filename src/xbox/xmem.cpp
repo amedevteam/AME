@@ -9,6 +9,7 @@
 
 #include "nt/memory_space.hpp"
 #include "platform/host_vm.hpp"
+#include "platform/host_write_tracker.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -985,31 +986,51 @@ namespace ame::xbox
             return false;
         }
         auto& st = state();
-        std::lock_guard lock(st.mutex);
-        auto* bytes = static_cast<uint8_t*>(host);
-        size_t index = page_offset / kPhysicalPageSize;
-        size_t offset = page_offset % kPhysicalPageSize;
-        size_t done = 0;
-        while (done < size)
+        std::vector<platform::WriteRange> written_views;
         {
-            uint64_t page = 0;
-            if (!pageOfFrameLocked(st, page_array[index], page))
+            std::lock_guard lock(st.mutex);
+            auto* bytes = static_cast<uint8_t*>(host);
+            size_t index = page_offset / kPhysicalPageSize;
+            size_t offset = page_offset % kPhysicalPageSize;
+            size_t done = 0;
+            while (done < size)
             {
-                return false;
+                uint64_t page = 0;
+                if (!pageOfFrameLocked(st, page_array[index], page))
+                {
+                    return false;
+                }
+                const size_t n = std::min<size_t>(size - done, kPhysicalPageSize - offset);
+                uint8_t* phys = hostPageLocked(st, page) + offset;
+                if (to_physical)
+                {
+                    std::memcpy(phys, bytes + done, n);
+                    auto [first, last] = st.page_views.equal_range(page);
+                    for (auto v = first; v != last; ++v)
+                    {
+                        const uint64_t dst_va = v->second * kPhysicalPageSize + offset;
+                        if (!written_views.empty() && written_views.back().addr + written_views.back().size == dst_va)
+                        {
+                            written_views.back().size += n;
+                        }
+                        else
+                        {
+                            written_views.push_back({dst_va, n});
+                        }
+                    }
+                }
+                else
+                {
+                    std::memcpy(bytes + done, phys, n);
+                }
+                done += n;
+                offset = 0;
+                ++index;
             }
-            const size_t n = std::min<size_t>(size - done, kPhysicalPageSize - offset);
-            uint8_t* phys = hostPageLocked(st, page) + offset;
-            if (to_physical)
-            {
-                std::memcpy(phys, bytes + done, n);
-            }
-            else
-            {
-                std::memcpy(bytes + done, phys, n);
-            }
-            done += n;
-            offset = 0;
-            ++index;
+        }
+        if (!written_views.empty())
+        {
+            platform::WriteTracker::instance().markWritten(written_views);
         }
         return true;
     }
@@ -1098,6 +1119,66 @@ namespace ame::xbox
         return xmemRangeMappingState(va, size) == XmemMappingState::full;
     }
 
+    uint64_t xmemMappedSpan(uint64_t va, uint64_t max_bytes) noexcept
+    {
+        if (va < 0x10000u || max_bytes == 0u)
+        {
+            return 0u;
+        }
+        const uint64_t cap = std::min(max_bytes, UINT64_MAX - va);
+        const uint64_t end_limit = va + cap;
+        const uint64_t first_page = va / kPhysicalPageSize;
+        {
+            auto& st = state();
+            std::lock_guard lock(st.mutex);
+            bool in_placeholder = false;
+            uint64_t placeholder_end = end_limit;
+            if (auto it = st.placeholders.upper_bound(va); it != st.placeholders.begin())
+            {
+                --it;
+                if (va < it->first + it->second.size)
+                {
+                    in_placeholder = true;
+                    placeholder_end = std::min(end_limit, it->first + it->second.size);
+                }
+            }
+            if (in_placeholder || st.mapped_pages.contains(first_page))
+            {
+                const uint64_t page_end = (placeholder_end - 1u) / kPhysicalPageSize;
+                uint64_t p = first_page;
+                while (p <= page_end && st.mapped_pages.contains(p))
+                {
+                    ++p;
+                }
+                if (p == first_page)
+                {
+                    return 0u;
+                }
+                const uint64_t mapped_end = std::min(placeholder_end, p * kPhysicalPageSize);
+                return mapped_end > va ? mapped_end - va : 0u;
+            }
+            if (auto it = st.default_ranges.upper_bound(va); it != st.default_ranges.begin())
+            {
+                --it;
+                if (va < it->first + it->second)
+                {
+                    return std::min(cap, it->first + it->second - va);
+                }
+            }
+        }
+        if (nt::MemorySpace* mem = environment().memory)
+        {
+            nt::MemoryBasicInformation mbi{};
+            if (mem->query(va, mbi) == nt::kStatusSuccess && mbi.state == nt::kMemCommit &&
+                (mbi.protect & 0xFFu) != nt::kPageNoAccess && mbi.type != nt::kMemImage &&
+                va < mbi.base_address + mbi.region_size)
+            {
+                return std::min(cap, mbi.base_address + mbi.region_size - va);
+            }
+        }
+        return 0u;
+    }
+
     bool xmemPageViews(uint64_t va, size_t pages, XmemPageView* views) noexcept
     {
         if (va % kPhysicalPageSize != 0)
@@ -1145,7 +1226,8 @@ namespace ame::xbox
                     out.push_back({page_base + lo, hi - lo});
                 }
             };
-            add(reinterpret_cast<uint64_t>(hostPageLocked(st, it->second)));
+            // Writes through host_view only occur in xmemCopyPhysical(), which notifies WriteTracker directly;
+            // only additional guest virtual mappings of the same physical page need separate page-table watches.
             auto [first, last] = st.page_views.equal_range(it->second);
             for (auto v = first; v != last; ++v)
             {

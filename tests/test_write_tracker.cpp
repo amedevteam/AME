@@ -228,6 +228,93 @@ namespace
         tracker().unwatch(w);
         vmRelease(p, kSize);
     }
+
+    // Coalesced harvest() + takePending() + markWritten() + remapped-VMA fallback inside a coalesced span.
+    void testHarvestAndMarkWritten()
+    {
+        const VmSectionHandle s = vmSectionCreate(kSize);
+        void* place = vmReservePlaceholder(kSize, kSize);
+        CHECK(s != kInvalidVmSection && place);
+        if (s == kInvalidVmSection || !place)
+        {
+            return;
+        }
+        auto* p = static_cast<uint8_t*>(vmMapView(s, 0, kSize, place, VmPlacement::replace, VmProt::read | VmProt::write));
+        CHECK(p == place);
+        if (!p)
+        {
+            vmReleasePlaceholder(place, kSize);
+            vmSectionClose(s);
+            return;
+        }
+        std::memset(p, 1, kSize);
+        settle();
+
+        // Three adjacent watches that coalesce into one single uffd_wp span.
+        const WriteRange r0{addr(p), 4 * kPage};
+        const WriteRange r1{addr(p + 4 * kPage), 4 * kPage};
+        const WriteRange r2{addr(p + 8 * kPage), 4 * kPage};
+        const WriteTracker::WatchId w0 = tracker().watch(std::span(&r0, 1));
+        const WriteTracker::WatchId w1 = tracker().watch(std::span(&r1, 1));
+        const WriteTracker::WatchId w2 = tracker().watch(std::span(&r2, 1));
+        CHECK(w0 != 0 && w1 != 0 && w2 != 0);
+
+        // markWritten() marks only overlapping watch(es) pending without touching neighbors.
+        const WriteRange mark_r{addr(p + 5 * kPage), kPage};
+        tracker().markWritten(std::span(&mark_r, 1));
+        CHECK(!tracker().takePending(w0));
+        CHECK(tracker().takePending(w1));
+        CHECK(!tracker().takePending(w1));
+        CHECK(!tracker().takePending(w2));
+
+        if (tracker().mode() == WriteTracking::uffd_wp)
+        {
+            std::vector<WriteTracker::WatchId> pending;
+            CHECK(tracker().harvest(pending));
+            CHECK(tracker().coalescedSpanCount() == 1);
+            CHECK(pending.empty());
+
+            // Write inside w0 and w2 only; w1 stays clean.
+            p[kPage] = 42;
+            p[9 * kPage] = 99;
+            CHECK(tracker().harvest(pending));
+            CHECK(tracker().takePending(w0));
+            CHECK(!tracker().takePending(w1));
+            CHECK(tracker().takePending(w2));
+            CHECK(!tracker().takePending(w0));
+            CHECK(!tracker().takePending(w2));
+
+            // Subsequent harvest with no new writes finds nothing.
+            pending.clear();
+            CHECK(tracker().harvest(pending));
+            CHECK(pending.empty());
+
+            // Remapping just the middle subrange splits the VMA and drops VM_UFFD_WP on w1; also write w2 before
+            // harvesting so we verify sibling writes in the same coalesced span are never lost by the fallback.
+            void* mid = p + 4 * kPage;
+            CHECK(vmMapView(s, 0, 4 * kPage, mid, VmPlacement::replace, VmProt::read | VmProt::write) == mid);
+            p[9 * kPage] = 88;
+            pending.clear();
+            CHECK(tracker().harvest(pending));
+            CHECK(!tracker().takePending(w0));
+            CHECK(tracker().takePending(w1));
+            CHECK(tracker().takePending(w2));
+
+            // After re-arming, a write to w1 is detected again cleanly.
+            p[5 * kPage] = 77;
+            pending.clear();
+            CHECK(tracker().harvest(pending));
+            CHECK(!tracker().takePending(w0));
+            CHECK(tracker().takePending(w1));
+            CHECK(!tracker().takePending(w2));
+        }
+
+        tracker().unwatch(w0);
+        tracker().unwatch(w1);
+        tracker().unwatch(w2);
+        vmReleasePlaceholder(place, kSize);
+        vmSectionClose(s);
+    }
 } // namespace
 
 int main()
@@ -248,6 +335,7 @@ int main()
         testOverlappingWatches();
         testRemap();
         testEpochs();
+        testHarvestAndMarkWritten();
         CHECK(tracker().watchCount() == 0);
     }
     if (g_failures != 0)
