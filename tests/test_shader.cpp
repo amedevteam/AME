@@ -1798,6 +1798,145 @@ namespace
             if (good) std::cout << "[PASS] gfx_rect_list_gs\n";
             ok &= good;
         }
+
+        // 7. Wave64 VS with subgroup64 = false (e.g. RADV unpinnable VERTEX stage):
+        //    (a) pure SGPR spill VGPR lowers v_writelane/v_readlane (including lane >= 32) to scalar variables
+        //        without OpGroupNonUniformBroadcast, even across a fetch-shader s_swappc_b64;
+        //    (b) non-pure VGPR uses scalar shadow for constant lanes and guards dynamic/upper-lane broadcasts < 32.
+        {
+            auto count_op = [](const std::vector<uint32_t>& words, uint32_t target_op) {
+                uint32_t count = 0;
+                for (size_t i = 5; i < words.size();)
+                {
+                    const uint32_t wc = words[i] >> 16;
+                    if (wc == 0) break;
+                    if ((words[i] & 0xFFFFu) == target_op) ++count;
+                    i += wc;
+                }
+                return count;
+            };
+            struct Inst2
+            {
+                uint32_t w0;
+                uint32_t w1;
+            };
+            constexpr auto writelane = [](uint32_t vdst, uint32_t ssrc, uint32_t lane) -> Inst2 {
+                return {0xD7610000u | vdst, ((128u + lane) << 9) | ssrc};
+            };
+            constexpr auto readlane_imm = [](uint32_t sdst, uint32_t vsrc_reg, uint32_t lane) -> Inst2 {
+                return {0xD7600000u | sdst, ((128u + lane) << 9) | (256u + vsrc_reg)};
+            };
+            constexpr auto readlane_sgpr = [](uint32_t sdst, uint32_t vsrc_reg, uint32_t s_lane) -> Inst2 {
+                return {0xD7600000u | sdst, (s_lane << 9) | (256u + vsrc_reg)};
+            };
+
+            // 7a. Pure SGPR spill VGPR v12 (lanes 5 and 45) across fetch shader s_swappc_b64.
+            {
+                const Inst2 wl45 = writelane(12, 8, 45);
+                const Inst2 wl5 = writelane(12, 9, 5);
+                const Inst2 rl45 = readlane_imm(10, 12, 45);
+                const Inst2 rl5 = readlane_imm(11, 12, 5);
+                NativeProgram p{};
+                p.stage = HwStage::vs;
+                p.wave32 = false;
+                p.graphics.d3d_shader_kind = 1;
+                p.graphics.vs_inputs = {{6, 0, 0xF, 4, 3}};
+                p.graphics.outputs = {{6, 1, 0, 1, 0, 0}};
+                p.graphics.input_signature = {sig("POSITION", 0)};
+                p.graphics.output_signature = {sig("SV_Position", 0, 1), sig("TEXCOORD", 1)};
+                p.code = {
+                    0xBE822104u,                          // s_swappc_b64 s[2:3], s[4:5]
+                    0xBE8803FFu, 0x3F800000u,             // s_mov_b32 s8, 1.0f
+                    0xBE8903FFu, 0x40000000u,             // s_mov_b32 s9, 2.0f
+                    wl45.w0, wl45.w1,                     // v_writelane_b32 v12, s8, 45
+                    wl5.w0, wl5.w1,                       // v_writelane_b32 v12, s9, 5
+                    rl45.w0, rl45.w1,                     // v_readlane_b32 s10, v12, 45
+                    rl5.w0, rl5.w1,                       // v_readlane_b32 s11, v12, 5
+                    vop1(1, 1, 10),                       // v_mov_b32 v1, s10
+                    vop1(1, 2, 11),                       // v_mov_b32 v2, s11
+                    exp(12, 0xF, true), vsrc(4, 5, 6, 7), // exp pos0 v4..v7 done
+                    exp(32, 0x3, false), vsrc(1, 2),      // exp param0 v1, v2
+                    kEndpgm,
+                };
+                ame::shader::GraphicsCompileOptions opts{};
+                opts.features.subgroup64 = false;
+                if (auto c = compileGfxCase(p, "gfx_vs_wave64_spill_subgroup32", opts))
+                {
+                    const uint32_t bcasts = count_op(c->spirv, spv::OpGroupNonUniformBroadcast);
+                    const bool good = c->interface.subgroup_size == 32u && bcasts == 0u;
+                    if (!good)
+                    {
+                        std::cerr << "[FAIL] gfx_vs_wave64_spill_subgroup32: subgroup_size="
+                                  << c->interface.subgroup_size << " bcasts=" << bcasts << "\n";
+                    }
+                    else
+                    {
+                        std::cout << "[PASS] gfx_vs_wave64_spill_subgroup32\n";
+                    }
+                    ok &= good;
+                }
+                else
+                {
+                    ok = false;
+                }
+            }
+
+            // 7b. Non-pure VGPR v10: vector write + shadowed lane 45 + unshadowed lane 46 + dynamic lane.
+            {
+                const Inst2 wl45 = writelane(10, 8, 45);
+                const Inst2 rl45 = readlane_imm(10, 10, 45);
+                const Inst2 rl46 = readlane_imm(11, 10, 46);
+                const Inst2 rldyn = readlane_sgpr(12, 10, 9);
+                NativeProgram p{};
+                p.stage = HwStage::vs;
+                p.wave32 = false;
+                p.graphics.d3d_shader_kind = 1;
+                p.graphics.vs_inputs = {{6, 0, 0xF, 4, 3}};
+                p.graphics.outputs = {{6, 1, 0, 1, 0, 0}};
+                p.graphics.input_signature = {sig("POSITION", 0)};
+                p.graphics.output_signature = {sig("SV_Position", 0, 1), sig("TEXCOORD", 1)};
+                p.code = {
+                    0xBE822104u,                           // s_swappc_b64 s[2:3], s[4:5]
+                    0xBE8803FFu, 0x3F800000u,              // s_mov_b32 s8, 1.0f
+                    0xBE8903FFu, 0x00000005u,              // s_mov_b32 s9, 5
+                    vop1(1, 10, kVgprSrc + 0),             // v_mov_b32 v10, v0 (marks v10 non-pure)
+                    wl45.w0, wl45.w1,                      // v_writelane_b32 v10, s8, 45
+                    rl45.w0, rl45.w1,                      // v_readlane_b32 s10, v10, 45 (shadowed)
+                    rl46.w0, rl46.w1,                      // v_readlane_b32 s11, v10, 46 (clamped -> 0)
+                    rldyn.w0, rldyn.w1,                    // v_readlane_b32 s12, v10, s9 (dynamic guarded < 32)
+                    vop1(1, 1, 10),                        // v_mov_b32 v1, s10
+                    vop1(1, 2, 11),                        // v_mov_b32 v2, s11
+                    vop1(1, 3, 12),                        // v_mov_b32 v3, s12
+                    exp(12, 0xF, true), vsrc(4, 5, 6, 7),  // exp pos0 v4..v7 done
+                    exp(32, 0xF, false), vsrc(1, 2, 3, 10), // exp param0 v1, v2, v3, v10
+                    kEndpgm,
+                };
+                ame::shader::GraphicsCompileOptions opts{};
+                opts.features.subgroup64 = false;
+                if (auto c = compileGfxCase(p, "gfx_vs_wave64_nonpure_readlane_subgroup32", opts))
+                {
+                    const uint32_t bcasts = count_op(c->spirv, spv::OpGroupNonUniformBroadcast);
+                    const bool good =
+                        c->interface.subgroup_size == 32u && bcasts == 1u &&
+                        expectText(*c, "gfx_vs_wave64_nonpure_readlane_subgroup32",
+                                   {"OpGroupNonUniformBroadcast", "OpULessThan", "OpBitwiseAnd"});
+                    if (!good)
+                    {
+                        std::cerr << "[FAIL] gfx_vs_wave64_nonpure_readlane_subgroup32: subgroup_size="
+                                  << c->interface.subgroup_size << " bcasts=" << bcasts << "\n";
+                    }
+                    else
+                    {
+                        std::cout << "[PASS] gfx_vs_wave64_nonpure_readlane_subgroup32\n";
+                    }
+                    ok &= good;
+                }
+                else
+                {
+                    ok = false;
+                }
+            }
+        }
         return ok;
     }
     // The driver post-pass (spirv_optimize): option parsing, float math left alone, integer math folded.

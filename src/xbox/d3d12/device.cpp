@@ -81,8 +81,48 @@ namespace ame::xbox::d3d12
         }
     } // namespace
 
+    void Device::drainDeferredGuestFrees(bool force) noexcept
+    {
+        std::vector<DeferredGuestFree> ready;
+        {
+            std::lock_guard lock(deferred_free_mutex);
+            if (deferred_guest_frees.empty())
+            {
+                return;
+            }
+            if (force || !vk)
+            {
+                ready.swap(deferred_guest_frees);
+            }
+            else
+            {
+                auto it = deferred_guest_frees.begin();
+                while (it != deferred_guest_frees.end())
+                {
+                    if (vk->marksPassed(it->marks))
+                    {
+                        ready.push_back(std::move(*it));
+                        it = deferred_guest_frees.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
+            }
+        }
+        for (const DeferredGuestFree& f : ready)
+        {
+            xmemFree(f.ptr, f.attrs);
+        }
+    }
+
     void* guestAlloc(uint64_t size, bool low_4gb, uint32_t object_type, uint32_t memory_type) noexcept
     {
+        if (g_device)
+        {
+            g_device->drainDeferredGuestFrees();
+        }
         // Through XMemAlloc: titles hook D3D allocations to hand out memory they reserved themselves (GTA 6 does
         // this for descriptor heaps and checks that the heap starts at its address).
         const uint64_t bytes = alignUp(std::max<uint64_t>(size, 1), kAllocGranularity);
@@ -96,6 +136,7 @@ namespace ame::xbox::d3d12
             return;
         }
         const uint64_t bytes = alignUp(std::max<uint64_t>(size, 1), kAllocGranularity);
+        const uint64_t attrs = d3dAllocAttributes(bytes, low_4gb, object_type, memory_type);
         if (g_device && g_device->bindless)
         {
             g_device->bindless->onResourceDestroyed(reinterpret_cast<uint64_t>(p), bytes);
@@ -103,8 +144,21 @@ namespace ame::xbox::d3d12
         if (g_device && g_device->vk)
         {
             g_device->vk->forget(reinterpret_cast<uint64_t>(p), bytes);
+            // Defer the host XMemFree until in-flight GPU submissions pass current queue marks so userptr BOs
+            // never lose their GPUVM PTEs mid-frame (drained on guest threads because XMemFree invokes guest hooks).
+            std::vector<uint64_t> marks = g_device->vk->queueMarks();
+            if (!g_device->vk->marksPassed(marks))
+            {
+                {
+                    std::lock_guard lock(g_device->deferred_free_mutex);
+                    g_device->deferred_guest_frees.push_back({std::move(marks), p, attrs});
+                }
+                g_device->drainDeferredGuestFrees();
+                return;
+            }
+            g_device->drainDeferredGuestFrees();
         }
-        xmemFree(p, d3dAllocAttributes(bytes, low_4gb, object_type, memory_type));
+        xmemFree(p, attrs);
     }
 
     void deviceGetDevice(Device* dev, const Guid* iid, void** out) noexcept
@@ -497,6 +551,28 @@ namespace ame::xbox::d3d12
         return d;
     }
 
+    VkImageDesc Device::lookupTextureForBindless(uint64_t va, const TextureDescriptor& t, bool& known_out,
+                                                 bool& allow_uav_out)
+    {
+        ResourceDesc r{};
+        known_out = false;
+        allow_uav_out = false;
+        {
+            std::lock_guard lock(mutex);
+            if (auto it = textures.find(va); it != textures.end())
+            {
+                r = it->second;
+                known_out = true;
+                allow_uav_out = (r.flags & kResourceFlagAllowUnorderedAccess) != 0;
+            }
+        }
+        if (!known_out)
+        {
+            r = tsharpResourceDesc(t);
+        }
+        return imageDescFromResource(va, r, &t, known_out);
+    }
+
     VkImageDesc Device::imageDescAt(uint64_t va, const TextureDescriptor* t)
     {
         ResourceDesc r{};
@@ -630,6 +706,11 @@ namespace ame::xbox::d3d12
 
     HeapObj::~HeapObj()
     {
+        if (dev && dev->images && base && desc.size_in_bytes > 0)
+        {
+            std::lock_guard il(dev->images->mutex());
+            dev->images->forget(reinterpret_cast<uint64_t>(base), desc.size_in_bytes);
+        }
         guestFree(base, desc.size_in_bytes);
     }
 
@@ -730,6 +811,23 @@ namespace ame::xbox::d3d12
         }
     }
 
+    void CommandAllocatorObj::reclaimRetiredBlocksLocked()
+    {
+        if (!dev || !dev->vk || retired_blocks.empty())
+        {
+            return;
+        }
+
+        std::erase_if(retired_blocks, [&](RetiredBlockSet& rs) {
+            if (!dev->vk->marksPassed(rs.marks))
+            {
+                return false;
+            }
+            free_blocks.insert(free_blocks.end(), rs.blocks.begin(), rs.blocks.end());
+            return true;
+        });
+    }
+
     void* CommandAllocatorObj::allocate(uint64_t size, uint64_t alignment)
     {
         // Blocks start on a 64 KiB allocation boundary, so offsets aligned here are aligned addresses.
@@ -738,17 +836,40 @@ namespace ame::xbox::d3d12
         {
             return nullptr;
         }
+
         size = std::max<uint64_t>(size, 1);
-        std::lock_guard lock(arena_mutex);
-        for (; current < blocks.size(); ++current, used = 0)
+
         {
-            const uint64_t at = alignUp(used, alignment);
-            if (at + size <= blocks[current].size)
+            std::lock_guard lock(arena_mutex);
+
+            for (; current < blocks.size(); ++current, used = 0)
             {
-                used = at + size;
-                return blocks[current].base + at;
+                const uint64_t at = alignUp(used, alignment);
+                if (at + size <= blocks[current].size)
+                {
+                    used = at + size;
+                    return blocks[current].base + at;
+                }
+            }
+
+            // Reclaim any retired block sets whose GPU queue marks have passed before allocating fresh guest blocks.
+            reclaimRetiredBlocksLocked();
+
+            for (auto it = free_blocks.begin(); it != free_blocks.end(); ++it)
+            {
+                if (it->size >= size)
+                {
+                    const Block b = *it;
+                    free_blocks.erase(it);
+                    blocks.push_back(b);
+                    current = blocks.size() - 1;
+                    used = size;
+                    return b.base;
+                }
             }
         }
+
+        // Allocate outside arena_mutex: guestAlloc() invokes guest XMem hooks and drains deferred frees.
         constexpr uint64_t kBlockBytes = 1ull << 20;
         const uint64_t bytes = alignUp(std::max(size, kBlockBytes), kAllocGranularity);
         auto* base = static_cast<uint8_t*>(guestAlloc(bytes));
@@ -756,6 +877,8 @@ namespace ame::xbox::d3d12
         {
             return nullptr;
         }
+
+        std::lock_guard lock(arena_mutex);
         blocks.push_back({base, bytes});
         current = blocks.size() - 1;
         used = size;
@@ -765,6 +888,23 @@ namespace ame::xbox::d3d12
     void CommandAllocatorObj::resetArena()
     {
         std::lock_guard lock(arena_mutex);
+
+        if (dev && dev->vk && !blocks.empty())
+        {
+            std::vector<uint64_t> marks = dev->vk->queueMarks();
+            if (!dev->vk->marksPassed(marks))
+            {
+                // Keep active AllocateFromCommandAllocatorX blocks untouched until in-flight GPU work finishes.
+                retired_blocks.push_back({std::move(marks), std::move(blocks)});
+            }
+            else
+            {
+                free_blocks.insert(free_blocks.end(), blocks.begin(), blocks.end());
+            }
+            blocks.clear();
+            reclaimRetiredBlocksLocked();
+        }
+
         current = 0;
         used = 0;
     }
@@ -774,6 +914,17 @@ namespace ame::xbox::d3d12
         for (const Block& b : blocks)
         {
             guestFree(b.base, b.size);
+        }
+        for (const Block& b : free_blocks)
+        {
+            guestFree(b.base, b.size);
+        }
+        for (const RetiredBlockSet& rs : retired_blocks)
+        {
+            for (const Block& b : rs.blocks)
+            {
+                guestFree(b.base, b.size);
+            }
         }
     }
 

@@ -7,6 +7,13 @@
 
 #include <cstdio>
 #include <cstring>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace
 {
@@ -315,6 +322,431 @@ namespace
         vmReleasePlaceholder(place, kSize);
         vmSectionClose(s);
     }
+
+    // Pre-registered VMAs (registerRegion) + unmapped dead watch cleanup in harvest(): an unmapped range must
+    // notify once, detach from coalesced spans, and never repeatedly poison sibling watches on subsequent harvests.
+    void testRegisterRegionAndDeadWatch()
+    {
+#if !defined(_WIN32)
+        if (tracker().mode() != WriteTracking::uffd_wp)
+        {
+            return;
+        }
+        auto* p = static_cast<uint8_t*>(
+            ::mmap(nullptr, 16 * kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        CHECK(p != MAP_FAILED);
+        if (p == MAP_FAILED)
+        {
+            return;
+        }
+        std::memset(p, 1, 16 * kPage);
+        tracker().registerRegion(addr(p), 16 * kPage);
+
+        const WriteRange r0{addr(p), 4 * kPage};
+        const WriteRange r1{addr(p + 4 * kPage), 4 * kPage};
+        const WriteRange r2{addr(p + 8 * kPage), 4 * kPage};
+        const WriteTracker::WatchId w0 = tracker().watch(std::span(&r0, 1));
+        const WriteTracker::WatchId w1 = tracker().watch(std::span(&r1, 1));
+        const WriteTracker::WatchId w2 = tracker().watch(std::span(&r2, 1));
+        CHECK(w0 != 0 && w1 != 0 && w2 != 0);
+        CHECK(tracker().isWatchIntact(w0) && tracker().isWatchIntact(w1) && tracker().isWatchIntact(w2));
+
+        std::vector<WriteTracker::WatchId> pending;
+        CHECK(tracker().harvest(pending));
+        CHECK(tracker().coalescedSpanCount() == 1);
+        CHECK(pending.empty());
+
+        // 1. Replace the middle watch's pages with a PROT_NONE placeholder (XMemUnmapPhysicalPages): PAGEMAP_SCAN
+        //    rejects the unregistered VMA, harvest() notifies w1, and uffdArm re-registers cleanly so the next
+        //    harvest is silent.
+        CHECK(vmUnmapView(p + 4 * kPage, 4 * kPage, true));
+        pending.clear();
+        CHECK(tracker().harvest(pending));
+        CHECK(tracker().takePending(w1));
+        CHECK(tracker().isWatchIntact(w1));
+        (void)tracker().takePending(w0);
+        (void)tracker().takePending(w2);
+
+        pending.clear();
+        CHECK(tracker().harvest(pending));
+        CHECK(pending.empty());
+
+        // 2. Replace w1 with a file-backed MAP_SHARED mapping (which UFFDIO_REGISTER_MODE_WP rejects with EINVAL
+        //    while PAGEMAP_SCAN rejects with EPERM): harvest() must notify w1 once and detach its dead range so
+        //    it never poisons sibling watches on subsequent harvests.
+        const int ro_fd = ::open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+        CHECK(ro_fd >= 0);
+        if (ro_fd >= 0)
+        {
+            void* mapped = ::mmap(p + 4 * kPage, 4 * kPage, PROT_READ, MAP_SHARED | MAP_FIXED, ro_fd, 0);
+            ::close(ro_fd);
+            CHECK(mapped == p + 4 * kPage);
+            pending.clear();
+            CHECK(tracker().harvest(pending));
+            CHECK(tracker().takePending(w1));
+            CHECK(!tracker().isWatchIntact(w1));
+            CHECK(tracker().isWatchIntact(w0) && tracker().isWatchIntact(w2));
+            // Consume any one-time notification from the fallback pass.
+            (void)tracker().takePending(w0);
+            (void)tracker().takePending(w2);
+
+            // Next harvest with no writes must be clean and split into 2 live spans (dead w1 detached).
+            pending.clear();
+            CHECK(tracker().harvest(pending));
+            CHECK(pending.empty());
+            CHECK(tracker().coalescedSpanCount() == 2);
+
+            // Sibling watch w2 still detects new writes cleanly.
+            p[9 * kPage] = 55;
+            pending.clear();
+            CHECK(tracker().harvest(pending));
+            CHECK(!tracker().takePending(w0));
+            CHECK(!tracker().takePending(w1));
+            CHECK(tracker().takePending(w2));
+        }
+
+        tracker().unwatch(w0);
+        tracker().unwatch(w1);
+        tracker().unwatch(w2);
+        tracker().unregisterRegion(addr(p), 16 * kPage);
+        ::munmap(p, 16 * kPage);
+#endif
+    }
+
+    // Gap-bridged coalescing within a registered uffd_wp region + self-healing hot unwatched gap exclusion.
+    void testGapBridgedCoalescingAndHotGapExclusion()
+    {
+        if (tracker().mode() != WriteTracking::uffd_wp)
+        {
+            return;
+        }
+        constexpr size_t kWatchCount = 64;
+        constexpr size_t kStride = 64 * 1024; // 4 KiB watched + 60 KiB unwatched gap
+        constexpr size_t kTotal = kWatchCount * kStride;
+        auto* p = static_cast<uint8_t*>(vmReserve(nullptr, kTotal));
+        CHECK(p && vmCommit(p, kTotal, VmProt::read | VmProt::write));
+        if (!p)
+        {
+            return;
+        }
+        // Touch the watched pages plus one static padding gap page (settled once on initial harvest, never split).
+        for (size_t i = 0; i < kWatchCount; ++i)
+        {
+            p[i * kStride] = 1;
+        }
+        p[5 * kStride + 8 * kPage] = 1;
+
+        tracker().registerRegion(addr(p), kTotal);
+
+        std::vector<WriteTracker::WatchId> watches;
+        watches.reserve(kWatchCount);
+        for (size_t i = 0; i < kWatchCount; ++i)
+        {
+            const WriteRange r{addr(p + i * kStride), kPage};
+            const WriteTracker::WatchId wid = tracker().watch(std::span(&r, 1));
+            CHECK(wid != 0);
+            watches.push_back(wid);
+        }
+
+        std::vector<WriteTracker::WatchId> pending;
+        WriteTracker::HarvestStats stats{};
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(tracker().coalescedSpanCount() == 1);
+        CHECK(stats.spans_scanned == 1);
+        CHECK(stats.span_fallbacks == 0);
+        CHECK(stats.unwatched_runs >= 1); // static padding page settled once
+        CHECK(pending.empty());
+
+        // Subsequent idle harvest must stay bridged (1 span) with zero unwatched runs.
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(tracker().coalescedSpanCount() == 1);
+        CHECK(stats.spans_scanned == 1);
+        CHECK(stats.span_fallbacks == 0);
+        CHECK(stats.unwatched_runs == 0);
+        CHECK(pending.empty());
+
+        // Real watched writes inside the single bridged span are detected accurately.
+        p[0] = 11;
+        p[31 * kStride + 100] = 22;
+        p[63 * kStride + 200] = 33;
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(stats.spans_scanned == 1);
+        CHECK(stats.span_fallbacks == 0);
+        CHECK(stats.unwatched_runs == 0);
+        for (size_t i = 0; i < kWatchCount; ++i)
+        {
+            const bool expect_dirty = (i == 0 || i == 31 || i == 63);
+            CHECK(tracker().takePending(watches[i]) == expect_dirty);
+        }
+
+        // First post-settle write to an unwatched gap page between watch 31 and watch 32 (kStride == 16 * kPage) +
+        // a concurrent real watched write: initial harvest already saw and WP'd the gap once, so this second dirty
+        // hit proves it is an active unwatched CPU buffer, unprotects it, and splits into 2 spans without missing
+        // the real watched write.
+        constexpr size_t kHotGapOffset = 31 * kStride + 8 * kPage;
+        p[kHotGapOffset] = 77;
+        p[32 * kStride + 50] = 99;
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(stats.unwatched_runs == 1);
+        CHECK(tracker().coalescedSpanCount() == 2);
+        CHECK(tracker().takePending(watches[32]));
+        CHECK(!tracker().takePending(watches[31]));
+
+        // Second write to the excluded hot gap page triggers zero unwatched runs across the 2 spans.
+        p[kHotGapOffset] = 88;
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(stats.spans_scanned == 2);
+        CHECK(stats.span_fallbacks == 0);
+        CHECK(stats.unwatched_runs == 0);
+        CHECK(pending.empty());
+
+        // Also exercise a gap page that was already WP'd before becoming a gap (watch + unwatch clears its
+        // seen-unwatched history): first write keeps the span intact, second write splits it into 3 spans, and
+        // third write produces zero unwatched runs.
+        constexpr size_t kRetiredGapOffset = 15 * kStride + 8 * kPage;
+        const WriteRange retired_r{addr(p + kRetiredGapOffset), kPage};
+        const WriteTracker::WatchId w_retired = tracker().watch(std::span(&retired_r, 1));
+        CHECK(w_retired != 0);
+        tracker().unwatch(w_retired);
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(tracker().coalescedSpanCount() == 2);
+        CHECK(stats.unwatched_runs == 0);
+
+        p[kRetiredGapOffset] = 11;
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(pending.empty());
+        CHECK(stats.unwatched_runs == 1);
+        CHECK(tracker().coalescedSpanCount() == 2);
+
+        p[kRetiredGapOffset] = 22;
+        p[16 * kStride + 10] = 33;
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(stats.unwatched_runs == 1);
+        CHECK(tracker().coalescedSpanCount() == 3);
+        CHECK(tracker().takePending(watches[16]));
+        CHECK(!tracker().takePending(watches[15]));
+
+        p[kRetiredGapOffset] = 33;
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(stats.spans_scanned == 3);
+        CHECK(stats.span_fallbacks == 0);
+        CHECK(stats.unwatched_runs == 0);
+        CHECK(pending.empty());
+
+        // Watches on both sides of the hot-gap splits continue detecting writes cleanly.
+        p[15 * kStride + 7] = 44;
+        p[16 * kStride + 7] = 45;
+        p[31 * kStride + 7] = 55;
+        p[32 * kStride + 7] = 66;
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(stats.spans_scanned == 3);
+        CHECK(stats.span_fallbacks == 0);
+        CHECK(tracker().takePending(watches[15]));
+        CHECK(tracker().takePending(watches[16]));
+        CHECK(tracker().takePending(watches[31]));
+        CHECK(tracker().takePending(watches[32]));
+
+        for (const WriteTracker::WatchId wid : watches)
+        {
+            tracker().unwatch(wid);
+        }
+        tracker().unregisterRegion(addr(p), kTotal);
+        vmRelease(p, kTotal);
+    }
+
+    // Unmapping a bridged gap (both without and with unregisterRegion) must never trigger repeat fallback storms.
+    void testUnmappedBridgedGapNoFallbackStorm()
+    {
+#if !defined(_WIN32)
+        if (tracker().mode() != WriteTracking::uffd_wp)
+        {
+            return;
+        }
+        constexpr size_t kWatchCount = 16;
+        constexpr size_t kStride = 64 * 1024;
+        constexpr size_t kTotal = kWatchCount * kStride;
+        auto* p = static_cast<uint8_t*>(
+            ::mmap(nullptr, kTotal, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        CHECK(p != MAP_FAILED);
+        if (p == MAP_FAILED)
+        {
+            return;
+        }
+        for (size_t i = 0; i < kWatchCount; ++i)
+        {
+            p[i * kStride] = 1;
+        }
+        tracker().registerRegion(addr(p), kTotal);
+
+        std::vector<WriteTracker::WatchId> watches;
+        watches.reserve(kWatchCount);
+        for (size_t i = 0; i < kWatchCount; ++i)
+        {
+            const WriteRange r{addr(p + i * kStride), kPage};
+            const WriteTracker::WatchId wid = tracker().watch(std::span(&r, 1));
+            CHECK(wid != 0);
+            watches.push_back(wid);
+        }
+
+        std::vector<WriteTracker::WatchId> pending;
+        WriteTracker::HarvestStats stats{};
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(tracker().coalescedSpanCount() == 1);
+        CHECK(stats.span_fallbacks == 0);
+        CHECK(pending.empty());
+
+        // 1. Replace an unwatched bridged gap with an unregistered PROT_NONE placeholder WITHOUT unregisterRegion:
+        //    must suffer at most one fallback, preserve sibling writes, and split only that bad gap.
+        CHECK(vmUnmapView(p + 7 * kStride + 4 * kPage, 8 * kPage, true));
+        p[0] = 42;
+        p[15 * kStride] = 43;
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(stats.span_fallbacks == 1);
+        CHECK(tracker().coalescedSpanCount() == 2);
+        for (size_t i = 0; i < kWatchCount; ++i)
+        {
+            CHECK(tracker().isWatchIntact(watches[i]));
+            const bool expect_dirty = (i == 0 || i == 15);
+            CHECK(tracker().takePending(watches[i]) == expect_dirty);
+        }
+
+        // Subsequent harvests must incur zero fallbacks across the 2 remaining bridged spans.
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(stats.spans_scanned == 2);
+        CHECK(stats.span_fallbacks == 0);
+        CHECK(pending.empty());
+
+        p[8 * kStride] = 77;
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(stats.spans_scanned == 2);
+        CHECK(stats.span_fallbacks == 0);
+        CHECK(tracker().takePending(watches[8]));
+
+        // 2. Unmapping another bridged gap WITH unregisterRegion() first incurs zero fallbacks immediately.
+        tracker().unregisterRegion(addr(p + 3 * kStride + 4 * kPage), 8 * kPage);
+        CHECK(vmUnmapView(p + 3 * kStride + 4 * kPage, 8 * kPage, true));
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(stats.span_fallbacks == 0);
+        CHECK(stats.spans_scanned == 3);
+        CHECK(tracker().coalescedSpanCount() == 3);
+        CHECK(pending.empty());
+
+        for (const WriteTracker::WatchId wid : watches)
+        {
+            tracker().unwatch(wid);
+        }
+        tracker().unregisterRegion(addr(p), kTotal);
+        ::munmap(p, kTotal);
+#endif
+    }
+
+    // Spatial 1 MiB bucket index + >16 MiB large-range list accuracy in markWritten() / unwatch().
+    void testMarkWrittenSpatialBucketsAndLargeRanges()
+    {
+        constexpr size_t kMiB = 1ull << 20;
+        constexpr size_t kLargeTestSize = 24 * kMiB;
+        auto* p = static_cast<uint8_t*>(vmReserve(nullptr, kLargeTestSize));
+        CHECK(p && vmCommit(p, kLargeTestSize, VmProt::read | VmProt::write));
+        if (!p)
+        {
+            return;
+        }
+        settle();
+
+        // Exercise creation + unwatch of a >16 MiB watch to verify large-entry cleanup.
+        const WriteRange tmp_large{addr(p), 20 * kMiB};
+        const WriteTracker::WatchId w_tmp = tracker().watch(std::span(&tmp_large, 1));
+        CHECK(w_tmp != 0);
+        tracker().unwatch(w_tmp);
+
+        const WriteRange r_large{addr(p), 20 * kMiB};                          // > 16 MiB -> large_entries_
+        const WriteRange r_small_lo{addr(p + 20 * kMiB + 4096), kPage};        // single bucket
+        const WriteRange r_small_cross{addr(p + 22 * kMiB - 65536), 131072};   // straddles 1 MiB bucket boundary
+        const WriteRange r_small_hi{addr(p + 23 * kMiB + 512 * 1024), kPage};  // distinct upper bucket
+
+        const WriteTracker::WatchId w_large = tracker().watch(std::span(&r_large, 1));
+        const WriteTracker::WatchId w_small_lo = tracker().watch(std::span(&r_small_lo, 1));
+        const WriteTracker::WatchId w_small_cross = tracker().watch(std::span(&r_small_cross, 1));
+        const WriteTracker::WatchId w_small_hi = tracker().watch(std::span(&r_small_hi, 1));
+        CHECK(w_large != 0 && w_small_lo != 0 && w_small_cross != 0 && w_small_hi != 0);
+
+        auto checkPending = [&](bool large, bool lo, bool cross, bool hi) {
+            CHECK(tracker().takePending(w_large) == large);
+            CHECK(tracker().takePending(w_small_lo) == lo);
+            CHECK(tracker().takePending(w_small_cross) == cross);
+            CHECK(tracker().takePending(w_small_hi) == hi);
+        };
+
+        // Middle of >16 MiB large range.
+        WriteRange mark{addr(p + 10 * kMiB), kPage};
+        tracker().markWritten(std::span(&mark, 1));
+        checkPending(true, false, false, false);
+
+        // Last page of >16 MiB large range.
+        mark = {addr(p + 20 * kMiB - kPage), kPage};
+        tracker().markWritten(std::span(&mark, 1));
+        checkPending(true, false, false, false);
+
+        // Unwatched gap right between w_large and w_small_lo.
+        mark = {addr(p + 20 * kMiB), kPage};
+        tracker().markWritten(std::span(&mark, 1));
+        checkPending(false, false, false, false);
+
+        // Sub-page mark inside w_small_lo.
+        mark = {addr(p + 20 * kMiB + 4096 + 64), 128};
+        tracker().markWritten(std::span(&mark, 1));
+        checkPending(false, true, false, false);
+
+        // Lower bucket half and upper bucket half of straddling watch w_small_cross.
+        mark = {addr(p + 22 * kMiB - 32768), kPage};
+        tracker().markWritten(std::span(&mark, 1));
+        checkPending(false, false, true, false);
+
+        mark = {addr(p + 22 * kMiB + 32768), kPage};
+        tracker().markWritten(std::span(&mark, 1));
+        checkPending(false, false, true, false);
+
+        // Multi-bucket range hitting w_small_cross and w_small_hi only.
+        mark = {addr(p + 22 * kMiB), 2 * kMiB};
+        tracker().markWritten(std::span(&mark, 1));
+        checkPending(false, false, true, true);
+
+        // Range spanning the tail of w_large and w_small_lo.
+        mark = {addr(p + 19 * kMiB), 2 * kMiB};
+        tracker().markWritten(std::span(&mark, 1));
+        checkPending(true, true, false, false);
+
+        // Huge range covering all four watches at once.
+        mark = {addr(p), kLargeTestSize};
+        tracker().markWritten(std::span(&mark, 1));
+        checkPending(true, true, true, true);
+
+        // Unwatch w_large and w_small_cross and verify they are cleanly removed from both index structures.
+        tracker().unwatch(w_large);
+        tracker().unwatch(w_small_cross);
+        tracker().markWritten(std::span(&mark, 1));
+        CHECK(!tracker().takePending(w_large));
+        CHECK(tracker().takePending(w_small_lo));
+        CHECK(!tracker().takePending(w_small_cross));
+        CHECK(tracker().takePending(w_small_hi));
+
+        tracker().unwatch(w_small_lo);
+        tracker().unwatch(w_small_hi);
+        vmRelease(p, kLargeTestSize);
+    }
 } // namespace
 
 int main()
@@ -336,6 +768,10 @@ int main()
         testRemap();
         testEpochs();
         testHarvestAndMarkWritten();
+        testRegisterRegionAndDeadWatch();
+        testGapBridgedCoalescingAndHotGapExclusion();
+        testUnmappedBridgedGapNoFallbackStorm();
+        testMarkWrittenSpatialBucketsAndLargeRanges();
         CHECK(tracker().watchCount() == 0);
     }
     if (g_failures != 0)

@@ -7,6 +7,7 @@
 #include "common/types.hpp"
 #include "platform/host_display.hpp"
 #include "platform/host_vm.hpp"
+#include "platform/host_write_tracker.hpp"
 #include "shader/resource_tracker.hpp"
 #include "xbox/d3d12/aftermath.hpp"
 
@@ -1430,6 +1431,39 @@ namespace ame::xbox::d3d12
         imp = {};
     }
 
+    const VkBackend::VkImport* VkBackend::findCoveringImportLocked(uint64_t va, uint64_t size) const noexcept
+    {
+        if (size == 0 || va > UINT64_MAX - size || imports_.empty())
+        {
+            return nullptr;
+        }
+        const uint64_t end = va + size;
+        auto it = imports_.upper_bound(va);
+        if (it == imports_.begin())
+        {
+            return nullptr;
+        }
+        --it;
+        if (end <= it->second.base + it->second.size)
+        {
+            return &it->second;
+        }
+        if (imports_disjoint_)
+        {
+            return nullptr;
+        }
+        const uint64_t min_base = va > max_import_size_ ? va - max_import_size_ : 0;
+        while (it != imports_.begin() && it->first >= min_base)
+        {
+            --it;
+            if (end <= it->second.base + it->second.size)
+            {
+                return &it->second;
+            }
+        }
+        return nullptr;
+    }
+
     std::optional<VkGpuRange> VkBackend::resolve(uint64_t va, uint64_t size)
     {
         if (va == 0)
@@ -1442,7 +1476,7 @@ namespace ame::xbox::d3d12
         // 40M-entry tables per frame and collapsed the frame rate, and dozens of failing 32 GiB ones per dispatch
         // slowed the render thread to one frame in more than 30 s at the story load.
         constexpr uint64_t kMaxImportBytes = 16ull << 30;
-        if (size > kMaxImportBytes)
+        if (size > kMaxImportBytes || va > UINT64_MAX - size)
         {
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true))
@@ -1453,19 +1487,21 @@ namespace ame::xbox::d3d12
             return std::nullopt;
         }
         std::lock_guard lock(import_mutex_);
-        if (!retired_.empty() && ++resolves_since_reap_ >= 256)
+        if (const VkImport* hit = findCoveringImportLocked(va, size))
+        {
+            if (!retired_.empty() && ++resolves_since_reap_ >= 256)
+            {
+                resolves_since_reap_ = 0;
+                reapRetiredLocked();
+            }
+            return rangeOf(*hit, va);
+        }
+        // Reclaim any completed retired imports immediately before allocating new backing BOs so overlapping
+        // replacements cannot pile up against GTT/TTM limits.
+        if (!retired_.empty())
         {
             resolves_since_reap_ = 0;
             reapRetiredLocked();
-        }
-        auto it = imports_.upper_bound(va);
-        if (it != imports_.begin())
-        {
-            const VkImport& imp = std::prev(it)->second;
-            if (va >= imp.base && va + size <= imp.base + imp.size)
-            {
-                return rangeOf(imp, va);
-            }
         }
 
         // A range that failed recently is not retried on every use (dozens per frame otherwise); a page mapping
@@ -1481,6 +1517,10 @@ namespace ame::xbox::d3d12
         // req_end >= f_end), never for smaller subranges that may stop before an unmapped page boundary.
         const uint64_t req_base = alignDown(va, host_pointer_alignment_);
         const uint64_t req_end = alignUp(va + size, host_pointer_alignment_);
+        if (req_end <= req_base)
+        {
+            return std::nullopt;
+        }
         for (auto f = failed_.lower_bound(req_base); f != failed_.end() && f->first < req_end;)
         {
             const uint64_t f_end = f->first + f->second.size;
@@ -1496,78 +1536,202 @@ namespace ame::xbox::d3d12
             ++f;
         }
 
-        // UMA: the guest pages themselves become the GPU allocation. Overlapping imports of the same pages are
-        // fine; lookups take the first one that covers the range.
-        VkImport imp{};
-        imp.base = req_base;
-        imp.size = req_end - req_base;
-        last_failure_ = ImportFailure::none;
-        if (!importHostRange(imp))
-        {
+        auto tryImport = [&](uint64_t try_base, uint64_t try_end, VkImport& out) -> bool {
+            const uint64_t h_base = alignDown(try_base, host_pointer_alignment_);
+            const uint64_t h_end = alignUp(try_end, host_pointer_alignment_);
+            if (h_end > h_base && h_end - h_base <= kMaxImportBytes)
+            {
+                out = {};
+                out.base = h_base;
+                out.size = h_end - h_base;
+                last_failure_ = ImportFailure::none;
+                if (importHostRange(out))
+                {
+                    return true;
+                }
+            }
             // Host-pointer imports fail for XMem physical pages on RADV (amdgpu userptr takes anonymous memory only,
             // and the pages are memfd views) and for ranges remapped page by page (CopyPageMappingsX) on drivers
             // that need one host mapping. Those are imported from their physical pages: one dma-buf over all of
             // them where udmabuf allows, else a sparse buffer whose every page is bound (RADV before Mesa 26.3
             // faults on scalar loads from unbound sparse pages, and so does any driver for a page bound to memory
             // that was freed).
-            imp = {};
-            imp.base = alignDown(va, kSparsePage);
-            imp.size = alignUp(va + size, kSparsePage) - imp.base;
-            if (!importPhysicalRange(imp))
+            const uint64_t p_base = alignDown(try_base, kSparsePage);
+            const uint64_t p_end = alignUp(try_end, kSparsePage);
+            if (p_end > p_base && p_end - p_base <= kMaxImportBytes)
             {
-                ++import_failures_;
-                const uint64_t fail_size = req_end - req_base;
-                auto [fit, finserted] = failed_.emplace(req_base, FailedImport{fail_size, now, last_failure_});
-                if (!finserted && (fail_size < fit->second.size || now - fit->second.time_ns >= kFailedRetryNs))
+                out = {};
+                out.base = p_base;
+                out.size = p_end - p_base;
+                if (importPhysicalRange(out))
                 {
-                    fit->second = FailedImport{fail_size, now, last_failure_};
+                    return true;
                 }
-                // Every distinct range once, then every 256th failure.
-                static std::atomic<uint64_t> logged{0};
-                if (logged.fetch_add(1) < 256 || (import_failures_ & 255) == 0)
-                {
-                    AME_LOG_WARN("d3d12_xs", "import 0x%llX+0x%llX failed: %s (%llu)",
-                                 static_cast<unsigned long long>(va), static_cast<unsigned long long>(size),
-                                 failureName(last_failure_), static_cast<unsigned long long>(import_failures_));
-                }
-                return std::nullopt;
             }
+            return false;
+        };
+
+        // Check for partially overlapping existing imports: coalescing them into a single union import prevents
+        // sliding/overlapping windows over the same guest memory from multiplying amdgpu GTT/global_bo_list pressure.
+        // Strictly bounded in union size and in-flight retired bytes so coalescing cannot cause retirement churn.
+        constexpr uint64_t kMaxCoalesceBytes = 256ull << 20;
+        constexpr uint64_t kMaxRetiredForCoalesce = 256ull << 20;
+        uint64_t coal_base = req_base;
+        uint64_t coal_end = req_end;
+        uint64_t overlap_bytes = 0;
+        uint64_t shared_bytes = 0;
+        bool has_partial_overlap = false;
+        for (int pass = 0; pass < 4; ++pass)
+        {
+            const uint64_t prev_base = coal_base;
+            const uint64_t prev_end = coal_end;
+            overlap_bytes = 0;
+            shared_bytes = 0;
+            auto oit = imports_.lower_bound(coal_base > max_import_size_ ? coal_base - max_import_size_ : 0);
+            while (oit != imports_.end() && oit->first < coal_end)
+            {
+                const uint64_t ob = oit->second.base;
+                const uint64_t oe = ob + oit->second.size;
+                if (coal_base < oe)
+                {
+                    overlap_bytes += oit->second.size;
+                    if (req_base < oe && ob < req_end)
+                    {
+                        shared_bytes += std::min(req_end, oe) - std::max(req_base, ob);
+                    }
+                    if (ob < req_base || oe > req_end)
+                    {
+                        has_partial_overlap = true;
+                    }
+                    coal_base = std::min(coal_base, ob);
+                    coal_end = std::max(coal_end, oe);
+                }
+                ++oit;
+            }
+            if (coal_base == prev_base && coal_end == prev_end)
+            {
+                break;
+            }
+            if (coal_end - coal_base > kMaxCoalesceBytes)
+            {
+                break;
+            }
+        }
+
+        // UMA: the guest pages themselves become the GPU allocation.
+        VkImport imp{};
+        bool imported = false;
+        const uint64_t coal_size = coal_end - coal_base;
+        const bool can_coalesce =
+            has_partial_overlap && coal_size <= kMaxCoalesceBytes &&
+            (!dma_buf_import_ || dma_buf_max_bytes_ == 0 || coal_size <= dma_buf_max_bytes_) &&
+            retired_bytes_ + overlap_bytes <= kMaxRetiredForCoalesce &&
+            (shared_bytes >= (1ull << 20) || shared_bytes * 4 >= overlap_bytes || overlap_bytes <= (16ull << 20));
+        if (can_coalesce)
+        {
+            imported = tryImport(coal_base, coal_end, imp);
+        }
+        if (!imported && !tryImport(va, va + size, imp))
+        {
+            ++import_failures_;
+            const uint64_t fail_size = req_end - req_base;
+            auto [fit, finserted] = failed_.emplace(req_base, FailedImport{fail_size, now, last_failure_});
+            if (!finserted && (fail_size < fit->second.size || now - fit->second.time_ns >= kFailedRetryNs))
+            {
+                fit->second = FailedImport{fail_size, now, last_failure_};
+            }
+            // Every distinct range once, then every 256th failure.
+            static std::atomic<uint64_t> logged{0};
+            if (logged.fetch_add(1) < 256 || (import_failures_ & 255) == 0)
+            {
+                AME_LOG_WARN("d3d12_xs", "import 0x%llX+0x%llX failed: %s (%llu)",
+                             static_cast<unsigned long long>(va), static_cast<unsigned long long>(size),
+                             failureName(last_failure_), static_cast<unsigned long long>(import_failures_));
+            }
+            return std::nullopt;
+        }
+
+        // If an existing import at the exact same base already covers this range, keep it.
+        if (auto existing = imports_.find(imp.base); existing != imports_.end() && existing->second.size >= imp.size)
+        {
+            destroyImport(imp);
+            return rangeOf(existing->second, va);
         }
 
         const VkGpuRange out = rangeOf(imp, va);
         const ImportKind imp_kind = imp.kind;
-        max_import_size_ = std::max(max_import_size_, imp.size);
-        auto [slot, inserted] = imports_.emplace(imp.base, imp);
-        if (inserted)
+        const uint64_t imp_end = imp.base + imp.size;
+
+        // Retire every existing import strictly subsumed by [imp.base, imp_end) (including a smaller import at
+        // imp.base and any overlapping imports merged into a coalesced import). Work submitted or being recorded
+        // may still use them, so they retire behind queueMarks().
+        RetiredImports retired_batch{};
+        for (auto sub = imports_.lower_bound(imp.base); sub != imports_.end() && sub->first < imp_end;)
         {
-            mem_stats::add(mem_stats::Category::vk_imports, static_cast<int64_t>(imp.size));
-            linkPagesLocked(slot->second);
-        }
-        else
-        {
-            // A smaller import starts at the same page; keep the larger one. Work submitted or being recorded may
-            // still use the smaller one (it is a GPU use-after-free otherwise), so it retires like a forgotten one.
-            if (slot->second.size < imp.size)
+            if (sub->second.base + sub->second.size <= imp_end)
             {
-                mem_stats::add(mem_stats::Category::vk_imports, static_cast<int64_t>(imp.size - slot->second.size),
-                               0);
-                mem_stats::add(mem_stats::Category::vk_retired, static_cast<int64_t>(slot->second.size));
-                RetiredImports r{};
-                unlinkPagesLocked(slot->second);
-                r.imports.push_back(std::move(slot->second));
-                r.queue_values = queueMarks();
-                retired_.push_back(std::move(r));
-                slot->second = std::move(imp);
-                linkPagesLocked(slot->second);
-                import_retire_generation_.fetch_add(1, std::memory_order_release);
+                sub = retireLocked(sub, retired_batch);
             }
             else
             {
-                destroyImport(imp);
-                return rangeOf(slot->second, va);
+                ++sub;
+            }
+        }
+        if (!retired_batch.imports.empty())
+        {
+            retired_batch.queue_values = queueMarks();
+            retired_.push_back(std::move(retired_batch));
+        }
+
+        max_import_size_ = std::max(max_import_size_, imp.size);
+        auto [slot, inserted] = imports_.emplace(imp.base, std::move(imp));
+        if (inserted)
+        {
+            mem_stats::add(mem_stats::Category::vk_imports, static_cast<int64_t>(slot->second.size));
+            live_import_bytes_ += slot->second.size;
+            linkPagesLocked(slot->second);
+            if (slot != imports_.begin())
+            {
+                const VkImport& prev = std::prev(slot)->second;
+                if (prev.base + prev.size > slot->second.base)
+                {
+                    imports_disjoint_ = false;
+                }
+            }
+            if (auto next = std::next(slot); next != imports_.end() && next->second.base < imp_end)
+            {
+                imports_disjoint_ = false;
             }
         }
         ++import_generation_;
+
+        if (!logged_large_imports_ && live_import_bytes_ >= (10ull << 30))
+        {
+            logged_large_imports_ = true;
+            std::vector<const VkImport*> top;
+            top.reserve(imports_.size());
+            for (const auto& [b, entry] : imports_)
+            {
+                top.push_back(&entry);
+            }
+            const size_t n_top = std::min<size_t>(5, top.size());
+            std::partial_sort(top.begin(), top.begin() + static_cast<ptrdiff_t>(n_top), top.end(),
+                              [](const VkImport* a, const VkImport* b) { return a->size > b->size; });
+            AME_LOG_WARN("d3d12_xs",
+                         "vk_imports reached %.1f MiB (%zu objects, retired %.1f MiB, disjoint=%s); top %zu:",
+                         static_cast<double>(live_import_bytes_) / (1024.0 * 1024.0), imports_.size(),
+                         static_cast<double>(retired_bytes_) / (1024.0 * 1024.0), imports_disjoint_ ? "yes" : "no",
+                         n_top);
+            for (size_t i = 0; i < n_top; ++i)
+            {
+                AME_LOG_WARN("d3d12_xs", "  [%zu] 0x%llX..0x%llX (%.1f MiB, kind=%u)", i,
+                             static_cast<unsigned long long>(top[i]->base),
+                             static_cast<unsigned long long>(top[i]->base + top[i]->size),
+                             static_cast<double>(top[i]->size) / (1024.0 * 1024.0),
+                             static_cast<unsigned>(top[i]->kind));
+            }
+        }
+
         static std::atomic<uint8_t> kinds_seen{0};
         if (const uint8_t bit = uint8_t(1u << static_cast<unsigned>(imp_kind)); !(kinds_seen.fetch_or(bit) & bit))
         {
@@ -1580,7 +1744,12 @@ namespace ame::xbox::d3d12
 
     VkGpuRange VkBackend::rangeOf(const VkImport& imp, uint64_t va) const noexcept
     {
-        return {imp.buffer, va - imp.base, imp.address + (va - imp.base), radv_ && imp.kind == ImportKind::host_pointer};
+        // RADV userptr BOs trip both uffd_wp and soft-dirty when pinned for GPU use. On other drivers (e.g. NVIDIA
+        // VK_EXT_external_memory_host), uffd_wp stays clean, while host-pointer pinning leaves soft-dirty set.
+        const bool gpu_writes =
+            imp.uses_host_pointer &&
+            (radv_ || platform::WriteTracker::instance().mode() == platform::WriteTracking::soft_dirty);
+        return {imp.buffer, va - imp.base, imp.address + (va - imp.base), gpu_writes};
     }
 
     const char* VkBackend::failureName(ImportFailure f) noexcept
@@ -1641,6 +1810,10 @@ namespace ame::xbox::d3d12
         {
             return VK_NULL_HANDLE;
         }
+        // Keep VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT even for dedicated VkImage imports: on AMD RADV, external
+        // imported BOs cannot use AMDGPU_GEM_CREATE_VM_ALWAYS_VALID, and with VK_EXT_descriptor_buffer the driver
+        // never sees per-draw VkImage handles; DEVICE_ADDRESS_BIT ensures RADV includes the BO in global_bo_list
+        // so shaders sampling zero-copy images from descriptor buffers do not GPUVM-fault.
         VkMemoryAllocateFlagsInfo flags{};
         flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
         flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
@@ -1697,6 +1870,7 @@ namespace ame::xbox::d3d12
         }
         vkBindBufferMemory(device_, imp.buffer, imp.memory, 0);
         imp.address = bufferAddress(imp.buffer);
+        imp.uses_host_pointer = true;
         return true;
     }
 
@@ -1744,7 +1918,9 @@ namespace ame::xbox::d3d12
                                                      &props) == VK_SUCCESS
                               ? findMemoryType(type_bits & props.memoryTypeBits, 0)
                               : std::nullopt;
-        // A successful import owns the fd; otherwise it is closed here.
+        // A successful import owns the fd; otherwise it is closed here. Keep VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
+        // even for dedicated VkImage imports: on AMD RADV, external dma-buf BOs cannot use VM_ALWAYS_VALID, and
+        // VK_EXT_descriptor_buffer sampling requires DEVICE_ADDRESS_BIT so RADV adds the BO to global_bo_list.
         VkMemoryAllocateFlagsInfo flags{};
         flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
         flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
@@ -1838,8 +2014,13 @@ namespace ame::xbox::d3d12
         return VK_NULL_HANDLE;
     }
 
-    VkDeviceMemory VkBackend::importPages(std::span<const VkHostPage> pages, uint32_t type_bits)
+    VkDeviceMemory VkBackend::importPages(std::span<const VkHostPage> pages, uint32_t type_bits,
+                                          bool* used_host_pointer)
     {
+        if (used_host_pointer)
+        {
+            *used_host_pointer = false;
+        }
         if (VkDeviceMemory m = importDmaBuf(pages, type_bits); m != VK_NULL_HANDLE)
         {
             return m;
@@ -1852,7 +2033,12 @@ namespace ame::xbox::d3d12
                 return VK_NULL_HANDLE;
             }
         }
-        return importHostMemory(reinterpret_cast<void*>(pages[0].host), pages.size() * kSparsePage, type_bits);
+        VkDeviceMemory m = importHostMemory(reinterpret_cast<void*>(pages[0].host), pages.size() * kSparsePage, type_bits);
+        if (m != VK_NULL_HANDLE && used_host_pointer)
+        {
+            *used_host_pointer = true;
+        }
+        return m;
     }
 
     bool VkBackend::importPhysicalRange(VkImport& imp)
@@ -1892,12 +2078,14 @@ namespace ame::xbox::d3d12
         }
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(device_, imp.buffer, &req);
-        imp.memory = importPages(pages, req.memoryTypeBits);
+        bool used_host = false;
+        imp.memory = importPages(pages, req.memoryTypeBits, &used_host);
         if (imp.memory != VK_NULL_HANDLE)
         {
             vkBindBufferMemory(device_, imp.buffer, imp.memory, 0);
             imp.address = bufferAddress(imp.buffer);
-            imp.kind = ImportKind::dma_buf;
+            imp.kind = used_host ? ImportKind::host_pointer : ImportKind::dma_buf;
+            imp.uses_host_pointer = used_host;
             return true;
         }
         vkDestroyBuffer(device_, imp.buffer, nullptr);
@@ -1958,7 +2146,8 @@ namespace ame::xbox::d3d12
                 }
                 ++n;
             }
-            VkDeviceMemory mem = importPages(pages.subspan(first, n), req.memoryTypeBits);
+            bool chunk_host = false;
+            VkDeviceMemory mem = importPages(pages.subspan(first, n), req.memoryTypeBits, &chunk_host);
             if (mem == VK_NULL_HANDLE)
             {
                 // No dma-bufs: fall back to runs of consecutive pages.
@@ -1968,7 +2157,7 @@ namespace ame::xbox::d3d12
                 {
                     ++n;
                 }
-                mem = importPages(pages.subspan(first, n), req.memoryTypeBits);
+                mem = importPages(pages.subspan(first, n), req.memoryTypeBits, &chunk_host);
             }
             if (mem == VK_NULL_HANDLE)
             {
@@ -1979,6 +2168,7 @@ namespace ame::xbox::d3d12
                 }
                 return false;
             }
+            imp.uses_host_pointer = imp.uses_host_pointer || chunk_host;
             imp.backing.push_back(mem);
             binds.push_back(VkSparseMemoryBind{first * kSparsePage, n * kSparsePage, mem, 0, 0});
             first += n;
@@ -2010,11 +2200,26 @@ namespace ame::xbox::d3d12
     {
         mem_stats::sub(mem_stats::Category::vk_imports, static_cast<int64_t>(it->second.size));
         mem_stats::add(mem_stats::Category::vk_retired, static_cast<int64_t>(it->second.size));
+        live_import_bytes_ = live_import_bytes_ >= it->second.size ? live_import_bytes_ - it->second.size : 0;
+        retired_bytes_ += it->second.size;
         unlinkPagesLocked(it->second);
+        const uint64_t r_base = it->second.base;
+        const uint64_t r_size = it->second.size;
         r.imports.push_back(std::move(it->second));
         ++import_generation_;
-        import_retire_generation_.fetch_add(1, std::memory_order_release);
-        return imports_.erase(it);
+        const uint64_t new_gen = import_retire_generation_.fetch_add(1, std::memory_order_release) + 1;
+        if (retired_ranges_.size() >= kRetiredRangeHistory)
+        {
+            retired_ranges_.pop_front();
+        }
+        retired_ranges_.push_back({new_gen, r_base, r_size});
+        auto next = imports_.erase(it);
+        if (imports_.empty())
+        {
+            imports_disjoint_ = true;
+            max_import_size_ = 0;
+        }
+        return next;
     }
 
     void VkBackend::linkPagesLocked(const VkImport& imp)
@@ -2106,6 +2311,29 @@ namespace ame::xbox::d3d12
         return import_generation_;
     }
 
+    bool VkBackend::retiredImportRangesSince(uint64_t last_gen, uint64_t& cur_gen,
+                                             std::vector<std::pair<uint64_t, uint64_t>>& out)
+    {
+        std::lock_guard lock(import_mutex_);
+        cur_gen = import_retire_generation_.load(std::memory_order_acquire);
+        if (cur_gen == last_gen)
+        {
+            return true;
+        }
+        if (retired_ranges_.empty() || retired_ranges_.front().gen > last_gen + 1)
+        {
+            return false;
+        }
+        for (const RetiredImportRange& rr : retired_ranges_)
+        {
+            if (rr.gen > last_gen)
+            {
+                out.emplace_back(rr.base, rr.size);
+            }
+        }
+        return true;
+    }
+
     std::optional<VkDeviceAddress> VkBackend::lookupImportedAddress(uint64_t va, uint64_t size)
     {
         if (!va || size == 0 || va > UINT64_MAX - size)
@@ -2113,14 +2341,9 @@ namespace ame::xbox::d3d12
             return std::nullopt;
         }
         std::lock_guard lock(import_mutex_);
-        auto it = imports_.upper_bound(va);
-        if (it != imports_.begin())
+        if (const VkImport* imp = findCoveringImportLocked(va, size))
         {
-            const VkImport& imp = std::prev(it)->second;
-            if (va >= imp.base && va + size <= imp.base + imp.size)
-            {
-                return imp.address + (va - imp.base);
-            }
+            return imp->address + (va - imp->base);
         }
         return std::nullopt;
     }
@@ -2133,15 +2356,83 @@ namespace ame::xbox::d3d12
         }
         std::lock_guard lock(import_mutex_);
         auto it = imports_.upper_bound(va);
-        if (it != imports_.begin())
+        if (it == imports_.begin())
         {
-            const VkImport& imp = std::prev(it)->second;
-            if (va >= imp.base && va < imp.base + imp.size)
+            return 0;
+        }
+        --it;
+        uint64_t best = 0;
+        if (va < it->second.base + it->second.size)
+        {
+            best = it->second.base + it->second.size - va;
+        }
+        if (imports_disjoint_)
+        {
+            return best;
+        }
+        const uint64_t min_base = va > max_import_size_ ? va - max_import_size_ : 0;
+        while (it != imports_.begin() && it->first >= min_base)
+        {
+            --it;
+            if (va < it->second.base + it->second.size)
             {
-                return imp.base + imp.size - va;
+                best = std::max(best, it->second.base + it->second.size - va);
             }
         }
-        return 0;
+        return best;
+    }
+
+    bool VkBackend::usesHostPointerForRange(uint64_t va, uint64_t size)
+    {
+        if (!radv_ || !va || size == 0 || va > UINT64_MAX - size)
+        {
+            return false;
+        }
+        const uint64_t end = va + size;
+        {
+            std::lock_guard lock(import_mutex_);
+            const uint64_t start_search = va > max_import_size_ ? va - max_import_size_ : 0;
+            for (auto it = imports_.lower_bound(start_search); it != imports_.end() && it->first < end; ++it)
+            {
+                if (it->second.uses_host_pointer && va < it->second.base + it->second.size)
+                {
+                    return true;
+                }
+            }
+        }
+        if (!dma_buf_import_ || dma_buf_max_bytes_ == 0 || !page_source_)
+        {
+            return host_import_;
+        }
+        // Check whether the range's 64 KiB pages are backed by XMem physical pages (imported via udmabuf on RADV).
+        // Ranges not backed by physical pages are imported via userptr (HOST_ALLOCATION_BIT_EXT).
+        const uint64_t p0 = alignDown(va, kSparsePage);
+        const uint64_t p_end = alignUp(end, kSparsePage);
+        const size_t n_pages = static_cast<size_t>((p_end - p0) / kSparsePage);
+        if (n_pages == 0)
+        {
+            return false;
+        }
+        if (n_pages <= 64u)
+        {
+            std::array<VkHostPage, 64> pages{};
+            return !page_source_(p0, n_pages, pages.data());
+        }
+        VkHostPage first{};
+        VkHostPage last{};
+        return !page_source_(p0, 1, &first) || !page_source_(p_end - kSparsePage, 1, &last);
+    }
+
+    size_t VkBackend::liveImportCount()
+    {
+        std::lock_guard lock(import_mutex_);
+        return imports_.size();
+    }
+
+    uint64_t VkBackend::liveImportBytes()
+    {
+        std::lock_guard lock(import_mutex_);
+        return live_import_bytes_;
     }
 
     std::optional<VkGpuRange> VkBackend::addressTable(VkDeviceSize* size)
@@ -2151,11 +2442,18 @@ namespace ame::xbox::d3d12
         if (table_generation_ != import_generation_ || table_.buffer == VK_NULL_HANDLE)
         {
             // Disjoint entries sorted by base; where imports overlap, the earlier one keeps the shared pages (they
-            // show the same memory either way).
+            // show the same memory either way). Tighten disjoint/max_import_size_ in the same linear sweep.
             std::vector<uint64_t> entries;
             uint64_t covered = 0;
+            bool disjoint = true;
+            uint64_t max_size = 0;
             for (const auto& [base, imp] : imports_)
             {
+                if (base < covered)
+                {
+                    disjoint = false;
+                }
+                max_size = std::max(max_size, imp.size);
                 const uint64_t start = std::max(base, covered);
                 const uint64_t end = base + imp.size;
                 if (start >= end)
@@ -2165,6 +2463,8 @@ namespace ame::xbox::d3d12
                 entries.insert(entries.end(), {start, end, imp.address - base});
                 covered = end;
             }
+            imports_disjoint_ = disjoint;
+            max_import_size_ = max_size;
             const uint64_t count = entries.size() / 3;
             // Room for at least one entry: the lookup reads entry 0 even when the table is empty.
             const VkDeviceSize bytes = 4ull * (kHeaderWords + kEntryWords * std::max<uint64_t>(count, 1));
@@ -2210,6 +2510,7 @@ namespace ame::xbox::d3d12
             {
                 RetiredImports r{};
                 mem_stats::add(mem_stats::Category::vk_retired, static_cast<int64_t>(table_.size));
+                retired_bytes_ += table_.size;
                 r.imports.push_back(std::move(table_));
                 r.queue_values = queueMarks();
                 retired_.push_back(std::move(r));
@@ -2263,6 +2564,7 @@ namespace ame::xbox::d3d12
             for (auto& imp : r.imports)
             {
                 mem_stats::sub(mem_stats::Category::vk_retired, static_cast<int64_t>(imp.size));
+                retired_bytes_ = retired_bytes_ >= imp.size ? retired_bytes_ - imp.size : 0;
                 if (destroyed_.size() == kDestroyedHistory)
                 {
                     destroyed_.pop_front();

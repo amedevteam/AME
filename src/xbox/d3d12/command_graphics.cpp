@@ -215,13 +215,19 @@ namespace ame::xbox::d3d12
         {
             return a;
         }
-        VkImageDesc want = dev.imageDescAt(v.va, nullptr);
-        if (want.format == VK_FORMAT_UNDEFINED)
+
+        // Prefer the RTV/DSV's own snapshotted ResourceDesc over `dev.textures[v.va]`: placed transient render
+        // targets frequently alias the same VA with different formats, dimensions, layer counts, or MSAA sample counts.
+        VkImageDesc want{};
+        if (v.resource.dimension != 0 && v.resource.dimension != kResourceDimensionBuffer && v.resource.width != 0)
         {
-            // The resource is gone or never registered: describe the image from the view's copy of it
-            // locally without inserting a stale unowned entry into dev.textures (R3).
             want = dev.imageDescFromResource(v.va, v.resource, nullptr, false);
         }
+        else
+        {
+            want = dev.imageDescAt(v.va, nullptr);
+        }
+
         if (depth_view)
         {
             want.format = depthFormatFor(v.resource.format);
@@ -230,22 +236,61 @@ namespace ame::xbox::d3d12
                 want.format = depthFormatFor(v.format);
             }
         }
+
         a.image = dev.images->acquire(want, ImageRole::target);
         if (!a.image)
         {
             return a;
         }
-        a.format = depth_view ? a.image->desc.format : dxgiFormat(v.format).vk;
-        if (!depth_view && vkFormatBytes(a.format) != vkFormatBytes(a.image->desc.format))
+
+        if (depth_view)
         {
             a.format = a.image->desc.format;
         }
-        const bool array = v.slices > 1;
-        a.view = dev.images->view(*a.image, array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, a.format,
-                                  depth_view ? a.image->aspects : VK_IMAGE_ASPECT_COLOR_BIT, VkComponentMapping{},
-                                  v.mip, 1, v.first_slice, v.slices);
-        a.width = std::max(1u, a.image->desc.width >> std::min(v.mip, 15u));
-        a.height = std::max(1u, a.image->desc.height >> std::min(v.mip, 15u));
+        else
+        {
+            a.format = dxgiFormat(v.format).vk;
+            if (vkFormatBytes(a.format) != vkFormatBytes(a.image->desc.format))
+            {
+                a.format = a.image->desc.format;
+            }
+        }
+
+        const uint32_t mip = std::min(v.mip, a.image->desc.mips - 1u);
+        uint32_t total_slices = a.image->desc.layers;
+        if (a.image->desc.type == VK_IMAGE_TYPE_3D)
+        {
+            total_slices = std::max(1u, a.image->desc.depth >> mip);
+        }
+
+        const uint32_t first_slice = std::min(v.first_slice, total_slices - 1u);
+        const uint32_t slices = std::clamp(v.slices, 1u, total_slices - first_slice);
+
+        VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+        if (slices > 1u || first_slice > 0u || a.image->desc.type == VK_IMAGE_TYPE_3D)
+        {
+            view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        }
+
+        VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+        VkImageUsageFlags required_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (depth_view)
+        {
+            aspects = a.image->aspects;
+            required_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        }
+
+        a.view = dev.images->view(*a.image, view_type, a.format, aspects, VkComponentMapping{}, mip, 1, first_slice,
+                                  slices, required_usage);
+        if (a.view == VK_NULL_HANDLE)
+        {
+            a.image = nullptr;
+            return a;
+        }
+
+        a.width = std::max(1u, a.image->desc.width >> std::min(mip, 15u));
+        a.height = std::max(1u, a.image->desc.height >> std::min(mip, 15u));
+        a.slices = slices;
         return a;
     }
 
@@ -257,20 +302,20 @@ namespace ame::xbox::d3d12
         {
             want_colors.push_back(target(v, false));
         }
+
         const Attachment want_depth = target(g.dsv, true);
         if (rendering && want_colors == colors && want_depth == depth)
         {
             return true;
         }
+
         endRendering();
+
         bool prepared = false;
-        for (auto* a : {&want_depth})
+        if (want_depth.image && dev.images->needsPrepare(*want_depth.image, false))
         {
-            if (a->image && dev.images->needsPrepare(*a->image, false))
-            {
-                dev.images->prepare(cb, *a->image, false);
-                prepared = true;
-            }
+            dev.images->prepare(cb, *want_depth.image, false);
+            prepared = true;
         }
         for (auto& a : want_colors)
         {
@@ -285,10 +330,14 @@ namespace ame::xbox::d3d12
             recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
         }
+
         colors = want_colors;
         depth = want_depth;
+
         uint32_t w = UINT32_MAX;
         uint32_t h = UINT32_MAX;
+        uint32_t layers = UINT32_MAX;
+
         std::vector<VkRenderingAttachmentInfo> ca(colors.size());
         for (size_t i = 0; i < colors.size(); ++i)
         {
@@ -297,27 +346,33 @@ namespace ame::xbox::d3d12
             ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
             if (colors[i].view != VK_NULL_HANDLE)
             {
                 w = std::min(w, colors[i].width);
                 h = std::min(h, colors[i].height);
+                layers = std::min(layers, std::max(1u, colors[i].slices));
                 colors[i].image->loaded = colors[i].image->gpu_written = true;
                 touched.push_back(colors[i].image);
             }
         }
+
         VkRenderingAttachmentInfo da{};
         da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         da.imageView = depth.view;
         da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
         if (depth.view != VK_NULL_HANDLE)
         {
             w = std::min(w, depth.width);
             h = std::min(h, depth.height);
+            layers = std::min(layers, std::max(1u, depth.slices));
             depth.image->gpu_written = true;
             touched.push_back(depth.image);
         }
+
         if (w == UINT32_MAX)
         {
             // No targets (e.g. a UAV-only pass): a render area still has to exist.
@@ -329,15 +384,27 @@ namespace ame::xbox::d3d12
                 h = std::max(1u, static_cast<uint32_t>(g.viewports[0].height));
             }
         }
+
+        render_width = w;
+        render_height = h;
+
         VkRenderingInfo ri{};
         ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         ri.renderArea = {{0, 0}, {w, h}};
-        ri.layerCount = 1;
+        ri.layerCount = layers == UINT32_MAX ? 1u : std::max(1u, layers);
         ri.colorAttachmentCount = static_cast<uint32_t>(ca.size());
         ri.pColorAttachments = ca.data();
+
         const bool has_depth = depth.view != VK_NULL_HANDLE;
-        ri.pDepthAttachment = has_depth && (depth.image->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? &da : nullptr;
-        ri.pStencilAttachment = has_depth && (depth.image->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? &da : nullptr;
+        if (has_depth && (depth.image->aspects & VK_IMAGE_ASPECT_DEPTH_BIT))
+        {
+            ri.pDepthAttachment = &da;
+        }
+        if (has_depth && (depth.image->aspects & VK_IMAGE_ASPECT_STENCIL_BIT))
+        {
+            ri.pStencilAttachment = &da;
+        }
+
         orderAttachments();
         vkCmdBeginRendering(cb, &ri);
         rendering = true;
@@ -347,6 +414,7 @@ namespace ame::xbox::d3d12
     void Translation::setGraphicsState(const ExecState& st, const GraphicsPipeline& p)
     {
         const GraphicsState& g = st.gfx;
+
         // D3D's viewport y grows down with clip-space y up: flip with a negative-height Vulkan viewport.
         std::vector<VkViewport> vps;
         for (const Viewport& v : g.viewports)
@@ -358,17 +426,22 @@ namespace ame::xbox::d3d12
             vps.push_back({0, 1, 1, -1, 0, 1});
         }
         vkCmdSetViewportWithCount(cb, static_cast<uint32_t>(vps.size()), vps.data());
+
+        const int32_t rw = static_cast<int32_t>(std::max(1u, render_width));
+        const int32_t rh = static_cast<int32_t>(std::max(1u, render_height));
+
         std::vector<VkRect2D> sc;
         for (const Rect& r : g.scissors)
         {
-            sc.push_back({{std::max(0, r.left), std::max(0, r.top)},
-                          {static_cast<uint32_t>(std::max(0, r.right - std::max(0, r.left))),
-                           static_cast<uint32_t>(std::max(0, r.bottom - std::max(0, r.top)))}});
+            const int32_t x0 = std::clamp(r.left, 0, rw);
+            const int32_t y0 = std::clamp(r.top, 0, rh);
+            const int32_t x1 = std::clamp(r.right, x0, rw);
+            const int32_t y1 = std::clamp(r.bottom, y0, rh);
+            sc.push_back({{x0, y0}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}});
         }
-        // D3D12 culls everything without a scissor; GTA 6 always sets one, so mirror the viewport count.
         while (sc.size() < vps.size())
         {
-            sc.push_back({{0, 0}, {16384, 16384}});
+            sc.push_back({{0, 0}, {static_cast<uint32_t>(rw), static_cast<uint32_t>(rh)}});
         }
         sc.resize(vps.size());
         vkCmdSetScissorWithCount(cb, static_cast<uint32_t>(sc.size()), sc.data());
@@ -380,12 +453,14 @@ namespace ame::xbox::d3d12
                              : r.cull_mode == 3 ? VK_CULL_MODE_BACK_BIT
                                                 : VK_CULL_MODE_NONE);
         vkCmdSetFrontFace(cb, r.front_counter_clockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+
         const bool bias = r.depth_bias != 0 || r.slope_scaled_depth_bias != 0.0f;
         vkCmdSetDepthBiasEnable(cb, bias ? VK_TRUE : VK_FALSE);
         if (bias)
         {
             vkCmdSetDepthBias(cb, static_cast<float>(r.depth_bias), r.depth_bias_clamp, r.slope_scaled_depth_bias);
         }
+
         vk.vkCmdSetDepthClampEnableEXT(cb, r.depth_clip_enable ? VK_FALSE : VK_TRUE);
         if (vk.depthClipControl())
         {
@@ -393,8 +468,29 @@ namespace ame::xbox::d3d12
         }
         vkCmdSetLineWidth(cb, 1.0f);
 
-        const VkSampleCountFlagBits samples =
+        // Ensure rasterization sample count agrees with the bound attachments so a mismatched PSO never causes
+        // CB/DB to write multi-sample tiles into a 1x attachment allocation.
+        VkSampleCountFlagBits samples =
             static_cast<VkSampleCountFlagBits>(std::clamp<uint32_t>(p.sample.count, 1, 16));
+        VkSampleCountFlagBits bound_samples = static_cast<VkSampleCountFlagBits>(0);
+
+        for (const Attachment& c : colors)
+        {
+            if (c.view != VK_NULL_HANDLE && c.image)
+            {
+                bound_samples = c.image->desc.samples;
+                break;
+            }
+        }
+        if (bound_samples == 0 && depth.view != VK_NULL_HANDLE && depth.image)
+        {
+            bound_samples = depth.image->desc.samples;
+        }
+        if (bound_samples != 0 && samples != bound_samples)
+        {
+            samples = bound_samples;
+        }
+
         vk.vkCmdSetRasterizationSamplesEXT(cb, samples);
         const VkSampleMask mask = p.sample_mask;
         vk.vkCmdSetSampleMaskEXT(cb, samples, &mask);
@@ -521,6 +617,8 @@ namespace ame::xbox::d3d12
         if ((p.has_bindless_resources || p.has_bindless_samplers) &&
             !prepareBindless(st, p.has_bindless_resources, p.has_bindless_samplers, p.has_bindless_storage_images))
         {
+            pending.clear();
+            written.clear();
             return;
         }
         std::array<std::pair<VkDeviceSize, VkDeviceSize>, kGraphicsStageSets> set_sizes{};
@@ -531,6 +629,8 @@ namespace ame::xbox::d3d12
         }
         if (!reserveDescriptors(std::span(set_sizes.data(), set_count)))
         {
+            pending.clear();
+            written.clear();
             return;
         }
         std::array<VkDeviceSize, kGraphicsSets> offsets{};
@@ -544,6 +644,8 @@ namespace ame::xbox::d3d12
             table_remaps = nullptr;
             if (!set_written)
             {
+                pending.clear();
+                written.clear();
                 return;
             }
             const uint32_t base = shader::graphicsUserDataOffsetDwords(sh->iface.stage);
@@ -749,7 +851,7 @@ namespace ame::xbox::d3d12
         endRendering();
         std::lock_guard il(dev.images->mutex());
         Attachment a = target(v, false);
-        if (!a.image)
+        if (!a.image || a.view == VK_NULL_HANDLE || (a.image->aspects & VK_IMAGE_ASPECT_COLOR_BIT) == 0)
         {
             return;
         }
@@ -770,10 +872,30 @@ namespace ame::xbox::d3d12
                 }
             }
         }
-        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, v.mip, 1, v.first_slice, v.slices};
-        recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        if (c.count == 0)
+        const uint32_t mip = std::min(v.mip, a.image->desc.mips - 1u);
+        const bool is_3d = a.image->desc.type == VK_IMAGE_TYPE_3D;
+
+        uint32_t total_slices = a.image->desc.layers;
+        if (is_3d)
         {
+            total_slices = std::max(1u, a.image->desc.depth >> mip);
+        }
+
+        const uint32_t first_slice = std::min(v.first_slice, total_slices - 1u);
+        const uint32_t slices = std::clamp(v.slices, 1u, total_slices - first_slice);
+
+        recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+        if (c.count == 0 && (!is_3d || (first_slice == 0u && slices == total_slices)))
+        {
+            // Vulkan requires baseArrayLayer=0, layerCount=1 for 3D images in vkCmdClearColorImage.
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, mip, 1u, first_slice, slices};
+            if (is_3d)
+            {
+                range.baseArrayLayer = 0u;
+                range.layerCount = 1u;
+            }
+
             vkCmdClearColorImage(cb, a.image->image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
             attachments_written = true;
         }
@@ -781,6 +903,7 @@ namespace ame::xbox::d3d12
         {
             clearRects(a, nullptr, value, {}, c, list, sizeof(v) + sizeof(color));
         }
+
         a.image->loaded = a.image->gpu_written = true;
         touched.push_back(a.image);
     }
@@ -791,14 +914,18 @@ namespace ame::xbox::d3d12
         float values[4]{};
         std::memcpy(&v, list.data.data() + c.data_offset, sizeof(v));
         std::memcpy(values, list.data.data() + c.data_offset + sizeof(v), sizeof(values));
+
         endRendering();
+
         std::lock_guard il(dev.images->mutex());
         Attachment a = target(v, true);
-        if (!a.image)
+        if (!a.image || a.view == VK_NULL_HANDLE)
         {
             return;
         }
+
         dev.images->prepare(cb, *a.image, false);
+
         VkImageAspectFlags aspects = 0;
         if (c.index & kClearFlagDepth)
         {
@@ -813,11 +940,17 @@ namespace ame::xbox::d3d12
         {
             return;
         }
+
         const VkClearDepthStencilValue value{values[0], static_cast<uint32_t>(values[1])};
+        const uint32_t mip = std::min(v.mip, a.image->desc.mips - 1u);
+        const uint32_t first_slice = std::min(v.first_slice, a.image->desc.layers - 1u);
+        const uint32_t slices = std::clamp(v.slices, 1u, a.image->desc.layers - first_slice);
+
         recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
         if (c.count == 0)
         {
-            const VkImageSubresourceRange range{aspects, v.mip, 1, v.first_slice, v.slices};
+            const VkImageSubresourceRange range{aspects, mip, 1u, first_slice, slices};
             vkCmdClearDepthStencilImage(cb, a.image->image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
             attachments_written = true;
         }
@@ -825,6 +958,7 @@ namespace ame::xbox::d3d12
         {
             clearRects(a, &aspects, {}, value, c, list, sizeof(v) + sizeof(values));
         }
+
         a.image->gpu_written = true;
         touched.push_back(a.image);
     }
@@ -883,7 +1017,7 @@ namespace ame::xbox::d3d12
         const VkImageDesc want =
             dev.imageDescFromResource(p.resource_va, p.resource_desc, have_tsharp ? &t : nullptr, false);
         VkGuestImage* img = dev.images->acquire(want, ImageRole::storage);
-        if (!img)
+        if (!img || (img->aspects & VK_IMAGE_ASPECT_COLOR_BIT) == 0)
         {
             return;
         }
@@ -917,10 +1051,12 @@ namespace ame::xbox::d3d12
                 have_tsharp && textureViewFormat(t) != VK_FORMAT_UNDEFINED ? textureViewFormat(t) : img->desc.format;
             const VkImageViewType vt = layer_count > 1u ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
             const VkImageView view = dev.images->view(*img, vt, fmt, VK_IMAGE_ASPECT_COLOR_BIT, VkComponentMapping{},
-                                                      mip, 1u, first_layer, layer_count);
+                                                      mip, 1u, first_layer, layer_count,
+                                                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
             if (view != VK_NULL_HANDLE)
             {
-                Attachment a{img, view, fmt, std::max(1u, img->desc.width >> mip), std::max(1u, img->desc.height >> mip)};
+                Attachment a{img, view, fmt, std::max(1u, img->desc.width >> mip), std::max(1u, img->desc.height >> mip),
+                             layer_count};
                 clearRects(a, nullptr, value, {}, c, list, sizeof(p));
             }
         }
@@ -932,6 +1068,11 @@ namespace ame::xbox::d3d12
     void Translation::clearRects(const Attachment& a, const VkImageAspectFlags* depth_aspects, VkClearColorValue color,
                                  VkClearDepthStencilValue ds, const Cmd& c, const CommandListStream& list, size_t skip)
     {
+        if (a.view == VK_NULL_HANDLE || !a.image)
+        {
+            return;
+        }
+        const uint32_t layers = std::max(1u, a.slices);
         VkRenderingAttachmentInfo at{};
         at.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         at.imageView = a.view;
@@ -941,7 +1082,7 @@ namespace ame::xbox::d3d12
         VkRenderingInfo ri{};
         ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         ri.renderArea = {{0, 0}, {a.width, a.height}};
-        ri.layerCount = 1;
+        ri.layerCount = layers;
         if (depth_aspects)
         {
             ri.pDepthAttachment = (a.image->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? &at : nullptr;
@@ -967,6 +1108,10 @@ namespace ame::xbox::d3d12
             ca.clearValue.color = color;
         }
         std::vector<VkClearRect> rects;
+        if (c.count == 0)
+        {
+            rects.push_back({{{0, 0}, {a.width, a.height}}, 0, layers});
+        }
         for (uint32_t i = 0; i < c.count; ++i)
         {
             Rect r{};
@@ -977,7 +1122,8 @@ namespace ame::xbox::d3d12
             const int32_t y1 = std::clamp(r.bottom, y0, static_cast<int32_t>(a.height));
             if (x1 > x0 && y1 > y0)
             {
-                rects.push_back({{{x0, y0}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}}, 0, 1});
+                rects.push_back({{{x0, y0}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}}, 0,
+                                 layers});
             }
         }
         if (!rects.empty())

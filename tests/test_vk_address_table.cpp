@@ -349,6 +349,63 @@ int main()
         }
         (void)addr_before;
     }
+    // Regression: enclosing/overlapping imports must subsume inner imports, coalesce partial overlaps, and keep
+    // liveImportCount()/liveImportBytes() bounded without duplicate BOs over the same guest memory.
+    {
+        constexpr size_t kSpan = 8 * kBlock;
+        auto pool = std::unique_ptr<uint8_t[], AlignedFree>(static_cast<uint8_t*>(std::aligned_alloc(kBlock, kSpan)));
+        std::memset(pool.get(), 0x7E, kSpan);
+        const uint64_t base = reinterpret_cast<uint64_t>(pool.get());
+        const size_t count0 = vk->liveImportCount();
+        const uint64_t bytes0 = vk->liveImportBytes();
+
+        // Import inner block first, then enclosing [0, 4*kBlock): inner block must be subsumed and retired.
+        if (!vk->resolve(base + 2 * kBlock, kBlock).has_value())
+        {
+            return fail("resolve() failed for inner import regression test");
+        }
+        if (vk->liveImportCount() != count0 + 1)
+        {
+            return fail("expected 1 live import after inner resolve");
+        }
+        const auto enc = vk->resolve(base, 4 * kBlock);
+        if (!enc.has_value())
+        {
+            return fail("resolve() failed for enclosing import regression test");
+        }
+        if (vk->liveImportCount() != count0 + 1 || vk->liveImportBytes() != bytes0 + 4 * kBlock)
+        {
+            return fail("enclosing import failed to subsume and retire inner import");
+        }
+        const auto tail_probe = vk->lookupImportedAddress(base + 3 * kBlock, kBlock);
+        if (!tail_probe.has_value() || *tail_probe != enc->address + 3 * kBlock ||
+            vk->importedTailAt(base + 3 * kBlock) != kBlock)
+        {
+            return fail("lookupImportedAddress()/importedTailAt() missed enclosing import");
+        }
+
+        // Partial overlap [3*kBlock, 7*kBlock) must coalesce with [0, 4*kBlock) into a single [0, 7*kBlock) import.
+        const auto coal = vk->resolve(base + 3 * kBlock, 4 * kBlock);
+        if (!coal.has_value())
+        {
+            return fail("resolve() failed for partially overlapping import coalescing test");
+        }
+        if (vk->liveImportCount() != count0 + 1 || vk->liveImportBytes() != bytes0 + 7 * kBlock)
+        {
+            return fail("partially overlapping import did not coalesce into a single union import");
+        }
+        if (!vk->lookupImportedAddress(base + 5 * kBlock, kBlock).has_value() ||
+            vk->importedTailAt(base + kBlock) != 6 * kBlock)
+        {
+            return fail("coalesced import lookup/tail mismatch");
+        }
+        vk->forget(base, kSpan);
+        if (vk->liveImportCount() != count0 || vk->liveImportBytes() != bytes0)
+        {
+            return fail("forget() did not clear coalesced import");
+        }
+        vk->waitIdle();
+    }
 #endif
     vk->waitIdle();
     vk->vkDestroyShaderEXT(dev, shader, nullptr);

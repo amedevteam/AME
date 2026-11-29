@@ -2,6 +2,54 @@
 
 This contains LLM generated summaries of changes made in recent revisions. Might be inaccurate.
 
+## 11/29/2026-D
+
+### Write tracking / userfaultfd
+
+- Pre-register every mapped VMA with uffd WP at XMem allocation and map time (`WriteTracker::registerRegion`) without write-protecting pages, so later `arm`/`watch` takes the `UFFDIO_WRITEPROTECT` fast path under the shared mmap read lock with no VMA splits. Unregister on free and unmap, including consecutive unmap runs, outside the XMem mutex.
+- Bridge small gaps (up to 4 MiB, capped at 64 MiB per span) between watches inside a registered region, index watches in 1 MiB buckets with ranges over 16 MiB kept in a separate list, and detach dead or unrearmable ranges so they stop poisoning coalesced harvest spans.
+- Promote an unwatched dirty gap seen twice to hot and drop its WP so actively written CPU buffers stop faulting. Add `HarvestStats` (spans, fallbacks, dead ranges, dirty runs) and `isWatchIntact`.
+
+### D3D12 imports / images / bindless
+
+- Coalesce partially overlapping `vk_imports` into a bounded union import and retire subsumed imports behind queue marks, reclaiming completed retirements before new backing allocations.
+- Suballocate optimal images up to 4 MiB from priority-aware 4/8 MiB slabs, segregate textures at or below 64 KiB into their own slab bucket, and free a slab when its last image goes away.
+- Index bindless resource slots by guest VA (bucketed multimap plus a separate large-span set) for O(log N + hits) invalidation, keep stale slots refreshable instead of permanently poisoning them, and track retired import ranges in a ring for incremental revalidation.
+- Restrict zero-copy `VK_EXT_image_drm_format_modifier` images to dma-buf backing (never render targets or GPU-written images), and handle depth/colour aliases at one VA, image range retirement and view usages correctly.
+
+### CB/DB aliasing and lifetime
+
+- Prefer the RTV/DSV's snapshotted `ResourceDesc` over `dev.textures[va]` for placed transient targets that alias one VA with different formats, dimensions, layers or MSAA counts; force the PSO sample count to agree with the bound attachments and fix 3D clears to use base array layer 0 with one layer.
+- Replace images that are too small, incompatible as colour/depth aliases or missing the requested usage, coalesce `mappingChanged` notifications, and unwatch pages before a remap so they cannot poison later harvests.
+- Defer guest `XMemFree` of retired command-allocator blocks until queue marks pass, preventing userptr PTE invalidation while GPU work still references the memory.
+- Skip arming `uffd_wp` on RADV amdgpu userptr ranges (such as default shader-visible heaps), where `PAGEMAP_SCAN` would synchronously wait on in-flight GPU work, and use the shadow memcmp check instead.
+
+### CPU detiling
+
+- Add a multi-threaded CPU block-slab detiler (`cpu_detile.cpp`, `CpuDetilePool`) bit-exact with `detile.comp` for 256 B/4 KiB/64 KiB swizzles and 1/2/4/8/16 bytes per element, with XOR LUTs, AVX2 zero-scan/copy fast paths and dynamic chunking. Small batches run inline.
+- Wire it into `VkImageCache::prepareBatch` behind `AME_CPU_DETILE` (on by default, `0`/`off` disables). On the CPU path both tiled and linear subresources are copied from host RAM into pooled staging buffers (128 MiB free pool, 256 MiB in-flight backpressure) and uploaded in waves, avoiding per-copy `vk.resolve()` BO imports. The path is used only when no copies were already written.
+
+### Shaders
+
+- Give pure SGPR-spill VGPRs (only constant-lane `v_writelane_b32`/`v_readlane_b32`) per-`(vgpr, lane)` Function variables, and mixed VGPRs `{val, valid}` lane shadows invalidated by regular writes, so waves demoted to 32 lanes, partial waves and broadcasts cannot corrupt spills.
+- Clamp dynamic `OpGroupNonUniformBroadcast` lanes to 32 when a wave64 shader runs on 32-wide subgroups, and include the translated stages in the shader cache key.
+- Gate the `subgroup64` feature per graphics stage using the device's subgroup-size stage mask.
+
+### Runtime
+
+- Convert `nt::MemorySpace` to a `shared_mutex`, add bounded `queryCommittedDataSpan`, and use it for `xmemRangeMappingState`/`xmemMappedSpan` so large reservations no longer trigger full VAD scans.
+
+### Overlay / docs
+
+- Show `AME (ver. ...)` and `Master GPU` in the debug HUD.
+- Add `docs/hybrid-gpu.md`, a design proposal for a Master dGPU plus optional UMA Slave iGPU offload (`udmabuf`/`SYNC_FD` transport, workload matrix, benchmark gates), and link it from the architecture and handoff docs.
+
+### Tests
+
+- Add `cpu_detile` parity coverage across swizzle modes and element sizes.
+- Extend the write tracker (pre-registered VMAs, bridged spans, dead-watch detach, bucket index), `test_shader` (lane spills, subgroup64 gating) and `test_vk_address_table`/`test_vk_memory_residency` (import coalescing, slab packing and reuse).
+- Extend the XG detile tests with split `prepareBatch` on both the GPU and CPU paths and target aliasing (depth/colour replacement, usage checks, retired image ranges).
+
 ## 11/29/2026-C
 
 ### GPU synchronization / memory waits

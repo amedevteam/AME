@@ -568,61 +568,72 @@ namespace ame::xbox::d3d12
         {
             constexpr uint64_t kPage = 64 * 1024;
             constexpr uint64_t kMaxRootXmemScan = 64ull << 20;
+            constexpr uint64_t kRootBoundaryMargin = 16ull << 20;
             const bool cbv = isRootCbv(roots, program, b);
             const uint64_t limit = cbv ? kPage : static_cast<uint64_t>(vk.maxStorageBufferRange());
-            std::array<uint64_t, 6> candidates{};
-            size_t n_cand = 0;
-            auto add_candidate = [&](uint64_t r) {
-                if (r == 0u)
+            auto try_resolve = [&](uint64_t range) -> bool {
+                if (range == 0u)
                 {
-                    return;
+                    return false;
                 }
-                r = std::min(r, limit);
-                for (size_t i = 0; i < n_cand; ++i)
-                {
-                    if (candidates[i] == r)
-                    {
-                        return;
-                    }
-                }
-                if (n_cand < candidates.size())
-                {
-                    candidates[n_cand++] = r;
-                }
-            };
-            if (const uint64_t buf_tail = dev.bufferTailAt(va); buf_tail != 0u)
-            {
-                add_candidate(buf_tail);
-            }
-            if (!cbv)
-            {
-                if (const uint64_t imp_tail = vk.importedTailAt(va); imp_tail != 0u)
-                {
-                    add_candidate(imp_tail);
-                }
-                if (const uint64_t xmem_span = xmemMappedSpan(va, std::min(limit, kMaxRootXmemScan)); xmem_span > kPage)
-                {
-                    add_candidate(xmem_span);
-                }
-            }
-            add_candidate(kPage);
-            add_candidate(kPage - (va % kPage));
-            add_candidate(4u);
-            for (size_t i = 0; i < n_cand; ++i)
-            {
-                const uint64_t range = candidates[i];
+                range = std::min(range, limit);
                 // Avoid probing 64 KiB across an unmapped XMem page boundary when the remaining mapped tail
                 // of the current 64 KiB page will be tried immediately next.
                 if (range == kPage && xmemRangeMappingState(va, range) == XmemMappingState::partial)
                 {
-                    continue;
+                    return false;
                 }
                 if (auto r = vk.resolve(va, range))
                 {
                     addr.address = r->address;
                     addr.range = range;
-                    break;
+                    return true;
                 }
+                return false;
+            };
+            bool resolved = false;
+            if (const uint64_t buf_tail = dev.bufferTailAt(va); buf_tail != 0u)
+            {
+                resolved = try_resolve(buf_tail);
+            }
+            if (!resolved && !cbv)
+            {
+                if (const uint64_t imp_tail = vk.importedTailAt(va); imp_tail != 0u)
+                {
+                    resolved = try_resolve(imp_tail);
+                }
+            }
+            if (!resolved && !cbv)
+            {
+                // Pre-import on a 64 MiB aligned grid cell so root SRVs/UAVs at different offsets inside the same
+                // XMem pool share one disjoint import instead of creating sliding overlapping 64 MiB windows.
+                const uint64_t fwd_cap = std::min(limit, kMaxRootXmemScan);
+                const uint64_t xmem_span = xmemMappedSpan(va, fwd_cap);
+                if (xmem_span > kPage)
+                {
+                    const uint64_t cell_base = va & ~(kMaxRootXmemScan - 1u);
+                    const uint64_t cell_end = cell_base + kMaxRootXmemScan;
+                    const bool near_end =
+                        cell_end > va && (cell_end - va) < kRootBoundaryMargin && va + xmem_span > cell_end;
+                    const uint64_t want_cell_size = near_end ? (kMaxRootXmemScan * 2u) : kMaxRootXmemScan;
+                    if (const uint64_t cell_span = xmemMappedSpan(cell_base, want_cell_size);
+                        cell_base + cell_span >= va + std::min(xmem_span, kPage))
+                    {
+                        if (vk.resolve(cell_base, cell_span))
+                        {
+                            const uint64_t range = std::min(cell_base + cell_span - va, limit);
+                            resolved = try_resolve(range);
+                        }
+                    }
+                    if (!resolved)
+                    {
+                        resolved = try_resolve(xmem_span);
+                    }
+                }
+            }
+            if (!resolved)
+            {
+                resolved = try_resolve(kPage) || try_resolve(kPage - (va % kPage)) || try_resolve(4u);
             }
         }
         if (addr.address == 0 || addr.address % vk.minStorageBufferAlignment() != 0)
@@ -679,13 +690,53 @@ namespace ame::xbox::d3d12
                 }
             }
         }
+        // Cluster strictly overlapping buffer ranges before resolving so placed/aliased buffers in the same heap
+        // produce one import instead of overlapping imports that immediately retire each other. Fall back per-buffer
+        // if a merged cluster fails to import.
+        std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first < b.first : a.second > b.second;
+        });
         std::vector<uint64_t> failed;
-        for (const auto& [va, size] : ranges)
+        constexpr uint64_t kMaxClusterBytes = 256ull << 20;
+        for (size_t i = 0; i < ranges.size();)
         {
-            if (!vk.resolve(va, size))
+            const uint64_t cluster_start = ranges[i].first;
+            uint64_t max_member = ranges[i].second;
+            uint64_t cluster_end =
+                ranges[i].second > UINT64_MAX - cluster_start ? UINT64_MAX : cluster_start + ranges[i].second;
+            size_t j = i + 1;
+            while (j < ranges.size() && ranges[j].first < cluster_end)
             {
-                failed.push_back(va);
+                const uint64_t cand_end =
+                    ranges[j].second > UINT64_MAX - ranges[j].first ? UINT64_MAX : ranges[j].first + ranges[j].second;
+                const uint64_t next_end = std::max(cluster_end, cand_end);
+                const uint64_t next_max = std::max(max_member, ranges[j].second);
+                if (next_end - cluster_start > std::max(kMaxClusterBytes, next_max))
+                {
+                    break;
+                }
+                cluster_end = next_end;
+                max_member = next_max;
+                ++j;
             }
+            if (j == i + 1)
+            {
+                if (!vk.resolve(ranges[i].first, ranges[i].second))
+                {
+                    failed.push_back(ranges[i].first);
+                }
+            }
+            else if (!vk.resolve(cluster_start, cluster_end - cluster_start))
+            {
+                for (size_t k = i; k < j; ++k)
+                {
+                    if (!vk.resolve(ranges[k].first, ranges[k].second))
+                    {
+                        failed.push_back(ranges[k].first);
+                    }
+                }
+            }
+            i = j;
         }
         for (const auto& [va, size] : heaps)
         {
@@ -907,11 +958,26 @@ namespace ame::xbox::d3d12
             recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
             VkImageCache::PrepareSplit split{};
-            const VkImageCache::PrepareSplit* split_ptr = nullptr;
+            split.allow_cpu_detile = !copies_written;
+            const VkImageCache::PrepareSplit* split_ptr = split.allow_cpu_detile ? &split : nullptr;
+
             if (allow_cut && split_queue && open_queries == 0)
             {
-                split.max_tasks_per_chunk = split_draws != 0 ? 512u : 1024u;
-                split.max_bytes_per_chunk = split_draws != 0 ? (32ull << 20) : (64ull << 20);
+                if (split.allow_cpu_detile)
+                {
+                    split.max_tasks_per_chunk = 4096u;
+                    split.max_bytes_per_chunk = 32ull << 20;
+                }
+                else if (split_draws != 0)
+                {
+                    split.max_tasks_per_chunk = 512u;
+                    split.max_bytes_per_chunk = 32ull << 20;
+                }
+                else
+                {
+                    split.max_tasks_per_chunk = 1024u;
+                    split.max_bytes_per_chunk = 64ull << 20;
+                }
                 split.split_cb = [this]() -> VkCommandBuffer {
                     ++piece_work;
                     return cut() ? cb : VK_NULL_HANDLE;

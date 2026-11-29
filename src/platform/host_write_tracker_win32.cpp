@@ -153,6 +153,18 @@ namespace ame::platform::write_tracker_os
         return WriteTracking::write_watch;
     }
 
+    bool registerRegion(uint64_t, uint64_t) noexcept
+    {
+        return false;
+    }
+
+    void unprotect(uint64_t, uint64_t) noexcept {}
+
+    bool checkWpAsync(uint64_t, uint64_t) noexcept
+    {
+        return false;
+    }
+
     WriteTracking arm(uint64_t addr, uint64_t size) noexcept
     {
         if (writeWatched(addr, size))
@@ -176,8 +188,12 @@ namespace ame::platform::write_tracker_os
     }
 
     bool collect(uint64_t addr, uint64_t size, WriteTracking mode, bool reset, std::vector<WriteRange>& runs,
-                 bool /*rearm_on_fail*/) noexcept
+                 bool /*rearm_on_fail*/, bool* rearmed) noexcept
     {
+        if (rearmed)
+        {
+            *rearmed = true;
+        }
         auto add = [&runs](uint64_t page) {
             if (!runs.empty() && runs.back().addr + runs.back().size == page)
             {

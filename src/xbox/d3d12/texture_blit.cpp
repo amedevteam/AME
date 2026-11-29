@@ -390,6 +390,7 @@ namespace ame::xbox::d3d12
 
         const bool view_matches_image = src_view_fmt == src_img->desc.format && dst_view_fmt == dst_img->desc.format;
         const bool can_vk_blit = queue_has_graphics && color_pair && view_matches_image &&
+                                 !src_img->zero_copy && !dst_img->zero_copy &&
                                  (src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0 &&
                                  (dst_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
         const bool src_linear = (src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;

@@ -819,7 +819,7 @@ namespace ame::xbox::d3d12
             info.fps = p.last_fps;
             info.frame_ms = p.last_frame_ms;
             info.frame = p.frames;
-            info.gpu = dev.vk ? std::string_view(dev.vk->deviceName()) : std::string_view{};
+            info.master_gpu = dev.vk ? std::string_view(dev.vk->deviceName()) : std::string_view{};
             info.src_width = source ? source->width : 0;
             info.src_height = source ? source->height : 0;
             if (p.presenter)

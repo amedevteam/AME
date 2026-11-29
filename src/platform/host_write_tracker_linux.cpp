@@ -111,7 +111,16 @@ namespace ame::platform::write_tracker_os
                 }
                 for (long i = 0; i < n; ++i)
                 {
-                    runs.push_back({regions[i].start, regions[i].end - regions[i].start});
+                    const uint64_t r_start = regions[i].start;
+                    const uint64_t r_size = regions[i].end - regions[i].start;
+                    if (!runs.empty() && runs.back().addr + runs.back().size == r_start)
+                    {
+                        runs.back().size += r_size;
+                    }
+                    else
+                    {
+                        runs.push_back({r_start, r_size});
+                    }
                 }
                 if (a.walk_end <= at)
                 {
@@ -156,19 +165,128 @@ namespace ame::platform::write_tracker_os
         bool uffdArm(uint64_t addr, uint64_t size)
         {
             const int fd = state().uffd;
+            uffdio_writeprotect wp{};
+            wp.range = {addr, size};
+            wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
+            // Fast path: the VMA already carries VM_UFFD_WP (e.g. pre-registered via registerRegion). Taking
+            // UFFDIO_WRITEPROTECT directly avoids UFFDIO_REGISTER's exclusive mmap_write_lock and VMA splits.
+            if (::ioctl(fd, UFFDIO_WRITEPROTECT, &wp) == 0)
+            {
+                return true;
+            }
             uffdio_register reg{};
-            reg.range = {addr, size};
+            reg.range = wp.range;
             reg.mode = UFFDIO_REGISTER_MODE_WP;
             if (::ioctl(fd, UFFDIO_REGISTER, &reg) < 0)
             {
                 return false;
             }
-            uffdio_writeprotect wp{};
-            wp.range = reg.range;
-            wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
             return ::ioctl(fd, UFFDIO_WRITEPROTECT, &wp) == 0;
         }
     } // namespace
+
+    bool registerRegion(uint64_t addr, uint64_t size) noexcept
+    {
+        const LinuxState& st = state();
+        if (st.mode != WriteTracking::uffd_wp || st.uffd < 0 || size == 0 || addr > UINT64_MAX - size)
+        {
+            return false;
+        }
+        const uint64_t raw_end = addr + size;
+        if (raw_end > UINT64_MAX - (kPage - 1))
+        {
+            return false;
+        }
+        const uint64_t begin = addr & ~(kPage - 1);
+        const uint64_t end = (raw_end + kPage - 1) & ~(kPage - 1);
+        if (end <= begin)
+        {
+            return false;
+        }
+        uffdio_register reg{};
+        reg.range = {begin, end - begin};
+        reg.mode = UFFDIO_REGISTER_MODE_WP;
+        for (;;)
+        {
+            if (::ioctl(st.uffd, UFFDIO_REGISTER, &reg) == 0)
+            {
+                return true;
+            }
+            if (errno != EINTR)
+            {
+                return false;
+            }
+        }
+    }
+
+    void unprotect(uint64_t addr, uint64_t size) noexcept
+    {
+        const LinuxState& st = state();
+        if (st.mode != WriteTracking::uffd_wp || st.uffd < 0 || size == 0 || addr > UINT64_MAX - size)
+        {
+            return;
+        }
+        const uint64_t raw_end = addr + size;
+        if (raw_end > UINT64_MAX - (kPage - 1))
+        {
+            return;
+        }
+        const uint64_t begin = addr & ~(kPage - 1);
+        const uint64_t end = (raw_end + kPage - 1) & ~(kPage - 1);
+        if (end <= begin)
+        {
+            return;
+        }
+        uffdio_writeprotect wp{};
+        wp.range = {begin, end - begin};
+        wp.mode = 0;
+        for (;;)
+        {
+            if (::ioctl(st.uffd, UFFDIO_WRITEPROTECT, &wp) == 0 || errno != EINTR)
+            {
+                return;
+            }
+        }
+    }
+
+    bool checkWpAsync(uint64_t addr, uint64_t size) noexcept
+    {
+        const LinuxState& st = state();
+        if (st.mode != WriteTracking::uffd_wp || st.pagemap < 0 || size == 0 || addr > UINT64_MAX - size)
+        {
+            return false;
+        }
+        std::array<page_region, 64> regions{};
+        uint64_t at = addr;
+        const uint64_t end = addr + size;
+        while (at < end)
+        {
+            pm_scan_arg a{};
+            a.size = sizeof(a);
+            a.flags = PM_SCAN_CHECK_WPASYNC;
+            a.start = at;
+            a.end = end;
+            a.vec = reinterpret_cast<uint64_t>(regions.data());
+            a.vec_len = regions.size();
+            a.category_mask = PAGE_IS_WRITTEN;
+            a.return_mask = PAGE_IS_WRITTEN;
+            const long n = ::ioctl(st.pagemap, PAGEMAP_SCAN, &a);
+            if (n < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                return false;
+            }
+            if (a.walk_end <= at)
+            {
+                break;
+            }
+            at = a.walk_end;
+        }
+        return true;
+    }
 
     WriteTracking init() noexcept
     {
@@ -214,24 +332,71 @@ namespace ame::platform::write_tracker_os
     void disarm(uint64_t, uint64_t, WriteTracking) noexcept {}
 
     bool collect(uint64_t addr, uint64_t size, WriteTracking mode, bool reset, std::vector<WriteRange>& runs,
-                 bool rearm_on_fail) noexcept
+                 bool rearm_on_fail, bool* rearmed) noexcept
     {
+        if (rearmed)
+        {
+            *rearmed = true;
+        }
         if (mode == WriteTracking::soft_dirty)
         {
             return state().pagemap_scan ? scan(addr, size, PAGE_IS_SOFT_DIRTY, 0, runs)
                                         : readSoftDirty(addr, size, runs);
         }
-        // PM_SCAN_CHECK_WPASYNC fails on a range that is no longer registered (a new mapping replaced it).
-        const uint64_t flags = PM_SCAN_CHECK_WPASYNC | (reset ? PM_SCAN_WP_MATCHING : 0);
-        if (scan(addr, size, PAGE_IS_WRITTEN, flags, runs))
+        // Scan read-only with PM_SCAN_CHECK_WPASYNC first, then re-arm only the returned dirty runs with
+        // UFFDIO_WRITEPROTECT. Combining PM_SCAN_CHECK_WPASYNC | PM_SCAN_WP_MATCHING in a single ioctl would
+        // write-protect earlier dirty pages and then discard the output vector on -EPERM if a later VMA in the
+        // span lost VM_UFFD_WP, silently eating dirty bits before the failing VMA.
+        const size_t runs_before = runs.size();
+        if (!scan(addr, size, PAGE_IS_WRITTEN, PM_SCAN_CHECK_WPASYNC, runs))
         {
-            return true;
+            runs.resize(runs_before);
+            if (rearm_on_fail)
+            {
+                const bool ok = uffdArm(addr, size);
+                if (rearmed)
+                {
+                    *rearmed = ok;
+                }
+            }
+            else if (rearmed)
+            {
+                *rearmed = false;
+            }
+            return false;
         }
-        if (rearm_on_fail)
+        if (reset)
         {
-            (void)uffdArm(addr, size);
+            const int fd = state().uffd;
+            for (size_t i = runs_before; i < runs.size(); ++i)
+            {
+                uffdio_writeprotect wp{};
+                wp.range = {runs[i].addr, runs[i].size};
+                wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
+                int rc = 0;
+                do
+                {
+                    rc = ::ioctl(fd, UFFDIO_WRITEPROTECT, &wp);
+                } while (rc < 0 && errno == EINTR);
+                if (rc < 0)
+                {
+                    if (rearm_on_fail)
+                    {
+                        const bool ok = uffdArm(addr, size);
+                        if (rearmed)
+                        {
+                            *rearmed = ok;
+                        }
+                    }
+                    else if (rearmed)
+                    {
+                        *rearmed = false;
+                    }
+                    return false;
+                }
+            }
         }
-        return false;
+        return true;
     }
 
     void clearEpoch() noexcept

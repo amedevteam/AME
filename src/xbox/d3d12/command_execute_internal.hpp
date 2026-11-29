@@ -186,6 +186,7 @@ namespace ame::xbox::d3d12
         VkFormat format{VK_FORMAT_UNDEFINED};
         uint32_t width{0};
         uint32_t height{0};
+        uint32_t slices{1};
         bool operator==(const Attachment& o) const noexcept { return view == o.view; }
     };
 
@@ -240,6 +241,8 @@ namespace ame::xbox::d3d12
         bool rendering{false};
         std::vector<Attachment> colors{};
         Attachment depth{};
+        uint32_t render_width{0};
+        uint32_t render_height{0};
 
         // Images to make ready before the next draw/dispatch (collected while descriptors are written).
         std::vector<std::pair<VkGuestImage*, bool>> pending{};

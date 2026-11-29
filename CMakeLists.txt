@@ -232,6 +232,7 @@ add_library(ame_xbox STATIC
     src/xbox/d3d12/translation_cache.cpp
     src/xbox/d3d12/present.cpp
     src/xbox/d3d12/aftermath.cpp
+    src/xbox/d3d12/cpu_detile.cpp
     src/xbox/d3d12/renderdoc.cpp
     src/xbox/d3d12/vk_backend.cpp
     src/xbox/d3d12/vk_images.cpp
@@ -445,6 +446,13 @@ if(AME_BUILD_TESTS)
     endif()
     add_test(NAME write_tracker_off COMMAND test_write_tracker)
     set_tests_properties(write_tracker_off PROPERTIES ENVIRONMENT AME_WRITE_TRACKER=off)
+
+    # Multi-threaded CPU block-slab detiler: bit-exact parity with detile.comp across 256B/4KB/64KB swizzle modes.
+    add_executable(test_cpu_detile tests/test_cpu_detile.cpp src/xbox/d3d12/cpu_detile.cpp)
+    target_include_directories(test_cpu_detile PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_cpu_detile PRIVATE Threads::Threads)
+    ame_configure_warnings(test_cpu_detile)
+    add_test(NAME cpu_detile COMMAND test_cpu_detile)
 
     # XMA2 decoder: codebooks, transforms, crafted bitstreams, fuzzing and the reference vectors.
     add_executable(test_xma2 tests/test_xma2.cpp)

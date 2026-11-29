@@ -631,7 +631,6 @@ namespace ame::xbox::d3d12
                                     }
                                 }
                             }
-                            const auto waited_for = now - h.since;
                             const auto stalled_for = now - std::max(h.since, progress_at);
                             if (!pass)
                             {
@@ -640,7 +639,7 @@ namespace ame::xbox::d3d12
                                     timedOutLocked(h, now);
                                     pass = true;
                                 }
-                                else if (!cfg.release_on_timeout && !h.dumped && waited_for > cfg.duration)
+                                else if (!cfg.release_on_timeout && !h.dumped && stalled_for > cfg.duration)
                                 {
                                     h.dumped = true;
                                     need_graph_dump = true;

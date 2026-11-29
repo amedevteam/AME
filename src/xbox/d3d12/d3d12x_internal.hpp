@@ -361,9 +361,23 @@ namespace ame::xbox::d3d12
         uint64_t imported_backend_generation{~uint64_t{0}};
         // The shape of the image at `va` for a view: the texture resource there, else what the T# implies.
         VkImageDesc imageDescAt(uint64_t va, const TextureDescriptor* t);
+        // Single-lock bindless texture lookup: resolves VkImageDesc, known-resource bit, and ALLOW_UNORDERED_ACCESS.
+        VkImageDesc lookupTextureForBindless(uint64_t va, const TextureDescriptor& t, bool& known_out,
+                                             bool& allow_uav_out);
         // Builds a VkImageDesc directly from an explicit ResourceDesc without mutating `textures`.
         VkImageDesc imageDescFromResource(uint64_t va, const ResourceDesc& r, const TextureDescriptor* t,
                                           bool use_cached_layout_only = true);
+        // Guest-thread deferred XMemFree queue: prevents munmap/userptr PTE invalidation while GPU submissions are
+        // still executing against freed resources, heaps, descriptor heaps, or command-allocator upload blocks.
+        struct DeferredGuestFree
+        {
+            std::vector<uint64_t> marks{};
+            void* ptr{nullptr};
+            uint64_t attrs{0};
+        };
+        std::mutex deferred_free_mutex{};
+        std::vector<DeferredGuestFree> deferred_guest_frees{};
+        void drainDeferredGuestFrees(bool force = false) noexcept;
         // True when `va` is a registered live texture resource (CreatePlacedResource / CreateCommittedResource).
         bool isKnownTexture(uint64_t va);
         // True when [va, va + size) lies inside GPU-visible guest memory (XMem, live buffers, or descriptor heaps).
@@ -600,10 +614,18 @@ namespace ame::xbox::d3d12
             uint8_t* base{nullptr};
             uint64_t size{0};
         };
+        struct RetiredBlockSet
+        {
+            std::vector<uint64_t> marks{};
+            std::vector<Block> blocks{};
+        };
         std::mutex arena_mutex{};
         std::vector<Block> blocks{};
+        std::vector<Block> free_blocks{};
+        std::vector<RetiredBlockSet> retired_blocks{};
         size_t current{0};
         uint64_t used{0};
+        void reclaimRetiredBlocksLocked();
         void* allocate(uint64_t size, uint64_t alignment);
         void resetArena();
         ~CommandAllocatorObj();

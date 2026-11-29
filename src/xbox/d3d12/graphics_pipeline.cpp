@@ -236,12 +236,29 @@ namespace ame::xbox::d3d12
             return b.bytecode != 0 && b.length != 0;
         }
 
+        VkShaderStageFlagBits vkStageFor(shader::HwStage stage) noexcept
+        {
+            switch (stage)
+            {
+            case shader::HwStage::vs:
+            case shader::HwStage::es: return VK_SHADER_STAGE_VERTEX_BIT;
+            case shader::HwStage::ps: return VK_SHADER_STAGE_FRAGMENT_BIT;
+            case shader::HwStage::ms: return VK_SHADER_STAGE_MESH_BIT_EXT;
+            case shader::HwStage::gs: return VK_SHADER_STAGE_GEOMETRY_BIT;
+            default: return static_cast<VkShaderStageFlagBits>(0);
+            }
+        }
+
         std::shared_ptr<const TranslatedStage> translate(Device& dev, const ShaderBytecode& code,
                                                           std::initializer_list<shader::HwStage> stages,
                                                           const shader::GraphicsCompileOptions& options)
         {
             const auto* bytes = reinterpret_cast<const uint8_t*>(code.bytecode);
             uint64_t key = fnv1a(bytes, code.length);
+            for (shader::HwStage want : stages)
+            {
+                key = fnv1a(&want, sizeof(want), key);
+            }
             key = fnv1a(&options.render_target_types, sizeof(options.render_target_types), key);
             key = fnv1a(&options.vertex_id_includes_base, sizeof(options.vertex_id_includes_base), key);
             key = fnv1a(&options.render_target_alpha_only, sizeof(options.render_target_alpha_only), key);
@@ -276,6 +293,9 @@ namespace ame::xbox::d3d12
             {
                 shader::GraphicsCompileOptions stage_options = options;
                 stage_options.features = dev.vk->shaderFeatures();
+                const VkShaderStageFlags vk_stage = vkStageFor(program->stage);
+                stage_options.features.subgroup64 =
+                    stage_options.features.subgroup64 && ((dev.vk->subgroupSizeStages() & vk_stage) != 0);
                 const std::span<const uint8_t> bytecode(bytes, code.length);
                 // The program is the first of `stages` the bytecode has, and the options hold the features.
                 static_assert(std::has_unique_object_representations_v<shader::GraphicsCompileOptions>);
@@ -722,12 +742,22 @@ namespace ame::xbox::d3d12
             {
                 si.pNext = &sg;
             }
-            else
+            else if (sh->iface.subgroup_size > 32u || !vk.supportsSubgroupSize(sh->iface.subgroup_size))
             {
                 static std::atomic<bool> logged{false};
                 logOnce(logged, "graphics PSO: wave%u subgroups cannot be pinned for this stage; cross-lane ops may "
                                  "be wrong",
                          sh->iface.subgroup_size);
+            }
+            else
+            {
+                static std::atomic<bool> logged_unpinned{false};
+                if (!logged_unpinned.exchange(true))
+                {
+                    AME_LOG_DEBUG("d3d12_xs",
+                                  "graphics PSO: stage 0x%X cannot pin subgroup size; compiled for wave%u",
+                                  static_cast<uint32_t>(stage), sh->iface.subgroup_size);
+                }
             }
             if (stage == VK_SHADER_STAGE_MESH_BIT_EXT)
             {

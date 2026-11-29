@@ -120,7 +120,7 @@ namespace ame::xbox::d3d12
         double fps{0.0};
         double frame_ms{0.0};
         uint64_t frame{0};
-        std::string_view gpu{};
+        std::string_view master_gpu{};
         uint32_t src_width{0};
         uint32_t src_height{0};
         uint32_t out_width{0};

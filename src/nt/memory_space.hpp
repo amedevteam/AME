@@ -5,8 +5,8 @@
 
 #include <cstdint>
 #include <map>
-#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <vector>
 
 namespace ame::nt
@@ -28,6 +28,9 @@ namespace ame::nt
         Ntstatus free(uint64_t& base_address, uint64_t& region_size, uint32_t free_type);
         Ntstatus protect(uint64_t& base_address, uint64_t& region_size, uint32_t new_protect, uint32_t& old_protect);
         Ntstatus query(uint64_t address, MemoryBasicInformation& out_info) const;
+        // Contiguous committed, non-NOACCESS, non-MEM_IMAGE bytes starting at `address`, clamped to `max_bytes`.
+        // Bounded to [address, address + max_bytes) so large reservations never trigger full-VAD scans.
+        uint64_t queryCommittedDataSpan(uint64_t address, uint64_t max_bytes) const noexcept;
 
         // Maps [offset, offset + size) of a host shared-memory object as a MEM_MAPPED/MEM_IMAGE view.
         // `commit` selects whether the view starts committed (SEC_COMMIT) or reserved (SEC_RESERVE);
@@ -50,6 +53,9 @@ namespace ame::nt
             uint32_t initial_protect{};
             uint32_t type{kMemPrivate};
             bool shared{false};
+            bool uniform{true};
+            uint32_t uniform_state{kMemReserve};
+            uint32_t uniform_protect{kPageNoAccess};
             std::vector<uint32_t> page_protects{};
             std::vector<uint32_t> page_states{};
         };
@@ -58,7 +64,7 @@ namespace ame::nt
         Ntstatus finishReservationLocked(void* mapped, uint64_t size, bool commit, uint32_t protect,
                                            uint64_t& base_address, uint64_t& region_size);
 
-        mutable std::mutex mutex_{};
+        mutable std::shared_mutex mutex_{};
         std::map<uint64_t, Vad> vads_{};
     };
 } // namespace ame::nt

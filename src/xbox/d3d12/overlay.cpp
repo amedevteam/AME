@@ -343,16 +343,16 @@ namespace ame::xbox::d3d12
         std::string out;
         char buf[256];
 
-        std::snprintf(buf, sizeof(buf), "ame %.*s (%.*s)\n", static_cast<int>(info.version.size()), info.version.data(),
+        std::snprintf(buf, sizeof(buf), "AME (ver. %.*s, %.*s)\n", static_cast<int>(info.version.size()), info.version.data(),
                       static_cast<int>(info.console.size()), info.console.data());
         out += buf;
 
         std::snprintf(buf, sizeof(buf), "FPS: %.1f (%.1f ms)\n", info.fps, info.frame_ms);
         out += buf;
 
-        if (!info.gpu.empty())
+        if (!info.master_gpu.empty())
         {
-            std::snprintf(buf, sizeof(buf), "GPU: %.*s\n", static_cast<int>(info.gpu.size()), info.gpu.data());
+            std::snprintf(buf, sizeof(buf), "Master GPU: %.*s\n", static_cast<int>(info.master_gpu.size()), info.master_gpu.data());
             out += buf;
         }
 

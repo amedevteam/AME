@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <mutex>
 
 namespace ame::nt
 {
@@ -36,7 +37,7 @@ namespace ame::nt
 
     MemorySpace::~MemorySpace()
     {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         for (const auto& [base, region] : vads_)
         {
             releaseHostLocked(region);
@@ -88,7 +89,7 @@ namespace ame::nt
             return kStatusInvalidParameter;
         }
 
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
 
         if (want_reserve || base_address == 0)
         {
@@ -142,6 +143,18 @@ namespace ame::nt
             it->second.page_states[first_page + i] = kMemCommit;
             it->second.page_protects[first_page + i] = protect;
         }
+        if (first_page == 0 && page_count == it->second.page_states.size())
+        {
+            it->second.uniform = true;
+            it->second.uniform_state = kMemCommit;
+            it->second.uniform_protect = protect;
+        }
+        else if (it->second.uniform &&
+                 (it->second.uniform_state != kMemCommit || it->second.uniform_protect != protect))
+        {
+            it->second.uniform = false;
+        }
+
         base_address = aligned_base;
         region_size = aligned_size;
         return kStatusSuccess;
@@ -156,13 +169,21 @@ namespace ame::nt
             return kStatusNoMemory;
         }
 
+        const uint32_t state = commit ? kMemCommit : kMemReserve;
+        const uint32_t page_prot = commit ? protect : kPageNoAccess;
+
         Vad entry{};
         entry.base = reinterpret_cast<uint64_t>(mapped);
         entry.size = size;
         entry.initial_protect = protect;
+        entry.uniform = true;
+        entry.uniform_state = state;
+        entry.uniform_protect = page_prot;
+
         const size_t num_pages = static_cast<size_t>(size / kPageSize);
-        entry.page_protects.assign(num_pages, commit ? protect : kPageNoAccess);
-        entry.page_states.assign(num_pages, commit ? kMemCommit : kMemReserve);
+        entry.page_protects.assign(num_pages, page_prot);
+        entry.page_states.assign(num_pages, state);
+
         base_address = entry.base;
         region_size = size;
         vads_[entry.base] = std::move(entry);
@@ -188,7 +209,7 @@ namespace ame::nt
 
         const uint64_t size = alignUp(region_size, kPageSize);
         const bool commit = (alloc_type & kMemCommit) != 0;
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         if (highest == 0)
         {
             void* mapped = platform::vmReserveAligned(static_cast<size_t>(size), static_cast<size_t>(alignment));
@@ -219,7 +240,7 @@ namespace ame::nt
 
     Ntstatus MemorySpace::free(uint64_t& base_address, uint64_t& region_size, uint32_t free_type)
     {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         const uint64_t aligned_base = alignDown(base_address, kPageSize);
         auto it = vads_.upper_bound(aligned_base);
         if (it == vads_.begin())
@@ -292,6 +313,9 @@ namespace ame::nt
                     piece.size = piece_end - piece_base;
                     piece.initial_protect = original.initial_protect;
                     piece.type = original.type;
+                    piece.uniform = original.uniform;
+                    piece.uniform_state = original.uniform_state;
+                    piece.uniform_protect = original.uniform_protect;
                     piece.page_protects.assign(original.page_protects.begin() + static_cast<ptrdiff_t>(first),
                                                original.page_protects.begin() + static_cast<ptrdiff_t>(first + count));
                     piece.page_states.assign(original.page_states.begin() + static_cast<ptrdiff_t>(first),
@@ -327,6 +351,17 @@ namespace ame::nt
                 it->second.page_states[first_page + i] = kMemReserve;
                 it->second.page_protects[first_page + i] = kPageNoAccess;
             }
+            if (first_page == 0 && page_count == it->second.page_states.size())
+            {
+                it->second.uniform = true;
+                it->second.uniform_state = kMemReserve;
+                it->second.uniform_protect = kPageNoAccess;
+            }
+            else if (it->second.uniform &&
+                     (it->second.uniform_state != kMemReserve || it->second.uniform_protect != kPageNoAccess))
+            {
+                it->second.uniform = false;
+            }
             base_address = aligned_base;
             region_size = size;
             return kStatusSuccess;
@@ -341,7 +376,7 @@ namespace ame::nt
         {
             return kStatusInvalidParameter;
         }
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         const uint64_t aligned_base = alignDown(base_address, kPageSize);
         const uint64_t aligned_size = alignUp(base_address + region_size, kPageSize) - aligned_base;
 
@@ -367,6 +402,14 @@ namespace ame::nt
         {
             it->second.page_protects[first_page + i] = new_protect;
         }
+        if (first_page == 0 && page_count == it->second.page_protects.size() && it->second.uniform)
+        {
+            it->second.uniform_protect = new_protect;
+        }
+        else if (it->second.uniform && it->second.uniform_protect != new_protect)
+        {
+            it->second.uniform = false;
+        }
         base_address = aligned_base;
         region_size = aligned_size;
         return kStatusSuccess;
@@ -374,33 +417,39 @@ namespace ame::nt
 
     Ntstatus MemorySpace::query(uint64_t address, MemoryBasicInformation& out_info) const
     {
-        std::lock_guard lock(mutex_);
+        std::shared_lock lock(mutex_);
         out_info = {};
         const uint64_t page = alignDown(address, kPageSize);
         auto it = vads_.upper_bound(page);
         if (it != vads_.begin())
         {
             --it;
-            if (page >= it->second.base && page < it->second.base + it->second.size)
+            const Vad& vad = it->second;
+            if (page >= vad.base && page < vad.base + vad.size)
             {
-                const size_t start_idx = static_cast<size_t>((page - it->second.base) / kPageSize);
-                const uint32_t prot = it->second.page_protects[start_idx];
-                const uint32_t state = it->second.page_states[start_idx];
-                size_t end_idx = start_idx + 1;
-                while (end_idx < it->second.page_protects.size() &&
-                       it->second.page_protects[end_idx] == prot &&
-                       it->second.page_states[end_idx] == state)
+                const size_t start_idx = static_cast<size_t>((page - vad.base) / kPageSize);
+                const uint32_t prot = vad.page_protects[start_idx];
+                const uint32_t state = vad.page_states[start_idx];
+
+                size_t end_idx = vad.page_protects.size();
+                if (!vad.uniform)
                 {
-                    ++end_idx;
+                    end_idx = start_idx + 1;
+                    while (end_idx < vad.page_protects.size() &&
+                           vad.page_protects[end_idx] == prot &&
+                           vad.page_states[end_idx] == state)
+                    {
+                        ++end_idx;
+                    }
                 }
 
                 out_info.base_address = page;
-                out_info.allocation_base = it->second.base;
-                out_info.allocation_protect = it->second.initial_protect;
+                out_info.allocation_base = vad.base;
+                out_info.allocation_protect = vad.initial_protect;
                 out_info.region_size = static_cast<uint64_t>(end_idx - start_idx) * kPageSize;
                 out_info.state = state;
                 out_info.protect = prot;
-                out_info.type = it->second.type;
+                out_info.type = vad.type;
                 return kStatusSuccess;
             }
         }
@@ -408,6 +457,55 @@ namespace ame::nt
         out_info.state = kMemFree;
         out_info.protect = kPageNoAccess;
         return kStatusSuccess;
+    }
+
+    uint64_t MemorySpace::queryCommittedDataSpan(uint64_t address, uint64_t max_bytes) const noexcept
+    {
+        if (max_bytes == 0)
+        {
+            return 0;
+        }
+
+        std::shared_lock lock(mutex_);
+        const uint64_t page = alignDown(address, kPageSize);
+        auto it = vads_.upper_bound(page);
+        if (it == vads_.begin())
+        {
+            return 0;
+        }
+        --it;
+
+        const Vad& vad = it->second;
+        if (vad.type == kMemImage || address < vad.base || address >= vad.base + vad.size)
+        {
+            return 0;
+        }
+
+        const uint64_t avail = std::min(max_bytes, vad.base + vad.size - address);
+        if (vad.uniform)
+        {
+            const bool accessible = (vad.uniform_state == kMemCommit) && ((vad.uniform_protect & 0xFFu) != kPageNoAccess);
+            return accessible ? avail : 0u;
+        }
+
+        const size_t start_idx = static_cast<size_t>((page - vad.base) / kPageSize);
+        const uint64_t end_addr = address + avail;
+        const size_t limit_idx = std::min(vad.page_states.size(),
+                                          static_cast<size_t>((alignUp(end_addr, kPageSize) - vad.base) / kPageSize));
+
+        size_t idx = start_idx;
+        while (idx < limit_idx && vad.page_states[idx] == kMemCommit &&
+               (vad.page_protects[idx] & 0xFFu) != kPageNoAccess)
+        {
+            ++idx;
+        }
+        if (idx == start_idx)
+        {
+            return 0;
+        }
+
+        const uint64_t committed_end = vad.base + static_cast<uint64_t>(idx) * kPageSize;
+        return std::min(avail, committed_end - address);
     }
 
     Ntstatus MemorySpace::mapShared(platform::VmSectionHandle section, uint64_t offset, uint64_t& base_address,
@@ -432,7 +530,7 @@ namespace ame::nt
             platform::vmRelease(hint, static_cast<size_t>(aligned_size));
         }
 
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         const auto host_prot = commit ? ntToHostProt(protect) : platform::VmProt::none;
         void* mapped = platform::vmMapView(section, offset, static_cast<size_t>(aligned_size), hint,
                                              exact ? platform::VmPlacement::exact : platform::VmPlacement::anywhere,
@@ -442,15 +540,23 @@ namespace ame::nt
             return exact ? kStatusConflictingAddresses : kStatusNoMemory;
         }
 
+        const uint32_t state = commit ? kMemCommit : kMemReserve;
+        const uint32_t page_prot = commit ? protect : kPageNoAccess;
+
         Vad entry{};
         entry.base = reinterpret_cast<uint64_t>(mapped);
         entry.size = aligned_size;
         entry.initial_protect = protect;
         entry.type = mem_type;
         entry.shared = true;
+        entry.uniform = true;
+        entry.uniform_state = state;
+        entry.uniform_protect = page_prot;
+
         const size_t num_pages = static_cast<size_t>(aligned_size / kPageSize);
-        entry.page_protects.assign(num_pages, commit ? protect : kPageNoAccess);
-        entry.page_states.assign(num_pages, commit ? kMemCommit : kMemReserve);
+        entry.page_protects.assign(num_pages, page_prot);
+        entry.page_states.assign(num_pages, state);
+
         base_address = entry.base;
         vads_[entry.base] = std::move(entry);
         mem_stats::add(mem_stats::Category::guest_views, static_cast<int64_t>(aligned_size));
@@ -459,7 +565,7 @@ namespace ame::nt
 
     Ntstatus MemorySpace::unmapView(uint64_t address, uint64_t& out_base, uint64_t& out_size)
     {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         auto it = vads_.upper_bound(address);
         if (it == vads_.begin())
         {
@@ -481,7 +587,7 @@ namespace ame::nt
 
     bool MemorySpace::setRegionType(uint64_t base, uint32_t mem_type)
     {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         auto it = vads_.find(base);
         if (it == vads_.end())
         {

@@ -51,7 +51,14 @@ namespace ame::xbox::d3d12
         constexpr VkDeviceSize kStagingPoolBytes = 64ull << 20;     // free staging kept for reuse
         constexpr VkDeviceSize kStagingGranule = 256ull << 10;      // 256 KiB staging allocation granule
         constexpr VkDeviceSize kBatchScratchTarget = 32ull << 20;   // bounded scratch buffer reused across waves
+        constexpr VkDeviceSize kCpuStagingPoolBytes = 128ull << 20; // free host staging kept for reuse
+        constexpr VkDeviceSize kCpuStagingInFlightCap = 256ull << 20; // backpressure cap across pipelined chunks
         constexpr VkDeviceSize kMaxSingleImageBytes = 2ull << 30;   // console texture ceiling (R1)
+        constexpr VkDeviceSize kSlabMaxImageBytes = 4ull << 20;     // suballocate optimal images up to 4 MiB
+        constexpr VkDeviceSize kSlabSmallCutoff = 64ull << 10;      // segregate tiny static textures from streamed BCn
+        constexpr VkDeviceSize kSlabMinBytes = 4ull << 20;          // slab growth: 4 -> 8 MiB (bounds slab pinning)
+        constexpr VkDeviceSize kSlabMidBytes = 8ull << 20;
+        constexpr VkDeviceSize kSlabMaxBytes = 8ull << 20;
         constexpr uint64_t kResidencyUpdateFrames = 30;
         constexpr uint64_t kColdImageFrames = 60;
 
@@ -75,6 +82,20 @@ namespace ame::xbox::d3d12
             }
             const VkDeviceSize headroom = std::min<VkDeviceSize>(256ull << 20, b.device_budget / 8);
             return b.device_usage + extra + headroom > b.device_budget;
+        }
+
+        bool shouldOverflowSampled(const VkBackend& vk, VkDeviceSize extra)
+        {
+            const VkMemoryBudget b = vk.queryMemoryBudget(false);
+            if (b.device_size == 0)
+            {
+                return false; // software renderer without a device-local heap
+            }
+            if (b.device_budget == 0)
+            {
+                return true; // explicit 0 budget cap
+            }
+            return b.device_usage + extra > b.device_budget;
         }
 
         constexpr uint64_t alignUp(uint64_t v, uint64_t a) noexcept
@@ -113,6 +134,36 @@ namespace ame::xbox::d3d12
         }
     } // namespace
 
+    struct VkImageSlab
+    {
+        VkDeviceMemory memory{VK_NULL_HANDLE};
+        VkDeviceSize size{0};
+        uint32_t memory_type{0};
+        bool device_local{false};
+        bool small_bucket{false};
+        float priority{memory_priority::kSampled};
+        uint32_t live_count{0};
+        std::vector<std::pair<VkDeviceSize, VkDeviceSize>> free_ranges{};
+    };
+
+    size_t VkImageCache::ExtImageFmtKeyHash::operator()(const ExtImageFmtKey& k) const noexcept
+    {
+        uint64_t h = static_cast<uint64_t>(k.format) * 0x9E3779B97F4A7C15ull;
+        h ^= k.mod + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        h ^= static_cast<uint64_t>(k.handle_type) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        h ^= (static_cast<uint64_t>(k.usage) | (static_cast<uint64_t>(k.flags) << 32)) + 0x9E3779B97F4A7C15ull +
+             (h << 6) + (h >> 2);
+        return static_cast<size_t>(h);
+    }
+
+    size_t VkImageCache::OptImageFmtKeyHash::operator()(const OptImageFmtKey& k) const noexcept
+    {
+        uint64_t h = (static_cast<uint64_t>(k.format) | (static_cast<uint64_t>(k.type) << 32)) * 0x9E3779B97F4A7C15ull;
+        h ^= (static_cast<uint64_t>(k.usage) | (static_cast<uint64_t>(k.flags) << 32)) + 0x9E3779B97F4A7C15ull +
+             (h << 6) + (h >> 2);
+        return static_cast<size_t>(h);
+    }
+
     bool VkGuestImage::ViewKey::operator<(const ViewKey& o) const noexcept
     {
         auto tie = [](const ViewKey& k) {
@@ -128,6 +179,14 @@ namespace ame::xbox::d3d12
         vkGetPhysicalDeviceProperties(vk_.physicalDevice(), &props);
         max_sampler_anisotropy_ = std::max(1.0f, props.limits.maxSamplerAnisotropy);
         max_sampler_lod_bias_ = std::max(0.0f, props.limits.maxSamplerLodBias);
+        const VkPhysicalDeviceMemoryProperties& mp = vk_.memoryProperties();
+        for (uint32_t i = 0; i < mp.memoryTypeCount && i < 32u; ++i)
+        {
+            if ((mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0)
+            {
+                device_local_type_mask_ |= (uint32_t{1} << i);
+            }
+        }
         const char* zc_env = std::getenv("AME_ZERO_COPY_IMAGES");
         const bool zc_off = zc_env && (zc_env[0] == '0' || std::strcmp(zc_env, "off") == 0);
         zero_copy_enabled_ = !zc_off && vk_.isIntegratedGpu() && vk_.isRadv() && vk_.imageDrmFormatModifier();
@@ -136,6 +195,11 @@ namespace ame::xbox::d3d12
             AME_LOG_INFO("d3d12_xs",
                          "zero-copy UMA images enabled (VK_EXT_image_drm_format_modifier: LINEAR, 64KB_S, 64KB_D)");
         }
+
+        const char* cpu_detile_env = std::getenv("AME_CPU_DETILE");
+        const bool cpu_detile_off =
+            cpu_detile_env && (cpu_detile_env[0] == '0' || std::strcmp(cpu_detile_env, "off") == 0);
+        cpu_detile_enabled_ = !cpu_detile_off;
     }
 
     VkImageCache::~VkImageCache()
@@ -151,6 +215,16 @@ namespace ame::xbox::d3d12
                 destroy(*img);
             }
         }
+        for (auto& slab : slabs_)
+        {
+            if (slab && slab->memory != VK_NULL_HANDLE)
+            {
+                vkFreeMemory(vk_.device(), slab->memory, nullptr);
+                mem_stats::sub(mem_stats::Category::vk_images, static_cast<int64_t>(slab->size));
+                slab->memory = VK_NULL_HANDLE;
+            }
+        }
+        slabs_.clear();
         for (auto& [key, s] : samplers_)
         {
             vkDestroySampler(vk_.device(), s, nullptr);
@@ -158,6 +232,10 @@ namespace ame::xbox::d3d12
         for (const StagingBuffer& s : staging_free_)
         {
             destroyStaging(s);
+        }
+        for (const CpuStagingBuffer& s : cpu_staging_free_)
+        {
+            destroyCpuStaging(s);
         }
         if (detile_shader_ != VK_NULL_HANDLE)
         {
@@ -329,6 +407,342 @@ namespace ame::xbox::d3d12
         }
     }
 
+    std::optional<VkImageCache::CpuStagingBuffer> VkImageCache::acquireCpuStaging(VkDeviceSize size, bool wait_if_busy)
+    {
+        const VkDeviceSize want_size = alignUp(std::max<VkDeviceSize>(size, kStagingGranule), kStagingGranule);
+        {
+            std::unique_lock lock(cpu_staging_mutex_);
+            if (wait_if_busy)
+            {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                while (cpu_staging_in_flight_ > 0 && cpu_staging_in_flight_ + want_size > kCpuStagingInFlightCap &&
+                       !vk_.deviceLost())
+                {
+                    if (cpu_staging_cv_.wait_until(lock, deadline) == std::cv_status::timeout)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            auto best = cpu_staging_free_.end();
+            for (auto it = cpu_staging_free_.begin(); it != cpu_staging_free_.end(); ++it)
+            {
+                if (it->size >= want_size && (best == cpu_staging_free_.end() || it->size < best->size))
+                {
+                    best = it;
+                }
+            }
+            if (best != cpu_staging_free_.end())
+            {
+                const CpuStagingBuffer s = *best;
+                cpu_staging_free_.erase(best);
+                cpu_staging_free_bytes_ -= s.size;
+                cpu_staging_in_flight_ += s.size;
+                return s;
+            }
+        }
+
+        CpuStagingBuffer s{};
+        s.size = want_size;
+
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = s.size;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VkDevice dev = vk_.device();
+        if (vkCreateBuffer(dev, &bci, nullptr, &s.buffer) != VK_SUCCESS)
+        {
+            return std::nullopt;
+        }
+
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(dev, s.buffer, &req);
+
+        VkMemoryAllocRequest alloc_req{};
+        alloc_req.requirements = req;
+        alloc_req.required_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        alloc_req.preferred_flags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        alloc_req.avoid_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        alloc_req.priority = memory_priority::kStaging;
+
+        const VkMemoryAllocation alloc = vk_.allocateMemory(alloc_req);
+        s.memory = alloc.memory;
+
+        void* mapped = nullptr;
+        if (s.memory == VK_NULL_HANDLE || vkBindBufferMemory(dev, s.buffer, s.memory, 0) != VK_SUCCESS ||
+            vkMapMemory(dev, s.memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+        {
+            destroyCpuStaging(s);
+            return std::nullopt;
+        }
+
+        s.mapped = static_cast<uint8_t*>(mapped);
+        mem_stats::add(mem_stats::Category::vk_images, static_cast<int64_t>(s.size));
+
+        {
+            std::lock_guard lock(cpu_staging_mutex_);
+            cpu_staging_in_flight_ += s.size;
+        }
+        return s;
+    }
+
+    void VkImageCache::releaseCpuStaging(const CpuStagingBuffer& s)
+    {
+        bool keep = false;
+        {
+            std::lock_guard lock(cpu_staging_mutex_);
+            cpu_staging_in_flight_ = cpu_staging_in_flight_ >= s.size ? cpu_staging_in_flight_ - s.size : 0;
+            if (cpu_staging_free_bytes_ + s.size <= kCpuStagingPoolBytes)
+            {
+                cpu_staging_free_.push_back(s);
+                cpu_staging_free_bytes_ += s.size;
+                keep = true;
+            }
+        }
+        cpu_staging_cv_.notify_all();
+        if (!keep)
+        {
+            destroyCpuStaging(s);
+        }
+    }
+
+    void VkImageCache::destroyCpuStaging(const CpuStagingBuffer& s) noexcept
+    {
+        VkDevice dev = vk_.device();
+        if (s.buffer != VK_NULL_HANDLE)
+        {
+            vkDestroyBuffer(dev, s.buffer, nullptr);
+        }
+        if (s.memory != VK_NULL_HANDLE)
+        {
+            if (s.mapped)
+            {
+                vkUnmapMemory(dev, s.memory);
+            }
+            vkFreeMemory(dev, s.memory, nullptr);
+            mem_stats::sub(mem_stats::Category::vk_images, static_cast<int64_t>(s.size));
+        }
+    }
+
+    const std::vector<VkDrmFormatModifierPropertiesEXT>& VkImageCache::drmModPropsLocked(VkFormat format)
+    {
+        if (auto it = drm_mod_cache_.find(format); it != drm_mod_cache_.end())
+        {
+            return it->second;
+        }
+        std::vector<VkDrmFormatModifierPropertiesEXT> props;
+        VkDrmFormatModifierPropertiesListEXT mod_list{};
+        mod_list.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+        VkFormatProperties2 fp2{};
+        fp2.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+        fp2.pNext = &mod_list;
+        vkGetPhysicalDeviceFormatProperties2(vk_.physicalDevice(), format, &fp2);
+        if (mod_list.drmFormatModifierCount > 0)
+        {
+            props.resize(mod_list.drmFormatModifierCount);
+            mod_list.pDrmFormatModifierProperties = props.data();
+            vkGetPhysicalDeviceFormatProperties2(vk_.physicalDevice(), format, &fp2);
+        }
+        return drm_mod_cache_.emplace(format, std::move(props)).first->second;
+    }
+
+    const VkFormatProperties& VkImageCache::formatPropsLocked(VkFormat format)
+    {
+        if (auto it = format_props_cache_.find(format); it != format_props_cache_.end())
+        {
+            return it->second;
+        }
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(vk_.physicalDevice(), format, &fp);
+        return format_props_cache_.emplace(format, fp).first->second;
+    }
+
+    bool VkImageCache::slabAllocLocked(const VkMemoryRequirements& req, float prio, bool want_host_overflow,
+                                       VkGuestImage& img)
+    {
+        const VkDeviceSize align = std::max<VkDeviceSize>(req.alignment, 256u);
+        const bool has_local_type = (req.memoryTypeBits & device_local_type_mask_) != 0;
+        const bool has_host_type = (req.memoryTypeBits & ~device_local_type_mask_) != 0;
+        const bool want_device_local = has_local_type && !(want_host_overflow && has_host_type);
+
+        auto try_carve = [&](VkImageSlab& slab) -> bool {
+            for (auto it = slab.free_ranges.begin(); it != slab.free_ranges.end(); ++it)
+            {
+                const VkDeviceSize start = it->first;
+                const VkDeviceSize end = it->second;
+                const VkDeviceSize aligned = alignUp(start, align);
+                if (aligned > end || req.size > end - aligned)
+                {
+                    continue;
+                }
+                const VkDeviceSize alloc_end = aligned + req.size;
+                if (aligned > start && alloc_end < end)
+                {
+                    it->second = aligned;
+                    slab.free_ranges.emplace(std::next(it), alloc_end, end);
+                }
+                else if (aligned > start)
+                {
+                    it->second = aligned;
+                }
+                else if (alloc_end < end)
+                {
+                    it->first = alloc_end;
+                }
+                else
+                {
+                    slab.free_ranges.erase(it);
+                }
+                ++slab.live_count;
+                if (slab.device_local && prio > slab.priority)
+                {
+                    slab.priority = prio;
+                    vk_.setMemoryPriority(slab.memory, prio);
+                }
+                img.slab = &slab;
+                img.memory = slab.memory;
+                img.memory_offset = aligned;
+                img.memory_bytes = req.size;
+                img.device_local = slab.device_local;
+                return true;
+            }
+            return false;
+        };
+
+        const bool small_bucket = req.size <= kSlabSmallCutoff;
+        size_t local_slabs = 0;
+        size_t host_slabs = 0;
+        for (const auto& slab : slabs_)
+        {
+            if (slab->small_bucket != small_bucket || (req.memoryTypeBits & (uint32_t{1} << slab->memory_type)) == 0)
+            {
+                continue;
+            }
+            if (slab->device_local)
+            {
+                ++local_slabs;
+                if (want_device_local && try_carve(*slab))
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                ++host_slabs;
+                if (!want_device_local && try_carve(*slab))
+                {
+                    return true;
+                }
+            }
+        }
+
+        const size_t bucket_slabs = want_device_local ? local_slabs : host_slabs;
+        const VkDeviceSize target_size =
+            bucket_slabs == 0 ? kSlabMinBytes : (bucket_slabs == 1 ? kSlabMidBytes : kSlabMaxBytes);
+
+        // If a new device-local slab of `target_size` would spill to host memory under the current VRAM budget,
+        // reuse any existing host slab first instead of creating redundant host slabs.
+        if (want_device_local && has_host_type && prio < memory_priority::kStorage &&
+            shouldOverflowSampled(vk_, target_size))
+        {
+            for (const auto& slab : slabs_)
+            {
+                if (slab->small_bucket == small_bucket && !slab->device_local &&
+                    (req.memoryTypeBits & (uint32_t{1} << slab->memory_type)) != 0 && try_carve(*slab))
+                {
+                    return true;
+                }
+            }
+        }
+        std::array<VkDeviceSize, 2> try_sizes{target_size, kSlabMinBytes};
+        const size_t n_sizes = target_size > kSlabMinBytes ? 2u : 1u;
+        for (size_t i = 0; i < n_sizes; ++i)
+        {
+            const VkDeviceSize slab_size = std::max(try_sizes[i], alignUp(req.size, kSlabMinBytes));
+            VkMemoryAllocRequest slab_req{};
+            slab_req.requirements.size = slab_size;
+            slab_req.requirements.alignment = std::max<VkDeviceSize>(req.alignment, 65536u);
+            slab_req.requirements.memoryTypeBits = req.memoryTypeBits;
+            slab_req.preferred_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            slab_req.priority = prio;
+            slab_req.allow_host_overflow = true;
+            const VkMemoryAllocation alloc = vk_.allocateMemory(slab_req);
+            if (alloc.memory == VK_NULL_HANDLE)
+            {
+                continue;
+            }
+            auto slab = std::make_unique<VkImageSlab>();
+            slab->memory = alloc.memory;
+            slab->size = slab_size;
+            slab->memory_type = alloc.memory_type;
+            slab->device_local = alloc.device_local;
+            slab->small_bucket = small_bucket;
+            slab->priority = alloc.device_local ? prio : std::min(prio, memory_priority::kStaging);
+            slab->free_ranges.emplace_back(0, slab_size);
+            mem_stats::add(mem_stats::Category::vk_images, static_cast<int64_t>(slab_size));
+            VkImageSlab* raw = slab.get();
+            slabs_.push_back(std::move(slab));
+            if (try_carve(*raw))
+            {
+                return true;
+            }
+            // Should be unreachable since slab_size >= req.size and offset 0 is always aligned.
+            vkFreeMemory(vk_.device(), raw->memory, nullptr);
+            mem_stats::sub(mem_stats::Category::vk_images, static_cast<int64_t>(raw->size));
+            raw->memory = VK_NULL_HANDLE;
+            slabs_.pop_back();
+            return false;
+        }
+        return false;
+    }
+
+    void VkImageCache::slabFreeLocked(VkImageSlab* slab, VkDeviceSize offset, VkDeviceSize size) noexcept
+    {
+        if (!slab)
+        {
+            return;
+        }
+        const VkDeviceSize end = offset + size;
+        auto it = std::lower_bound(slab->free_ranges.begin(), slab->free_ranges.end(), offset,
+                                   [](const auto& r, VkDeviceSize off) { return r.first < off; });
+        const bool merge_prev = it != slab->free_ranges.begin() && std::prev(it)->second == offset;
+        const bool merge_next = it != slab->free_ranges.end() && end == it->first;
+        if (merge_prev && merge_next)
+        {
+            std::prev(it)->second = it->second;
+            slab->free_ranges.erase(it);
+        }
+        else if (merge_prev)
+        {
+            std::prev(it)->second = end;
+        }
+        else if (merge_next)
+        {
+            it->first = offset;
+        }
+        else
+        {
+            slab->free_ranges.emplace(it, offset, end);
+        }
+        if (slab->live_count > 0)
+        {
+            --slab->live_count;
+        }
+        if (slab->live_count == 0)
+        {
+            if (slab->memory != VK_NULL_HANDLE)
+            {
+                vkFreeMemory(vk_.device(), slab->memory, nullptr);
+                mem_stats::sub(mem_stats::Category::vk_images, static_cast<int64_t>(slab->size));
+                slab->memory = VK_NULL_HANDLE;
+            }
+            std::erase_if(slabs_, [slab](const std::unique_ptr<VkImageSlab>& s) { return s.get() == slab; });
+        }
+    }
+
     void VkImageCache::destroy(VkGuestImage& img) noexcept
     {
         VkDevice d = vk_.device();
@@ -346,7 +760,14 @@ namespace ame::xbox::d3d12
             }
             vkDestroyImage(d, img.image, nullptr);
         }
-        if (img.memory != VK_NULL_HANDLE)
+        if (img.slab != nullptr)
+        {
+            slabFreeLocked(img.slab, img.memory_offset, img.memory_bytes);
+            img.slab = nullptr;
+            img.memory_offset = 0;
+            img.memory_bytes = 0;
+        }
+        else if (img.memory != VK_NULL_HANDLE)
         {
             vkFreeMemory(d, img.memory, nullptr);
             if (img.memory_bytes != 0)
@@ -356,6 +777,7 @@ namespace ame::xbox::d3d12
         }
         img.image = VK_NULL_HANDLE;
         img.memory = VK_NULL_HANDLE;
+        img.zero_copy = false;
         detachImageLocked(img);
     }
 
@@ -367,12 +789,77 @@ namespace ame::xbox::d3d12
             platform::WriteTracker::instance().unwatch(img.watch);
             img.watch = 0;
         }
+        img.partial_watch_ranges.clear();
     }
 
     void VkImageCache::detachImageLocked(VkGuestImage& img) noexcept
     {
         unwatchLocked(img);
         dirty_images_.erase(&img);
+        large_images_.erase(&img);
+    }
+
+    void VkImageCache::noteImageSpanLocked(VkGuestImage& img, uint64_t span)
+    {
+        img.guest_span = std::max(img.guest_span, span);
+        if (img.guest_span > kLargeImageSpan)
+        {
+            large_images_.insert(&img);
+        }
+        else
+        {
+            max_small_guest_span_ = std::max(max_small_guest_span_, img.guest_span);
+        }
+    }
+
+    void VkImageCache::noteRetiredImageRangeLocked(uint64_t gen, uint64_t va, uint64_t span)
+    {
+        if (retired_image_ranges_.size() >= kRetiredImageRangeHistory)
+        {
+            retired_image_ranges_.pop_front();
+        }
+        retired_image_ranges_.push_back({gen, va, std::max<uint64_t>(span, 1u)});
+    }
+
+    void VkImageCache::retireImagePtrLocked(VkGuestImage* target,
+                                            std::vector<std::unique_ptr<VkGuestImage>>& retired_imgs,
+                                            std::vector<std::pair<uint64_t, uint64_t>>& retired_vas)
+    {
+        auto [lo, hi] = images_.equal_range(target->desc.va);
+        for (auto it = lo; it != hi; ++it)
+        {
+            if (it->second.get() == target)
+            {
+                const uint64_t span = std::max<uint64_t>({target->upload_bytes, target->guest_span, 1u});
+                retired_vas.emplace_back(target->desc.va, span);
+                detachImageLocked(*it->second);
+                retired_imgs.push_back(std::move(it->second));
+                images_.erase(it);
+                return;
+            }
+        }
+    }
+
+    bool VkImageCache::retiredImageRangesSince(uint64_t last_gen, uint64_t& cur_gen,
+                                               std::vector<std::pair<uint64_t, uint64_t>>& out) const
+    {
+        cur_gen = replace_generation_.load(std::memory_order_acquire);
+        if (cur_gen == last_gen)
+        {
+            return true;
+        }
+        if (retired_image_ranges_.empty() || retired_image_ranges_.front().gen > last_gen + 1u)
+        {
+            return false;
+        }
+        for (const RetiredImageRange& r : retired_image_ranges_)
+        {
+            if (r.gen > last_gen)
+            {
+                out.emplace_back(r.va, r.span);
+            }
+        }
+        return true;
     }
 
     void VkImageCache::reapLocked()
@@ -411,8 +898,11 @@ namespace ame::xbox::d3d12
     std::unique_ptr<VkGuestImage> VkImageCache::tryCreateZeroCopy(const VkImageDesc& sanitized,
                                                                   ImageRole effective_role, uint64_t cur_frame)
     {
-        if (!zero_copy_enabled_ || sanitized.type != VK_IMAGE_TYPE_2D ||
-            sanitized.samples != VK_SAMPLE_COUNT_1_BIT || isDepth(sanitized.format) || sanitized.block_compressed)
+        // Render targets are GPU-written (no CPU upload benefit, need device-local VRAM / DCC, and must not bind
+        // external modifiers directly). Also skip when address reporting is active so every image gets tracked.
+        if (!zero_copy_enabled_ || effective_role == ImageRole::target || vk_.recordsImageAddresses() ||
+            sanitized.type != VK_IMAGE_TYPE_2D || sanitized.samples != VK_SAMPLE_COUNT_1_BIT ||
+            isDepth(sanitized.format) || sanitized.block_compressed)
         {
             return nullptr;
         }
@@ -445,16 +935,11 @@ namespace ame::xbox::d3d12
         }
         else if (m0_sw == 9u || m0_sw == 10u)
         {
-            if (l->mip_levels[0].offset != 0u || l->mip_levels[0].pitch_bytes == 0u)
+            // Verify single-mip layout agreement via vkGetImageSubresourceLayout (multi-mip DRM modifier layouts are
+            // not verified per mip here).
+            if (sanitized.mips != 1u || l->mip_levels[0].offset != 0u || l->mip_levels[0].pitch_bytes == 0u)
             {
                 return nullptr;
-            }
-            for (uint32_t m = 0; m < sanitized.mips; ++m)
-            {
-                if (l->mip_levels[m].swizzle_mode != m0_sw)
-                {
-                    return nullptr;
-                }
             }
             mod = (m0_sw == 9u) ? kDrmModAmd64kS : kDrmModAmd64kD;
         }
@@ -463,9 +948,36 @@ namespace ame::xbox::d3d12
             return nullptr;
         }
 
+        // Verify the physical device advertises this DRM modifier as single-plane with the required tiling features
+        // (cached per format to avoid repeating vkGetPhysicalDeviceFormatProperties2 before touching XMem).
+        VkFormatFeatureFlags required_feats = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        if (effective_role == ImageRole::storage)
+        {
+            required_feats |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+        }
+        VkFormatFeatureFlags mod_feats = 0;
+        bool mod_ok = false;
+        for (const auto& mp : drmModPropsLocked(sanitized.format))
+        {
+            if (mp.drmFormatModifier == mod && mp.drmFormatModifierPlaneCount == 1u &&
+                (mp.drmFormatModifierTilingFeatures & required_feats) == required_feats)
+            {
+                mod_feats = mp.drmFormatModifierTilingFeatures;
+                mod_ok = true;
+                break;
+            }
+        }
+        if (!mod_ok)
+        {
+            return nullptr;
+        }
+
         VkExternalMemoryHandleTypeFlagBits handle_type{};
         VkDeviceSize granule = 0;
-        if (!vk_.chooseImageImportHandle(sanitized.va, l->size, handle_type, granule) || granule == 0)
+        // Restrict zero-copy images to dma-buf (udmabuf pins the physical pages independently of guest VMA unmaps;
+        // amdgpu userptr BOs invalidate GPUVM PTEs on munmap/mprotect and stall inside amdgpu_mn_invalidate_node).
+        if (!vk_.chooseImageImportHandle(sanitized.va, l->size, handle_type, granule) || granule == 0 ||
+            handle_type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
         {
             return nullptr;
         }
@@ -475,46 +987,15 @@ namespace ame::xbox::d3d12
         {
             return nullptr;
         }
+        const uint64_t guest_span_from_base = base_offset + l->size;
+        // Skip tiny linear textures whose page-rounded external BO would amplify GTT footprint and ioctl count
+        // (e.g. 256 B - 16 KiB linear buffers backed by 64 KiB udmabuf BOs); those pack cleanly into optimal slabs.
+        if (explicit_linear && (l->size < granule || alignUp(guest_span_from_base, granule) > l->size * 2u))
+        {
+            return nullptr;
+        }
         const uint64_t plane_offset = base_offset + l->mip_levels[0].offset;
         if (explicit_linear && (plane_offset % 256u) != 0)
-        {
-            return nullptr;
-        }
-
-        // Verify the physical device advertises this DRM modifier as single-plane with the required tiling features.
-        VkDrmFormatModifierPropertiesListEXT mod_list{};
-        mod_list.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
-        VkFormatProperties2 fp2{};
-        fp2.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
-        fp2.pNext = &mod_list;
-        vkGetPhysicalDeviceFormatProperties2(vk_.physicalDevice(), sanitized.format, &fp2);
-        if (mod_list.drmFormatModifierCount == 0)
-        {
-            return nullptr;
-        }
-        std::vector<VkDrmFormatModifierPropertiesEXT> mod_props(mod_list.drmFormatModifierCount);
-        mod_list.pDrmFormatModifierProperties = mod_props.data();
-        vkGetPhysicalDeviceFormatProperties2(vk_.physicalDevice(), sanitized.format, &fp2);
-        VkFormatFeatureFlags required_feats = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-        if (effective_role == ImageRole::target)
-        {
-            required_feats |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
-        }
-        if (effective_role == ImageRole::storage)
-        {
-            required_feats |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
-        }
-        bool mod_ok = false;
-        for (const auto& mp : mod_props)
-        {
-            if (mp.drmFormatModifier == mod && mp.drmFormatModifierPlaneCount == 1u &&
-                (mp.drmFormatModifierTilingFeatures & required_feats) == required_feats)
-            {
-                mod_ok = true;
-                break;
-            }
-        }
-        if (!mod_ok)
         {
             return nullptr;
         }
@@ -633,42 +1114,50 @@ namespace ame::xbox::d3d12
         vk_.setSharing(sharing_mode, qf_count, qf_indices);
 
         auto probe_ext = [&](VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties& out_ifp) {
-            VkImageFormatListCreateInfo fl = fmt_list;
-            fl.pNext = nullptr;
-            VkPhysicalDeviceImageDrmFormatModifierInfoEXT mi{};
-            mi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT;
-            mi.pNext = (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ? &fl : nullptr;
-            mi.drmFormatModifier = mod;
-            mi.sharingMode = sharing_mode;
-            mi.queueFamilyIndexCount = qf_count;
-            mi.pQueueFamilyIndices = qf_indices;
-            VkPhysicalDeviceExternalImageFormatInfo efi{};
-            efi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
-            efi.pNext = &mi;
-            efi.handleType = handle_type;
-            VkPhysicalDeviceImageFormatInfo2 ifi{};
-            ifi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
-            ifi.pNext = &efi;
-            ifi.format = sanitized.format;
-            ifi.type = VK_IMAGE_TYPE_2D;
-            ifi.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-            ifi.usage = usage;
-            ifi.flags = flags;
-            VkExternalImageFormatProperties efp{};
-            efp.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
-            VkImageFormatProperties2 ifp2{};
-            ifp2.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
-            ifp2.pNext = &efp;
-            if (vkGetPhysicalDeviceImageFormatProperties2(vk_.physicalDevice(), &ifi, &ifp2) != VK_SUCCESS)
+            const ExtImageFmtKey key{sanitized.format, mod, handle_type, usage, flags};
+            auto it = ext_img_fmt_cache_.find(key);
+            if (it == ext_img_fmt_cache_.end())
+            {
+                VkImageFormatListCreateInfo fl = fmt_list;
+                fl.pNext = nullptr;
+                VkPhysicalDeviceImageDrmFormatModifierInfoEXT mi{};
+                mi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT;
+                mi.pNext = (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ? &fl : nullptr;
+                mi.drmFormatModifier = mod;
+                mi.sharingMode = sharing_mode;
+                mi.queueFamilyIndexCount = qf_count;
+                mi.pQueueFamilyIndices = qf_indices;
+                VkPhysicalDeviceExternalImageFormatInfo efi{};
+                efi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
+                efi.pNext = &mi;
+                efi.handleType = handle_type;
+                VkPhysicalDeviceImageFormatInfo2 ifi{};
+                ifi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+                ifi.pNext = &efi;
+                ifi.format = sanitized.format;
+                ifi.type = VK_IMAGE_TYPE_2D;
+                ifi.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+                ifi.usage = usage;
+                ifi.flags = flags;
+                VkExternalImageFormatProperties efp{};
+                efp.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+                VkImageFormatProperties2 ifp2{};
+                ifp2.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+                ifp2.pNext = &efp;
+                std::optional<VkImageFormatProperties> val;
+                if (vkGetPhysicalDeviceImageFormatProperties2(vk_.physicalDevice(), &ifi, &ifp2) == VK_SUCCESS &&
+                    (efp.externalMemoryProperties.externalMemoryFeatures &
+                     VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0)
+                {
+                    val = ifp2.imageFormatProperties;
+                }
+                it = ext_img_fmt_cache_.emplace(key, val).first;
+            }
+            if (!it->second)
             {
                 return false;
             }
-            if ((efp.externalMemoryProperties.externalMemoryFeatures &
-                 VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) == 0)
-            {
-                return false;
-            }
-            out_ifp = ifp2.imageFormatProperties;
+            out_ifp = *it->second;
             return sanitized.width <= out_ifp.maxExtent.width && sanitized.height <= out_ifp.maxExtent.height &&
                    sanitized.mips <= out_ifp.maxMipLevels && sanitized.layers <= out_ifp.maxArrayLayers &&
                    (out_ifp.sampleCounts & VK_SAMPLE_COUNT_1_BIT) != 0;
@@ -683,10 +1172,6 @@ namespace ame::xbox::d3d12
         }
         VkImageUsageFlags usage =
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        if (effective_role == ImageRole::target)
-        {
-            usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        }
         if (effective_role == ImageRole::storage)
         {
             usage |= VK_IMAGE_USAGE_STORAGE_BIT;
@@ -718,17 +1203,12 @@ namespace ame::xbox::d3d12
                 return nullptr;
             }
         }
-        for (VkImageUsageFlags opt : {VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
-                                      VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT)})
+        if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0 && (mod_feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0)
         {
-            if ((usage & opt) != 0)
-            {
-                continue;
-            }
             VkImageFormatProperties ifp{};
-            if (probe_ext(usage | opt, flags, ifp))
+            if (probe_ext(usage | VK_IMAGE_USAGE_STORAGE_BIT, flags, ifp))
             {
-                usage |= opt;
+                usage |= VK_IMAGE_USAGE_STORAGE_BIT;
             }
         }
 
@@ -778,7 +1258,10 @@ namespace ame::xbox::d3d12
         img->desc = sanitized;
         img->aspects = VK_IMAGE_ASPECT_COLOR_BIT;
         img->cube_compatible = (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
+        img->mutable_format = (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0;
         img->usage = usage;
+        img->zero_copy_mod = mod;
+        img->zero_copy_view_formats = std::move(view_formats);
 
         VkDevice dev = vk_.device();
         if (vkCreateImage(dev, &ci, nullptr, &img->image) != VK_SUCCESS)
@@ -811,12 +1294,27 @@ namespace ame::xbox::d3d12
         vkGetImageSubresourceLayout(dev, img->image, &plane_sub, &plane_lay);
 
         // Require exact layout agreement with xg_xs before binding guest memory directly.
-        const uint64_t guest_span_from_base = base_offset + l->size;
-        const bool layout_matches =
-            req.size > 0 && (req.alignment == 0 || (base_va % req.alignment) == 0) &&
-            plane_lay.rowPitch == l->mip_levels[0].pitch_bytes &&
-            (explicit_linear ? (req.size <= guest_span_from_base && plane_lay.offset == plane_offset)
-                             : (req.size == l->size && plane_lay.offset == 0));
+        // For tiled DRM modifiers (64KB_S / 64KB_D), drivers may report arrayPitch == 0; array size is verified via
+        // total req.size == l->size instead.
+        bool array_pitch_ok = true;
+        if (sanitized.layers > 1u && (explicit_linear || plane_lay.arrayPitch != 0))
+        {
+            array_pitch_ok = (plane_lay.arrayPitch == l->array_slice_bytes);
+        }
+
+        bool size_and_offset_ok = false;
+        if (explicit_linear)
+        {
+            size_and_offset_ok = (req.size <= guest_span_from_base && plane_lay.offset == plane_offset);
+        }
+        else
+        {
+            size_and_offset_ok = (req.size == l->size && plane_lay.offset == 0);
+        }
+
+        const bool layout_matches = req.size > 0 && (req.alignment == 0 || (base_va % req.alignment) == 0) &&
+                                    plane_lay.rowPitch == l->mip_levels[0].pitch_bytes && array_pitch_ok &&
+                                    size_and_offset_ok;
         if (!layout_matches)
         {
             destroy(*img);
@@ -882,20 +1380,33 @@ namespace ame::xbox::d3d12
         const ImageRole effective_role = isDepth(sanitized.format) ? ImageRole::target : role;
         auto touch = [&](VkGuestImage& img) {
             img.last_used_frame = cur_frame;
+            auto raise_priority = [&](float prio) {
+                img.memory_priority = prio;
+                if (img.slab != nullptr)
+                {
+                    if (prio > img.slab->priority)
+                    {
+                        img.slab->priority = prio;
+                        vk_.setMemoryPriority(img.slab->memory, prio);
+                    }
+                }
+                else
+                {
+                    vk_.setMemoryPriority(img.memory, prio);
+                }
+            };
             if (static_cast<uint8_t>(effective_role) > static_cast<uint8_t>(img.role))
             {
                 img.role = effective_role;
                 const float prio = priorityFor(img.role);
                 if (img.device_local && prio > img.memory_priority)
                 {
-                    img.memory_priority = prio;
-                    vk_.setMemoryPriority(img.memory, prio);
+                    raise_priority(prio);
                 }
             }
             else if (img.device_local && img.role == ImageRole::sampled && img.memory_priority < memory_priority::kSampled)
             {
-                img.memory_priority = memory_priority::kSampled;
-                vk_.setMemoryPriority(img.memory, memory_priority::kSampled);
+                raise_priority(memory_priority::kSampled);
             }
         };
         auto [lo, hi] = images_.equal_range(sanitized.va);
@@ -921,22 +1432,30 @@ namespace ame::xbox::d3d12
                 touch(img);
                 return &img;
             }
-            if (same_class || isDepth(d.format))
+            // Depth buffers read through a colour SRV keep the depth shadow image (views read the depth aspect).
+            // Never return a depth image when the caller wants a colour render target or storage UAV, or when
+            // dimensions/samples/mips/layers differ — those must replace the depth image cleanly.
+            if (!same_class && isDepth(d.format) && effective_role == ImageRole::sampled &&
+                d.samples == sanitized.samples && d.mips >= sanitized.mips && d.layers >= sanitized.layers &&
+                d.depth >= sanitized.depth)
             {
-                // A larger view of the same memory (or a depth buffer read as colour, which views handle): replace a
-                // too-small image, keep a depth image for its colour aliases.
-                if (!same_class)
-                {
-                    touch(img);
-                    return &img;
-                }
+                touch(img);
+                return &img;
+            }
+            if (same_class || isDepth(d.format) || effective_role == ImageRole::target)
+            {
+                // Replace a too-small image, an incompatible zero-copy image, or a depth/colour target alias at the
+                // same VA and extent.
+                const uint64_t old_span = std::max<uint64_t>({img.upload_bytes, img.guest_span, 1u});
+                const uint64_t old_va = img.desc.va;
                 Retired r{};
                 r.marks = vk_.queueMarks();
                 detachImageLocked(*it->second);
                 r.images.push_back(std::move(it->second));
                 images_.erase(it);
                 generation_.fetch_add(1, std::memory_order_relaxed);
-                replace_generation_.fetch_add(1, std::memory_order_release);
+                const uint64_t new_gen = replace_generation_.fetch_add(1, std::memory_order_release) + 1u;
+                noteRetiredImageRangeLocked(new_gen, old_va, old_span);
                 retired_.push_back(std::move(r));
                 break;
             }
@@ -945,7 +1464,7 @@ namespace ame::xbox::d3d12
 
         if (auto zc = tryCreateZeroCopy(sanitized, effective_role, cur_frame))
         {
-            max_guest_span_ = std::max(max_guest_span_, zc->guest_span);
+            noteImageSpanLocked(*zc, zc->guest_span);
             auto* out = zc.get();
             images_.emplace(want.va, std::move(zc));
             generation_.fetch_add(1, std::memory_order_relaxed);
@@ -989,11 +1508,24 @@ namespace ame::xbox::d3d12
                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         ci.usage = base;
         auto probe = [&](VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties& out_ifp) {
-            if (vkGetPhysicalDeviceImageFormatProperties(vk_.physicalDevice(), ci.format, ci.imageType, ci.tiling,
-                                                         usage, flags, &out_ifp) != VK_SUCCESS)
+            const OptImageFmtKey key{ci.format, ci.imageType, usage, flags};
+            auto it = opt_img_fmt_cache_.find(key);
+            if (it == opt_img_fmt_cache_.end())
+            {
+                VkImageFormatProperties fresh{};
+                std::optional<VkImageFormatProperties> val;
+                if (vkGetPhysicalDeviceImageFormatProperties(vk_.physicalDevice(), ci.format, ci.imageType, ci.tiling,
+                                                             usage, flags, &fresh) == VK_SUCCESS)
+                {
+                    val = fresh;
+                }
+                it = opt_img_fmt_cache_.emplace(key, val).first;
+            }
+            if (!it->second)
             {
                 return false;
             }
+            out_ifp = *it->second;
             return ci.extent.width <= out_ifp.maxExtent.width && ci.extent.height <= out_ifp.maxExtent.height &&
                    ci.extent.depth <= out_ifp.maxExtent.depth && ci.mipLevels <= out_ifp.maxMipLevels &&
                    ci.arrayLayers <= out_ifp.maxArrayLayers && (out_ifp.sampleCounts & ci.samples) != 0;
@@ -1034,6 +1566,7 @@ namespace ame::xbox::d3d12
             }
         }
         img->cube_compatible = (ci.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
+        img->mutable_format = (ci.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0;
         // Drop the usages the format cannot have (storage on sRGB colour is reached through mutable views).
         const VkImageUsageFlags optional[] = {
             depth ? VkImageUsageFlags(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) : VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
@@ -1063,8 +1596,16 @@ namespace ame::xbox::d3d12
             img->image = VK_NULL_HANDLE;
             return nullptr;
         }
-        VkMemoryRequirements req{};
-        vkGetImageMemoryRequirements(dev, img->image, &req);
+        VkImageMemoryRequirementsInfo2 mri{};
+        mri.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+        mri.image = img->image;
+        VkMemoryDedicatedRequirements ded_req{};
+        ded_req.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+        VkMemoryRequirements2 mr2{};
+        mr2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+        mr2.pNext = &ded_req;
+        vkGetImageMemoryRequirements2(dev, &mri, &mr2);
+        const VkMemoryRequirements& req = mr2.memoryRequirements;
         const VkDeviceSize size_limit =
             base_ifp.maxResourceSize ? std::min<VkDeviceSize>(base_ifp.maxResourceSize, kMaxSingleImageBytes)
                                      : kMaxSingleImageBytes;
@@ -1082,38 +1623,59 @@ namespace ame::xbox::d3d12
         {
             trimDeviceLocalStaging();
         }
-        VkMemoryDedicatedAllocateInfo dedicated{};
-        dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
-        dedicated.image = img->image;
-        VkMemoryAllocateFlagsInfo replay{};
-        replay.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
-        replay.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT | VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
-        if (vk_.recordsImageAddresses())
-        {
-            dedicated.pNext = &replay;
-        }
         const float prio = priorityFor(effective_role);
-        VkMemoryAllocRequest alloc_req{};
-        alloc_req.requirements = req;
-        alloc_req.preferred_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        alloc_req.priority = prio;
-        alloc_req.allow_host_overflow = true;
-        alloc_req.next = &dedicated;
-        const VkMemoryAllocation alloc = vk_.allocateMemory(alloc_req);
-        img->memory = alloc.memory;
-        img->device_local = alloc.device_local;
-        img->role = effective_role;
-        img->memory_priority = alloc.device_local ? prio : std::min(prio, memory_priority::kStaging);
-        img->last_used_frame = cur_frame;
-        if (img->memory == VK_NULL_HANDLE)
+        const bool can_slab = effective_role != ImageRole::target && !ded_req.requiresDedicatedAllocation &&
+                              !vk_.recordsImageAddresses() && req.size <= kSlabMaxImageBytes &&
+                              req.alignment <= kSlabMinBytes;
+        bool slabbed = false;
+        if (can_slab)
         {
-            AME_LOG_WARN("d3d12_xs", "image %ux%u at 0x%llX: out of device and host memory (%llu bytes)", want.width,
-                         want.height, static_cast<unsigned long long>(want.va), static_cast<unsigned long long>(req.size));
+            const bool want_overflow = effective_role == ImageRole::sampled && shouldOverflowSampled(vk_, req.size);
+            slabbed = slabAllocLocked(req, prio, want_overflow, *img);
+        }
+        if (!slabbed)
+        {
+            VkMemoryDedicatedAllocateInfo dedicated{};
+            dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+            dedicated.image = img->image;
+            VkMemoryAllocateFlagsInfo replay{};
+            replay.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+            replay.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT | VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+            if (vk_.recordsImageAddresses())
+            {
+                dedicated.pNext = &replay;
+            }
+            VkMemoryAllocRequest alloc_req{};
+            alloc_req.requirements = req;
+            alloc_req.preferred_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            alloc_req.priority = prio;
+            alloc_req.allow_host_overflow = true;
+            alloc_req.next = &dedicated;
+            const VkMemoryAllocation alloc = vk_.allocateMemory(alloc_req);
+            img->memory = alloc.memory;
+            img->memory_offset = 0;
+            img->device_local = alloc.device_local;
+            if (img->memory == VK_NULL_HANDLE)
+            {
+                AME_LOG_WARN("d3d12_xs", "image %ux%u at 0x%llX: out of device and host memory (%llu bytes)",
+                             want.width, want.height, static_cast<unsigned long long>(want.va),
+                             static_cast<unsigned long long>(req.size));
+                destroy(*img);
+                return nullptr;
+            }
+            img->memory_bytes = req.size;
+            mem_stats::add(mem_stats::Category::vk_images, static_cast<int64_t>(req.size));
+        }
+        img->role = effective_role;
+        img->memory_priority = img->device_local ? prio : std::min(prio, memory_priority::kStaging);
+        img->last_used_frame = cur_frame;
+        if (vkBindImageMemory(dev, img->image, img->memory, img->memory_offset) != VK_SUCCESS)
+        {
+            AME_LOG_WARN("d3d12_xs", "image %ux%u at 0x%llX: vkBindImageMemory failed", want.width, want.height,
+                         static_cast<unsigned long long>(want.va));
             destroy(*img);
             return nullptr;
         }
-        vkBindImageMemory(dev, img->image, img->memory, 0);
-        img->memory_bytes = req.size;
         if (vk_.recordsImageAddresses())
         {
             VkDeviceMemoryOpaqueCaptureAddressInfo ai{};
@@ -1123,9 +1685,7 @@ namespace ame::xbox::d3d12
             vk_.noteBinding(img->memory_address, req.size, VK_OBJECT_TYPE_IMAGE,
                              reinterpret_cast<uint64_t>(img->image), true);
         }
-        mem_stats::add(mem_stats::Category::vk_images, static_cast<int64_t>(req.size));
-        img->guest_span = sanitized.layout ? sanitized.layout->size : req.size;
-        max_guest_span_ = std::max(max_guest_span_, img->guest_span);
+        noteImageSpanLocked(*img, sanitized.layout ? sanitized.layout->size : req.size);
         auto* out = img.get();
         images_.emplace(want.va, std::move(img));
         generation_.fetch_add(1, std::memory_order_relaxed);
@@ -1134,13 +1694,10 @@ namespace ame::xbox::d3d12
 
     VkImageView VkImageCache::view(VkGuestImage& img, VkImageViewType type, VkFormat format,
                                      VkImageAspectFlags aspects, VkComponentMapping components, uint32_t mip,
-                                     uint32_t mips, uint32_t layer, uint32_t layers)
+                                     uint32_t mips, uint32_t layer, uint32_t layers, VkImageUsageFlags required_usage)
     {
         mip = std::min(mip, img.desc.mips - 1);
         mips = std::clamp<uint32_t>(mips, 1, img.desc.mips - mip);
-        const uint32_t total_layers = img.desc.type == VK_IMAGE_TYPE_3D ? 1u : img.desc.layers;
-        layer = std::min(layer, total_layers - 1);
-        layers = std::clamp<uint32_t>(layers, 1, total_layers - layer);
         if (isDepth(img.desc.format))
         {
             // Depth images are only viewed in their own format; colour aliases read the depth aspect.
@@ -1150,9 +1707,15 @@ namespace ame::xbox::d3d12
                 aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
             }
         }
-        else if (img.desc.block_compressed)
+        else if (img.desc.block_compressed || !img.mutable_format)
         {
-            format = img.desc.format == format ? format : img.desc.format;
+            format = img.desc.format;
+        }
+        else if (img.zero_copy &&
+                 std::find(img.zero_copy_view_formats.begin(), img.zero_copy_view_formats.end(), format) ==
+                     img.zero_copy_view_formats.end())
+        {
+            format = img.desc.format;
         }
         aspects &= img.aspects;
         if (aspects == 0)
@@ -1174,6 +1737,23 @@ namespace ame::xbox::d3d12
         {
             type = VK_IMAGE_VIEW_TYPE_3D;
         }
+        // For 3D images viewed as 2D / 2D_ARRAY slices (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT), the slice range
+        // indexes depth slices at `mip` (single mip only). Plain 3D views have a single array layer (0, 1).
+        uint32_t total_layers = img.desc.layers;
+        if (img.desc.type == VK_IMAGE_TYPE_3D)
+        {
+            if (type == VK_IMAGE_VIEW_TYPE_2D || type == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
+            {
+                mips = 1u;
+                total_layers = std::max(1u, img.desc.depth >> mip);
+            }
+            else
+            {
+                total_layers = 1u;
+            }
+        }
+        layer = std::min(layer, total_layers - 1);
+        layers = std::clamp<uint32_t>(layers, 1, total_layers - layer);
         if ((type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) &&
             (!img.cube_compatible || layers < 6))
         {
@@ -1187,6 +1767,44 @@ namespace ame::xbox::d3d12
         {
             layers -= layers % 6;
         }
+        VkImageUsageFlags effective_usage = img.usage;
+        // A view format without storage/attachment support (e.g. sRGB) must not claim those usages.
+        VkFormatFeatureFlags feats = 0;
+        if (img.zero_copy)
+        {
+            for (const auto& mp : drmModPropsLocked(format))
+            {
+                if (mp.drmFormatModifier == img.zero_copy_mod)
+                {
+                    feats = mp.drmFormatModifierTilingFeatures;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            feats = formatPropsLocked(format).optimalTilingFeatures;
+        }
+        if (!(feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+        {
+            effective_usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_SAMPLED_BIT);
+        }
+        if (!(feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+        {
+            effective_usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT);
+        }
+        if (!(feats & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
+        {
+            effective_usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        }
+        if (!(feats & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
+        {
+            effective_usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+        }
+        if (effective_usage == 0 || (required_usage != 0 && (effective_usage & required_usage) != required_usage))
+        {
+            return VK_NULL_HANDLE;
+        }
         const VkGuestImage::ViewKey key{type, format, aspects, components, mip, mips, layer, layers};
         if (auto it = img.views.find(key); it != img.views.end())
         {
@@ -1194,26 +1812,7 @@ namespace ame::xbox::d3d12
         }
         VkImageViewUsageCreateInfo usage{};
         usage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
-        usage.usage = img.usage;
-        // A view format without storage/attachment support (e.g. sRGB) must not claim those usages.
-        VkFormatProperties fp{};
-        vkGetPhysicalDeviceFormatProperties(vk_.physicalDevice(), format, &fp);
-        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
-        {
-            usage.usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_SAMPLED_BIT);
-        }
-        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
-        {
-            usage.usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT);
-        }
-        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
-        {
-            usage.usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-        }
-        if (usage.usage == 0)
-        {
-            return VK_NULL_HANDLE;
-        }
+        usage.usage = effective_usage;
         VkImageViewCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         ci.pNext = &usage;
@@ -1327,6 +1926,7 @@ namespace ame::xbox::d3d12
             reapLocked();
             if (vk_.pageableDeviceLocalMemory())
             {
+                std::unordered_map<VkImageSlab*, float> slab_max_prio;
                 for (auto& [va, img] : images_)
                 {
                     if (img->device_local && img->role == ImageRole::sampled && !img->gpu_written &&
@@ -1334,7 +1934,26 @@ namespace ame::xbox::d3d12
                         cur_frame > img->last_used_frame + kColdImageFrames)
                     {
                         img->memory_priority = memory_priority::kCold;
-                        vk_.setMemoryPriority(img->memory, memory_priority::kCold);
+                        if (img->slab == nullptr)
+                        {
+                            vk_.setMemoryPriority(img->memory, memory_priority::kCold);
+                        }
+                    }
+                    if (img->slab != nullptr && img->device_local)
+                    {
+                        auto [it, inserted] = slab_max_prio.emplace(img->slab, img->memory_priority);
+                        if (!inserted)
+                        {
+                            it->second = std::max(it->second, img->memory_priority);
+                        }
+                    }
+                }
+                for (const auto& [slab, max_prio] : slab_max_prio)
+                {
+                    if (max_prio < slab->priority)
+                    {
+                        slab->priority = max_prio;
+                        vk_.setMemoryPriority(slab->memory, max_prio);
                     }
                 }
             }
@@ -1370,39 +1989,111 @@ namespace ame::xbox::d3d12
             changes.swap(mapping_changes_);
             mapping_changes_pending_.store(false, std::memory_order_relaxed);
         }
-        Retired r{};
+        if (changes.empty())
+        {
+            return;
+        }
+        // Coalesce overlapping/adjacent mapping notifications before scanning `images_` so scattered page-mapping
+        // bursts do not repeatedly traverse the same red-black tree neighborhood.
+        std::sort(changes.begin(), changes.end(),
+                  [](const platform::WriteRange& a, const platform::WriteRange& b) { return a.addr < b.addr; });
+        size_t merged_n = 0;
         for (const platform::WriteRange& c : changes)
         {
-            const uint64_t from = c.addr > max_guest_span_ ? c.addr - max_guest_span_ : 0;
-            for (auto it = images_.lower_bound(from); it != images_.end() && it->first < c.addr + c.size;)
+            if (c.size == 0)
+            {
+                continue;
+            }
+            const uint64_t c_end = c.addr > UINT64_MAX - c.size ? UINT64_MAX : c.addr + c.size;
+            if (merged_n > 0)
+            {
+                platform::WriteRange& prev = changes[merged_n - 1];
+                const uint64_t prev_end = prev.addr > UINT64_MAX - prev.size ? UINT64_MAX : prev.addr + prev.size;
+                if (c.addr <= prev_end)
+                {
+                    if (c_end > prev_end)
+                    {
+                        prev.size = c_end - prev.addr;
+                    }
+                    continue;
+                }
+            }
+            changes[merged_n++] = {c.addr, c_end - c.addr};
+        }
+        changes.resize(merged_n);
+
+        Retired r{};
+        std::vector<std::pair<uint64_t, uint64_t>> retired_vas;
+        auto mark_dirty = [&](VkGuestImage& img) {
+            img.mapping_dirty = true;
+            dirty_images_.insert(&img);
+            // Unwatch immediately so remapped/unmapped pages never remain in WriteTracker's coalesced uffd spans
+            // and poison subsequent harvest() calls. The next prepare() reloads and re-watches resident pages.
+            if (img.watch)
+            {
+                unwatchLocked(img);
+            }
+            img.watch_stale = false;
+        };
+        for (const platform::WriteRange& c : changes)
+        {
+            const uint64_t c_end = c.addr > UINT64_MAX - c.size ? UINT64_MAX : c.addr + c.size;
+            const uint64_t from = c.addr > max_small_guest_span_ ? c.addr - max_small_guest_span_ : 0;
+            for (auto it = images_.lower_bound(from); it != images_.end() && it->first < c_end;)
             {
                 VkGuestImage& img = *it->second;
                 const uint64_t span = std::max(img.upload_bytes, img.guest_span);
-                if (span > 0 && img.desc.va + span > c.addr)
+                const uint64_t img_end = img.desc.va > UINT64_MAX - span ? UINT64_MAX : img.desc.va + span;
+                if (span > 0 && img_end > c.addr)
                 {
                     if (img.zero_copy)
                     {
                         // Zero-copy images bind directly to the old physical pages: retire so the next acquire
                         // imports the newly mapped pages.
+                        retired_vas.emplace_back(img.desc.va, span);
                         detachImageLocked(*it->second);
                         r.images.push_back(std::move(it->second));
                         it = images_.erase(it);
                         continue;
                     }
-                    img.mapping_dirty = true;
-                    dirty_images_.insert(&img);
-                    if (img.watch)
-                    {
-                        img.watch_stale = true;
-                    }
+                    mark_dirty(img);
                 }
                 ++it;
             }
+            if (!large_images_.empty())
+            {
+                std::vector<VkGuestImage*> to_retire;
+                for (VkGuestImage* img : large_images_)
+                {
+                    const uint64_t span = std::max(img->upload_bytes, img->guest_span);
+                    const uint64_t img_end = img->desc.va > UINT64_MAX - span ? UINT64_MAX : img->desc.va + span;
+                    if (img->desc.va < c_end && img_end > c.addr)
+                    {
+                        if (img->zero_copy)
+                        {
+                            to_retire.push_back(img);
+                        }
+                        else
+                        {
+                            mark_dirty(*img);
+                        }
+                    }
+                }
+                for (VkGuestImage* target : to_retire)
+                {
+                    retireImagePtrLocked(target, r.images, retired_vas);
+                }
+            }
         }
+
         if (!r.images.empty())
         {
             generation_.fetch_add(1, std::memory_order_relaxed);
-            replace_generation_.fetch_add(1, std::memory_order_release);
+            for (const auto& [r_va, r_span] : retired_vas)
+            {
+                const uint64_t new_gen = replace_generation_.fetch_add(1, std::memory_order_release) + 1u;
+                noteRetiredImageRangeLocked(new_gen, r_va, r_span);
+            }
             r.marks = vk_.queueMarks();
             retired_.push_back(std::move(r));
         }
@@ -1411,23 +2102,33 @@ namespace ame::xbox::d3d12
     void VkImageCache::trackGuestWrites(VkGuestImage& img, bool watchable)
     {
         img.partial_upload = false;
-        img.guest_span = std::max(img.guest_span, img.upload_bytes);
-        max_guest_span_ = std::max(max_guest_span_, img.guest_span);
+        noteImageSpanLocked(img, img.upload_bytes);
         platform::WriteTracker& tracker = platform::WriteTracker::instance();
-        if (img.watch && img.watch_stale)
+        if (img.watch && (img.watch_stale || !watchable || !img.partial_watch_ranges.empty() ||
+                          !tracker.isWatchIntact(img.watch)))
         {
             unwatchLocked(img);
         }
-        if (img.watch && !watchable)
+
+        if (img.watch)
         {
-            unwatchLocked(img);
+            // Acknowledge any writes queued before this upload and re-arm WP before guest bytes are read.
+            (void)tracker.takeWritten(img.watch);
         }
-        if (!img.watch && watchable && tracker.mode() != platform::WriteTracking::none)
+        else if (watchable && tracker.mode() != platform::WriteTracking::none)
         {
             std::vector<platform::WriteRange> ranges{{img.desc.va, img.upload_bytes}};
             if (alias_source_)
             {
-                alias_source_(img.desc.va, img.upload_bytes, ranges);
+                std::vector<platform::WriteRange> aliases;
+                alias_source_(img.desc.va, img.upload_bytes, aliases);
+                for (const platform::WriteRange& a : aliases)
+                {
+                    if (!vk_.usesHostPointerForRange(a.addr, a.size))
+                    {
+                        ranges.push_back(a);
+                    }
+                }
             }
             img.watch = tracker.watch(ranges);
             if (img.watch)
@@ -1449,39 +2150,92 @@ namespace ame::xbox::d3d12
     {
         img.partial_upload = true;
         img.upload_bytes = 0;
-        max_guest_span_ = std::max(max_guest_span_, img.guest_span);
+        noteImageSpanLocked(img, img.guest_span);
         platform::WriteTracker& tracker = platform::WriteTracker::instance();
-        if (img.watch)
+        std::vector<platform::WriteRange> merged;
+        merged.reserve(mapped_ranges.size());
+        for (const platform::WriteRange& r : mapped_ranges)
         {
-            unwatchLocked(img);
-        }
-        img.watch_stale = false;
-        if (!mapped_ranges.empty() && watchable && tracker.mode() != platform::WriteTracking::none)
-        {
-            std::vector<platform::WriteRange> ranges(mapped_ranges.begin(), mapped_ranges.end());
-            if (alias_source_)
+            if (r.size > 0 && r.addr <= UINT64_MAX - r.size)
             {
-                for (const platform::WriteRange& r : mapped_ranges)
+                merged.push_back(r);
+            }
+        }
+        std::sort(merged.begin(), merged.end(),
+                  [](const platform::WriteRange& a, const platform::WriteRange& b) { return a.addr < b.addr; });
+        size_t out_n = 0;
+        for (size_t i = 0; i < merged.size(); ++i)
+        {
+            const platform::WriteRange& cur = merged[i];
+            if (out_n > 0)
+            {
+                platform::WriteRange& prev = merged[out_n - 1];
+                const uint64_t prev_end = prev.addr + prev.size;
+                if (cur.addr <= prev_end)
                 {
-                    alias_source_(r.addr, r.size, ranges);
+                    const uint64_t cur_end = cur.addr + cur.size;
+                    if (cur_end > prev_end)
+                    {
+                        prev.size = cur_end - prev.addr;
+                    }
+                    continue;
                 }
             }
-            img.watch = tracker.watch(ranges);
+            merged[out_n++] = cur;
+        }
+        merged.resize(out_n);
+
+        const bool keep_existing = img.watch && !img.watch_stale && watchable && !merged.empty() &&
+                                   img.partial_watch_ranges == merged && tracker.isWatchIntact(img.watch);
+        if (keep_existing)
+        {
+            (void)tracker.takeWritten(img.watch);
+        }
+        else
+        {
             if (img.watch)
             {
-                by_watch_[img.watch] = &img;
+                unwatchLocked(img);
+            }
+            img.watch_stale = false;
+            if (!merged.empty() && watchable && tracker.mode() != platform::WriteTracking::none)
+            {
+                std::vector<platform::WriteRange> ranges = merged;
+                if (alias_source_)
+                {
+                    std::vector<platform::WriteRange> aliases;
+                    for (const platform::WriteRange& r : merged)
+                    {
+                        aliases.clear();
+                        alias_source_(r.addr, r.size, aliases);
+                        for (const platform::WriteRange& a : aliases)
+                        {
+                            if (!vk_.usesHostPointerForRange(a.addr, a.size))
+                            {
+                                ranges.push_back(a);
+                            }
+                        }
+                    }
+                }
+                img.watch = tracker.watch(ranges);
+                if (img.watch)
+                {
+                    by_watch_[img.watch] = &img;
+                    img.partial_watch_ranges = std::move(merged);
+                }
             }
         }
         img.checked_submission = submission_.load(std::memory_order_relaxed);
         img.checked_frame = frame_.load(std::memory_order_relaxed);
     }
 
-    bool VkImageCache::harvestGuestWrites(std::vector<VkGuestImage*>& dirty_out)
+    bool VkImageCache::harvestGuestWrites(std::vector<VkGuestImage*>& dirty_out,
+                                          platform::WriteTracker::HarvestStats* stats)
     {
         applyMappingChangesLocked();
         auto& tracker = platform::WriteTracker::instance();
         std::vector<platform::WriteTracker::WatchId> pending;
-        if (!tracker.harvest(pending))
+        if (!tracker.harvest(pending, stats))
         {
             return false;
         }
@@ -1605,7 +2359,9 @@ namespace ame::xbox::d3d12
         }
         const auto t_start = std::chrono::steady_clock::now();
         const bool can_split = split && static_cast<bool>(split->split_cb);
+        const bool use_cpu_detile = cpu_detile_enabled_ && after_submission && split && split->allow_cpu_detile;
         uint32_t chunks_submitted = 1;
+        uint32_t cpu_zero_tasks = 0;
 
         // Deduplicate items within the batch, combining load flags (load = load_a || load_b).
         std::vector<std::pair<VkGuestImage*, bool>> unique_items;
@@ -1684,11 +2440,20 @@ namespace ame::xbox::d3d12
         {
             VkImage image{VK_NULL_HANDLE};
             DetileParams params{};
+            CpuDetileTask cpu{};
             uint32_t groups[3]{};
             VkBufferImageCopy copy{};
             VkDeviceSize dst_bytes{0};
         };
+        struct CpuLinearCopy
+        {
+            VkImage image{VK_NULL_HANDLE};
+            const uint8_t* src{nullptr};
+            VkDeviceSize bytes{0};
+            VkBufferImageCopy copy{};
+        };
         std::vector<DetileTask> detile_tasks;
+        std::vector<CpuLinearCopy> cpu_linear_copies;
         VkDeviceSize total_detile_bytes = 0;
         VkDeviceSize max_single_task_bytes = 0;
         uint32_t uploaded_images = 0;
@@ -1778,8 +2543,7 @@ namespace ame::xbox::d3d12
             {
                 continue;
             }
-            img->guest_span = std::max(img->guest_span, total_guest_bytes);
-            max_guest_span_ = std::max(max_guest_span_, img->guest_span);
+            noteImageSpanLocked(*img, total_guest_bytes);
 
             const RangeMapping map_state =
                 mapping_query_ ? mapping_query_(d.va, total_guest_bytes) : RangeMapping::full;
@@ -1792,7 +2556,7 @@ namespace ame::xbox::d3d12
                 continue;
             }
 
-            std::vector<VkBufferImageCopy> full_regions; // straight from guest memory when map_state == full
+            std::vector<std::pair<VkBufferImageCopy, uint64_t>> full_regions; // (copy, byte span) when map_state == full
             struct PlannedDetile
             {
                 DetileTask task{};
@@ -1810,37 +2574,68 @@ namespace ame::xbox::d3d12
                                          uint64_t last) -> PlannedDetile {
                 PlannedDetile pd{};
                 pd.task.image = img->image;
-                DetileParams& p = pd.task.params;
+
                 const uint32_t bpe_log2 = static_cast<uint32_t>(std::countr_zero(d.texel_bytes));
-                p.src_slice_bytes = static_cast<uint32_t>(l->array_slice_bytes);
-                p.dst_row_bytes = static_cast<uint32_t>(alignUp(uint64_t{w_blocks} * d.texel_bytes, 4));
-                p.dst_depth_bytes = p.dst_row_bytes * h_blocks;
-                p.dst_slice_bytes = p.dst_depth_bytes * extent.depth;
-                p.width = w_blocks;
-                p.height = h_blocks;
-                p.depth = extent.depth;
-                p.layers = layers;
-                p.pitch_blocks = lm.pitch_elements >> sp.x_bits;
-                p.origin = lm.tail_x | (lm.tail_y << 11) | (lm.tail_z << 22);
-                p.shape = bpe_log2 | (sp.block_bits << 4) | (sp.x_bits << 9) | (sp.y_bits << 14) | (sp.z_bits << 19);
-                for (uint32_t b = 0; b < SwizzlePattern::kAxisBits; ++b)
-                {
-                    const uint32_t shift = b % 2 * 16;
-                    p.offsets[b / 2] |= uint32_t{sp.x_offset[b]} << shift;
-                    p.offsets[8 + b / 2] |= uint32_t{sp.y_offset[b]} << shift;
-                    p.offsets[16 + b / 2] |= uint32_t{sp.z_offset[b]} << shift;
-                }
+                const uint32_t dst_row_bytes = static_cast<uint32_t>(alignUp(uint64_t{w_blocks} * d.texel_bytes, 4));
+                const uint32_t dst_depth_bytes = dst_row_bytes * h_blocks;
+                const uint32_t dst_slice_bytes = dst_depth_bytes * extent.depth;
+
                 pd.src_offset = l->blockBase(m);
                 pd.src_end = alignUp(last + 1, uint64_t{1} << sp.block_bits);
-                const uint32_t row_words = bpe_log2 >= 2 ? w_blocks : (p.dst_row_bytes / 4);
-                pd.task.groups[0] = (row_words + kDetileGroup - 1) / kDetileGroup;
-                pd.task.groups[1] = (h_blocks + kDetileGroup - 1) / kDetileGroup;
-                pd.task.groups[2] = extent.depth * layers;
-                pd.task.copy.bufferRowLength = p.dst_row_bytes / d.texel_bytes * block;
+
+                if (use_cpu_detile)
+                {
+                    CpuDetileTask& ct = pd.task.cpu;
+                    ct.src = reinterpret_cast<const uint8_t*>(d.va + pd.src_offset);
+                    ct.src_limit = pd.src_end > pd.src_offset ? (pd.src_end - pd.src_offset) : 0u;
+                    ct.bpe = d.texel_bytes;
+                    ct.width = w_blocks;
+                    ct.height = h_blocks;
+                    ct.depth = extent.depth;
+                    ct.layers = layers;
+                    ct.src_slice_bytes = static_cast<uint32_t>(l->array_slice_bytes);
+                    ct.dst_row_bytes = dst_row_bytes;
+                    ct.dst_depth_bytes = dst_depth_bytes;
+                    ct.dst_slice_bytes = dst_slice_bytes;
+                    ct.pitch_elements = lm.pitch_elements;
+                    ct.tail_x = lm.tail_x;
+                    ct.tail_y = lm.tail_y;
+                    ct.tail_z = lm.tail_z;
+                    ct.pattern = &sp;
+                }
+                else
+                {
+                    DetileParams& p = pd.task.params;
+                    p.src_slice_bytes = static_cast<uint32_t>(l->array_slice_bytes);
+                    p.dst_row_bytes = dst_row_bytes;
+                    p.dst_depth_bytes = dst_depth_bytes;
+                    p.dst_slice_bytes = dst_slice_bytes;
+                    p.width = w_blocks;
+                    p.height = h_blocks;
+                    p.depth = extent.depth;
+                    p.layers = layers;
+                    p.pitch_blocks = lm.pitch_elements >> sp.x_bits;
+                    p.origin = lm.tail_x | (lm.tail_y << 11) | (lm.tail_z << 22);
+                    p.shape = bpe_log2 | (sp.block_bits << 4) | (sp.x_bits << 9) | (sp.y_bits << 14) |
+                              (sp.z_bits << 19);
+                    for (uint32_t b = 0; b < SwizzlePattern::kAxisBits; ++b)
+                    {
+                        const uint32_t shift = b % 2 * 16;
+                        p.offsets[b / 2] |= uint32_t{sp.x_offset[b]} << shift;
+                        p.offsets[8 + b / 2] |= uint32_t{sp.y_offset[b]} << shift;
+                        p.offsets[16 + b / 2] |= uint32_t{sp.z_offset[b]} << shift;
+                    }
+                    const uint32_t row_words = bpe_log2 >= 2 ? w_blocks : (dst_row_bytes / 4);
+                    pd.task.groups[0] = (row_words + kDetileGroup - 1) / kDetileGroup;
+                    pd.task.groups[1] = (h_blocks + kDetileGroup - 1) / kDetileGroup;
+                    pd.task.groups[2] = extent.depth * layers;
+                }
+
+                pd.task.copy.bufferRowLength = dst_row_bytes / d.texel_bytes * block;
                 pd.task.copy.bufferImageHeight = h_blocks * block;
                 pd.task.copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, layers};
                 pd.task.copy.imageExtent = extent;
-                pd.task.dst_bytes = uint64_t{p.dst_slice_bytes} * layers;
+                pd.task.dst_bytes = uint64_t{dst_slice_bytes} * layers;
                 return pd;
             };
 
@@ -1875,13 +2670,22 @@ namespace ame::xbox::d3d12
                                 {
                                     continue; // unmapped mip of a streamed virtual texture
                                 }
-                                auto mr = vk_.resolve(mip_va, mip_bytes);
-                                if (!mr)
+
+                                if (use_cpu_detile)
                                 {
-                                    continue;
+                                    partial_any_gpu_writes =
+                                        partial_any_gpu_writes || vk_.usesHostPointerForRange(mip_va, mip_bytes);
                                 }
-                                pd.task.params.src = mr->address;
-                                partial_any_gpu_writes = partial_any_gpu_writes || mr->gpu_use_writes_pages;
+                                else
+                                {
+                                    auto mr = vk_.resolve(mip_va, mip_bytes);
+                                    if (!mr)
+                                    {
+                                        continue;
+                                    }
+                                    pd.task.params.src = mr->address;
+                                    partial_any_gpu_writes = partial_any_gpu_writes || mr->gpu_use_writes_pages;
+                                }
                                 partial_watch_ranges.push_back({mip_va, mip_bytes});
                             }
                             img_detiled.push_back(pd);
@@ -1928,7 +2732,19 @@ namespace ame::xbox::d3d12
                             {
                                 continue;
                             }
-                            if (auto mr = vk_.resolve(slice_va, span))
+                            if (use_cpu_detile)
+                            {
+                                VkBufferImageCopy mc = c;
+                                mc.bufferOffset = 0;
+                                cpu_linear_copies.push_back(
+                                    {img->image, reinterpret_cast<const uint8_t*>(slice_va), span, mc});
+                                ++partial_row_copies;
+                                img_linear_bytes += span;
+                                partial_any_gpu_writes =
+                                    partial_any_gpu_writes || vk_.usesHostPointerForRange(slice_va, span);
+                                partial_watch_ranges.push_back({slice_va, span});
+                            }
+                            else if (auto mr = vk_.resolve(slice_va, span))
                             {
                                 VkBufferImageCopy mc = c;
                                 mc.bufferOffset = mr->offset;
@@ -1941,7 +2757,7 @@ namespace ame::xbox::d3d12
                         }
                         else
                         {
-                            full_regions.push_back(c);
+                            full_regions.emplace_back(c, span);
                             img_linear_bytes += span;
                         }
                     }
@@ -1967,7 +2783,18 @@ namespace ame::xbox::d3d12
                         const uint64_t mip_va = d.va + offset;
                         if (bytes > 0 && mapping_query_(mip_va, bytes) == RangeMapping::full)
                         {
-                            if (auto mr = vk_.resolve(mip_va, bytes))
+                            if (use_cpu_detile)
+                            {
+                                c.bufferOffset = 0;
+                                cpu_linear_copies.push_back(
+                                    {img->image, reinterpret_cast<const uint8_t*>(mip_va), bytes, c});
+                                ++partial_row_copies;
+                                img_linear_bytes += bytes;
+                                partial_any_gpu_writes =
+                                    partial_any_gpu_writes || vk_.usesHostPointerForRange(mip_va, bytes);
+                                partial_watch_ranges.push_back({mip_va, bytes});
+                            }
+                            else if (auto mr = vk_.resolve(mip_va, bytes))
                             {
                                 c.bufferOffset = mr->offset;
                                 vkCmdCopyBufferToImage(cb, mr->buffer, img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
@@ -1980,7 +2807,7 @@ namespace ame::xbox::d3d12
                     }
                     else
                     {
-                        full_regions.push_back(c);
+                        full_regions.emplace_back(c, bytes);
                         img_linear_bytes += bytes;
                     }
                     offset += bytes;
@@ -1994,10 +2821,13 @@ namespace ame::xbox::d3d12
                 if (partial_row_copies > 0)
                 {
                     linear_copies_total += static_cast<uint32_t>(partial_row_copies);
-                    chunk_linear_copies += static_cast<uint32_t>(partial_row_copies);
-                    chunk_linear_bytes += img_linear_bytes;
                     total_linear_bytes += img_linear_bytes;
-                    maybe_split_linear();
+                    if (!use_cpu_detile)
+                    {
+                        chunk_linear_copies += static_cast<uint32_t>(partial_row_copies);
+                        chunk_linear_bytes += img_linear_bytes;
+                        maybe_split_linear();
+                    }
                 }
                 for (const PlannedDetile& pd : img_detiled)
                 {
@@ -2010,6 +2840,38 @@ namespace ame::xbox::d3d12
             else
             {
                 logUpload(d, img_detiled.size(), full_regions.size());
+
+                // On the CPU-detile path, stage both tiled and linear levels directly from host RAM into pooled
+                // CpuStagingBuffers, avoiding thousands of vk_.resolve() BO imports into RADV's global_bo_list.
+                if (use_cpu_detile)
+                {
+                    img->upload_bytes = total_guest_bytes;
+                    trackGuestWrites(*img, !vk_.usesHostPointerForRange(d.va, total_guest_bytes));
+
+                    for (const auto& [c, span] : full_regions)
+                    {
+                        if (span == 0)
+                        {
+                            continue;
+                        }
+                        VkBufferImageCopy mc = c;
+                        mc.bufferOffset = 0;
+                        cpu_linear_copies.push_back(
+                            {img->image, reinterpret_cast<const uint8_t*>(d.va + c.bufferOffset), span, mc});
+                    }
+                    linear_copies_total += static_cast<uint32_t>(full_regions.size());
+                    total_linear_bytes += img_linear_bytes;
+
+                    for (const PlannedDetile& pd : img_detiled)
+                    {
+                        const VkDeviceSize need = alignUp(pd.task.dst_bytes, 16);
+                        total_detile_bytes += need;
+                        max_single_task_bytes = std::max(max_single_task_bytes, need);
+                        detile_tasks.push_back(pd.task);
+                    }
+                    continue;
+                }
+
                 auto range = vk_.resolve(d.va, total_guest_bytes);
                 if (!range)
                 {
@@ -2017,23 +2879,32 @@ namespace ame::xbox::d3d12
                 }
                 img->upload_bytes = total_guest_bytes;
                 trackGuestWrites(*img, !range->gpu_use_writes_pages);
+
                 if (!full_regions.empty())
                 {
-                    for (auto& c : full_regions)
+                    std::vector<VkBufferImageCopy> resolved_regions;
+                    resolved_regions.reserve(full_regions.size());
+                    for (const auto& [c, span] : full_regions)
                     {
-                        c.bufferOffset += range->offset;
+                        VkBufferImageCopy rc = c;
+                        rc.bufferOffset += range->offset;
+                        resolved_regions.push_back(rc);
                     }
                     vkCmdCopyBufferToImage(cb, range->buffer, img->image, VK_IMAGE_LAYOUT_GENERAL,
-                                           static_cast<uint32_t>(full_regions.size()), full_regions.data());
-                    linear_copies_total += static_cast<uint32_t>(full_regions.size());
-                    chunk_linear_copies += static_cast<uint32_t>(full_regions.size());
+                                           static_cast<uint32_t>(resolved_regions.size()), resolved_regions.data());
+                    linear_copies_total += static_cast<uint32_t>(resolved_regions.size());
+                    chunk_linear_copies += static_cast<uint32_t>(resolved_regions.size());
                     chunk_linear_bytes += img_linear_bytes;
                     total_linear_bytes += img_linear_bytes;
                     maybe_split_linear();
                 }
+
                 for (PlannedDetile& pd : img_detiled)
                 {
-                    pd.task.params.src = range->address + pd.src_offset;
+                    if (!use_cpu_detile)
+                    {
+                        pd.task.params.src = range->address + pd.src_offset;
+                    }
                     const VkDeviceSize need = alignUp(pd.task.dst_bytes, 16);
                     total_detile_bytes += need;
                     max_single_task_bytes = std::max(max_single_task_bytes, need);
@@ -2050,28 +2921,227 @@ namespace ame::xbox::d3d12
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
                 AME_LOG_INFO("d3d12_xs",
                              "image prepareBatch: %u uploaded (%zu unique, %u BC, %llu zero-copy total), modes[lin=%u "
-                             "4kS=%u 64kS=%u 64kD=%u X=%u oth=%u], %zu detile tasks (%.1f MiB), %u linear copies "
-                             "(%.1f MiB), %u chunk(s) in %.1f ms",
+                             "4kS=%u 64kS=%u 64kD=%u X=%u oth=%u], %zu %s detile tasks (%.1f MiB, %u zero), %u linear "
+                             "copies (%.1f MiB), %u chunk(s) in %.1f ms",
                              uploaded_images, unique_items.size(), bc_images,
                              static_cast<unsigned long long>(zero_copy_images_.load(std::memory_order_relaxed)),
                              mode_linear, mode_4k_s, mode_64k_s, mode_64k_d, mode_x, mode_other, detile_tasks.size(),
-                             static_cast<double>(total_detile_bytes) / (1024.0 * 1024.0), linear_copies_total,
-                             static_cast<double>(total_linear_bytes) / (1024.0 * 1024.0), chunks_submitted, elapsed_ms);
+                             use_cpu_detile ? "cpu" : "gpu",
+                             static_cast<double>(total_detile_bytes) / (1024.0 * 1024.0), cpu_zero_tasks,
+                             linear_copies_total, static_cast<double>(total_linear_bytes) / (1024.0 * 1024.0),
+                             chunks_submitted, elapsed_ms);
             }
         };
 
-        // Phase 3: Detile all queued tiled mips through a single bounded reusable scratch buffer in waves.
-        if (detile_tasks.empty())
+        // Phase 3: Stage linear copies and detile all queued tiled mips into staging buffers and copy to images.
+        if (detile_tasks.empty() && cpu_linear_copies.empty())
         {
             log_large_batch();
             return;
         }
-        const VkDeviceSize scratch_cap =
-            (can_split && split->max_bytes_per_chunk != 0) ? std::min(kBatchScratchTarget, split->max_bytes_per_chunk)
-                                                           : kBatchScratchTarget;
+
+        if (use_cpu_detile)
+        {
+            VkDeviceSize chunk_cap = kBatchScratchTarget;
+            if (can_split && split->max_bytes_per_chunk != 0)
+            {
+                chunk_cap = std::min(kBatchScratchTarget, split->max_bytes_per_chunk);
+            }
+            const uint32_t max_tasks = (can_split && split->max_tasks_per_chunk != 0) ? split->max_tasks_per_chunk : 0u;
+
+            std::vector<VkBufferImageCopy> merged_copies;
+
+            // Stage linear subresources into pooled CpuStagingBuffers in chunks (zero vk_.resolve() BO churn).
+            size_t lin_idx = 0;
+            while (lin_idx < cpu_linear_copies.size())
+            {
+                if (vk_.deviceLost())
+                {
+                    break;
+                }
+
+                size_t end = lin_idx;
+                VkDeviceSize wave_bytes = 0;
+                uint32_t wave_count = 0;
+                while (end < cpu_linear_copies.size())
+                {
+                    const VkDeviceSize need = alignUp(cpu_linear_copies[end].bytes, 16);
+                    const bool over_bytes = wave_count > 0 && wave_bytes + need > chunk_cap;
+                    const bool over_tasks = max_tasks != 0 && wave_count >= max_tasks;
+                    if (over_bytes || over_tasks)
+                    {
+                        break;
+                    }
+                    wave_bytes += need;
+                    ++wave_count;
+                    ++end;
+                }
+
+                const bool wait_if_busy = can_split && chunks_submitted > 1u;
+                std::optional<CpuStagingBuffer> staging = acquireCpuStaging(wave_bytes, wait_if_busy);
+                if (!staging)
+                {
+                    break;
+                }
+
+                VkDeviceSize cursor = 0;
+                for (size_t k = lin_idx; k < end; ++k)
+                {
+                    CpuLinearCopy& lc = cpu_linear_copies[k];
+                    const VkDeviceSize need = alignUp(lc.bytes, 16);
+                    std::memcpy(staging->mapped + cursor, lc.src, static_cast<size_t>(lc.bytes));
+                    lc.copy.bufferOffset = cursor;
+                    cursor += need;
+                }
+
+                size_t k = lin_idx;
+                while (k < end)
+                {
+                    const VkImage target = cpu_linear_copies[k].image;
+                    merged_copies.clear();
+                    while (k < end && cpu_linear_copies[k].image == target)
+                    {
+                        merged_copies.push_back(cpu_linear_copies[k].copy);
+                        ++k;
+                    }
+                    vkCmdCopyBufferToImage(cb, staging->buffer, target, VK_IMAGE_LAYOUT_GENERAL,
+                                           static_cast<uint32_t>(merged_copies.size()), merged_copies.data());
+                }
+
+                after_submission->push_back([this, s = *staging] { releaseCpuStaging(s); });
+                lin_idx = end;
+
+                const bool more_work = lin_idx < cpu_linear_copies.size() || !detile_tasks.empty();
+                if (more_work && can_split)
+                {
+                    VkCommandBuffer next = split->split_cb();
+                    if (next == VK_NULL_HANDLE)
+                    {
+                        if (vk_.deviceLost())
+                        {
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        cb = next;
+                        ++chunks_submitted;
+                    }
+                }
+            }
+
+            std::vector<CpuDetileTask> wave_cpu;
+            size_t idx = 0;
+
+            while (idx < detile_tasks.size())
+            {
+                if (vk_.deviceLost())
+                {
+                    break;
+                }
+
+                // Pack one chunk of tasks bounded by staging chunk cap and max_tasks_per_chunk.
+                size_t end = idx;
+                VkDeviceSize wave_bytes = 0;
+                uint32_t wave_count = 0;
+                while (end < detile_tasks.size())
+                {
+                    const VkDeviceSize need = alignUp(detile_tasks[end].dst_bytes, 16);
+                    const bool over_bytes = wave_count > 0 && wave_bytes + need > chunk_cap;
+                    const bool over_tasks = max_tasks != 0 && wave_count >= max_tasks;
+                    if (over_bytes || over_tasks)
+                    {
+                        break;
+                    }
+                    wave_bytes += need;
+                    ++wave_count;
+                    ++end;
+                }
+
+                const bool wait_if_busy = can_split && chunks_submitted > 1u;
+                std::optional<CpuStagingBuffer> staging = acquireCpuStaging(wave_bytes, wait_if_busy);
+                if (!staging)
+                {
+                    undetiled_levels_.fetch_add(detile_tasks.size() - idx, std::memory_order_relaxed);
+                    break;
+                }
+
+                wave_cpu.clear();
+                wave_cpu.reserve(wave_count);
+                VkDeviceSize cursor = 0;
+                for (size_t k = idx; k < end; ++k)
+                {
+                    DetileTask& t = detile_tasks[k];
+                    const VkDeviceSize need = alignUp(t.dst_bytes, 16);
+                    t.cpu.dst = staging->mapped + cursor;
+                    t.copy.bufferOffset = cursor;
+                    wave_cpu.push_back(t.cpu);
+                    cursor += need;
+                }
+
+                cpu_detile_pool_.runBatch(wave_cpu);
+
+                for (const CpuDetileTask& ct : wave_cpu)
+                {
+                    if (ct.all_zero)
+                    {
+                        ++cpu_zero_tasks;
+                    }
+                }
+
+                size_t k = idx;
+                while (k < end)
+                {
+                    const VkImage target = detile_tasks[k].image;
+                    merged_copies.clear();
+                    while (k < end && detile_tasks[k].image == target)
+                    {
+                        merged_copies.push_back(detile_tasks[k].copy);
+                        ++k;
+                    }
+                    vkCmdCopyBufferToImage(cb, staging->buffer, target, VK_IMAGE_LAYOUT_GENERAL,
+                                           static_cast<uint32_t>(merged_copies.size()), merged_copies.data());
+                }
+
+                after_submission->push_back([this, s = *staging] { releaseCpuStaging(s); });
+                detiled_levels_.fetch_add(wave_count, std::memory_order_relaxed);
+                idx = end;
+
+                if (idx < detile_tasks.size() && can_split)
+                {
+                    VkCommandBuffer next = split->split_cb();
+                    if (next == VK_NULL_HANDLE)
+                    {
+                        if (vk_.deviceLost())
+                        {
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        cb = next;
+                        ++chunks_submitted;
+                    }
+                }
+            }
+
+            log_large_batch();
+            return;
+        }
+
+        VkDeviceSize scratch_cap = kBatchScratchTarget;
+        if (can_split && split->max_bytes_per_chunk != 0)
+        {
+            scratch_cap = std::min(kBatchScratchTarget, split->max_bytes_per_chunk);
+        }
+
         const VkDeviceSize scratch_target =
             std::min(total_detile_bytes, std::max(scratch_cap, max_single_task_bytes));
-        std::optional<StagingBuffer> staging = detileReady() ? acquireStaging(scratch_target) : std::nullopt;
+        std::optional<StagingBuffer> staging;
+        if (detileReady())
+        {
+            staging = acquireStaging(scratch_target);
+        }
         if (!staging)
         {
             undetiled_levels_.fetch_add(detile_tasks.size(), std::memory_order_relaxed);
@@ -2214,9 +3284,11 @@ namespace ame::xbox::d3d12
         {
             return;
         }
+        reapLocked();
         const uint64_t end = va > UINT64_MAX - size ? UINT64_MAX : va + size;
-        const uint64_t from = va > max_guest_span_ ? va - max_guest_span_ : 0;
+        const uint64_t from = va > max_small_guest_span_ ? va - max_small_guest_span_ : 0;
         Retired r{};
+        std::vector<std::pair<uint64_t, uint64_t>> retired_vas;
         for (auto it = images_.lower_bound(from); it != images_.end() && it->first < end;)
         {
             const VkGuestImage& img = *it->second;
@@ -2225,6 +3297,7 @@ namespace ame::xbox::d3d12
             const uint64_t img_end = img.desc.va > UINT64_MAX - span ? UINT64_MAX : img.desc.va + span;
             if (img_end > va)
             {
+                retired_vas.emplace_back(img.desc.va, span);
                 detachImageLocked(*it->second);
                 r.images.push_back(std::move(it->second));
                 it = images_.erase(it);
@@ -2234,10 +3307,32 @@ namespace ame::xbox::d3d12
                 ++it;
             }
         }
+        if (!large_images_.empty())
+        {
+            std::vector<VkGuestImage*> to_retire;
+            for (VkGuestImage* img : large_images_)
+            {
+                const uint64_t span = std::max<uint64_t>({img->upload_bytes, img->guest_span, 1u});
+                const uint64_t img_end = img->desc.va > UINT64_MAX - span ? UINT64_MAX : img->desc.va + span;
+                if (img->desc.va < end && img_end > va)
+                {
+                    to_retire.push_back(img);
+                }
+            }
+            for (VkGuestImage* target : to_retire)
+            {
+                retireImagePtrLocked(target, r.images, retired_vas);
+            }
+        }
+
         if (!r.images.empty())
         {
             generation_.fetch_add(1, std::memory_order_relaxed);
-            replace_generation_.fetch_add(1, std::memory_order_release);
+            for (const auto& [r_va, r_span] : retired_vas)
+            {
+                const uint64_t new_gen = replace_generation_.fetch_add(1, std::memory_order_release) + 1u;
+                noteRetiredImageRangeLocked(new_gen, r_va, r_span);
+            }
             r.marks = vk_.queueMarks();
             retired_.push_back(std::move(r));
         }

@@ -349,10 +349,20 @@ namespace ame::xbox::d3d12
         {
             return import_retire_generation_.load(std::memory_order_acquire);
         }
+        // Appends guest VA ranges [base, size) of imports retired since `last_gen` and writes the current generation
+        // to `cur_gen`. Returns false if the ring overflowed and callers must do a full buffer-slot check.
+        bool retiredImportRangesSince(uint64_t last_gen, uint64_t& cur_gen,
+                                      std::vector<std::pair<uint64_t, uint64_t>>& out);
         // Returns the live GPU device address covering [va, va + size) if already imported; never imports.
         std::optional<VkDeviceAddress> lookupImportedAddress(uint64_t va, uint64_t size);
         // Returns the remaining bytes inside an already-imported range covering `va` (0 if not imported).
         uint64_t importedTailAt(uint64_t va);
+        // True on RADV when [va, va + size) is or would be imported via amdgpu userptr (HOST_ALLOCATION_BIT_EXT),
+        // where arming uffd_wp triggers synchronous amdgpu_mn_invalidate_node() GPU waits during PAGEMAP_SCAN.
+        bool usesHostPointerForRange(uint64_t va, uint64_t size);
+        // Live import diagnostics (for tests and memory residency telemetry).
+        size_t liveImportCount();
+        uint64_t liveImportBytes();
         // Drops imports overlapping [va, va + size); call before guest memory is freed or remapped. Later resolves
         // import the pages anew; the old imports are destroyed once the work submitted so far has completed.
         void forget(uint64_t va, uint64_t size);
@@ -478,6 +488,7 @@ namespace ame::xbox::d3d12
             VkBuffer buffer{VK_NULL_HANDLE};
             VkDeviceAddress address{0};
             ImportKind kind{ImportKind::host_pointer};
+            bool uses_host_pointer{false}; // true if any backing memory came from importHostMemory() (amdgpu userptr)
             std::vector<VkDeviceMemory> backing{}; // a sparse import's own memory, bound over the whole buffer
             // Host views of the physical pages a dma-buf or sparse import pins: freeing one retires the import.
             std::vector<uint64_t> pages{};
@@ -528,9 +539,11 @@ namespace ame::xbox::d3d12
         VkDeviceMemory importDmaBuf(std::span<const VkHostPage> pages, uint32_t type_bits,
                                     VkImage dedicated_image = VK_NULL_HANDLE);
         // Memory for consecutive 64 KiB physical pages: a dma-buf, else a host-pointer import of their host view.
-        VkDeviceMemory importPages(std::span<const VkHostPage> pages, uint32_t type_bits);
+        VkDeviceMemory importPages(std::span<const VkHostPage> pages, uint32_t type_bits,
+                                   bool* used_host_pointer = nullptr);
         bool importPhysicalRange(VkImport& imp); // from the range's physical pages (page_source_)
         void reapRetiredLocked();
+        const VkImport* findCoveringImportLocked(uint64_t va, uint64_t size) const noexcept;
         // Moves an import into `r` (to be pushed to retired_) and returns the next one.
         std::map<uint64_t, VkImport>::iterator retireLocked(std::map<uint64_t, VkImport>::iterator it, RetiredImports& r);
         void linkPagesLocked(const VkImport& imp);
@@ -618,6 +631,10 @@ namespace ame::xbox::d3d12
         // Imports pinning each physical page (by host view address), for releaseHostPage.
         std::unordered_map<uint64_t, std::vector<uint64_t>> page_users_{};
         uint64_t max_import_size_{0};
+        uint64_t live_import_bytes_{0};
+        uint64_t retired_bytes_{0};
+        bool imports_disjoint_{true};
+        bool logged_large_imports_{false};
         uint64_t dma_buf_max_bytes_{0};
         size_t dma_buf_max_parts_{0};
         VkQueue sparse_queue_{VK_NULL_HANDLE};
@@ -664,6 +681,14 @@ namespace ame::xbox::d3d12
         uint64_t import_failures_{0};
         uint64_t import_generation_{0}; // bumped whenever imports_ changes
         std::atomic<uint64_t> import_retire_generation_{0}; // bumped only when an existing import is retired/replaced
+        struct RetiredImportRange
+        {
+            uint64_t gen{0};
+            uint64_t base{0};
+            uint64_t size{0};
+        };
+        static constexpr size_t kRetiredRangeHistory = 1024;
+        std::deque<RetiredImportRange> retired_ranges_{};
         uint64_t table_generation_{~uint64_t{0}};
         VkImport table_{};                // the current address table (memory + buffer)
         VkDeviceSize table_size_{0};

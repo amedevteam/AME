@@ -369,16 +369,19 @@ namespace ame::xbox::d3d12
         auto* heap = reinterpret_cast<QueryHeapObj*>(c.a);
         const uint32_t type = c.xyz[0];
         const uint64_t stride = type == kQueryTypePipelineStatistics ? 11 * 8 : 8;
+
         if (!heap || heap->pool == VK_NULL_HANDLE || c.index > heap->desc.count ||
             c.count > heap->desc.count - c.index)
         {
             return;
         }
+
         auto dst = vk.resolve(c.b, stride * c.count);
         if (!dst)
         {
             return;
         }
+
         fullBarrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         // Only copy slots that have had EndQuery recorded: vkCmdCopyQueryPoolResults with WAIT_BIT hangs
         // forever on an unwritten query slot, whereas xgs12_pc_xs.dll ResolveQueryData never waits (C7).
@@ -468,7 +471,15 @@ namespace ame::xbox::d3d12
             {
                 return e;
             }
-            const VkImageDesc want = dev.imageDescAt(s.va, nullptr);
+            VkImageDesc want{};
+            if (s.resource.dimension != 0 && s.resource.dimension != kResourceDimensionBuffer && s.resource.width != 0)
+            {
+                want = dev.imageDescFromResource(s.va, s.resource, nullptr, false);
+            }
+            else
+            {
+                want = dev.imageDescAt(s.va, nullptr);
+            }
             e.image = dev.images->acquire(want, source ? ImageRole::sampled : ImageRole::storage);
             if (e.image)
             {
@@ -502,9 +513,11 @@ namespace ame::xbox::d3d12
         };
         const Endpoint src = open(p.src, true);
         const Endpoint dst = open(p.dst, false);
+
         recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                             VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
         copies_written = true;
+
         auto extent_of = [](const Endpoint& e) {
             if (e.image)
             {
@@ -514,17 +527,51 @@ namespace ame::xbox::d3d12
             }
             return VkExtent3D{e.footprint.width, e.footprint.height, std::max(1u, e.footprint.depth)};
         };
-        VkExtent3D extent = extent_of(src);
+
+        const VkExtent3D src_max = extent_of(src);
+        const VkExtent3D dst_max = extent_of(dst);
+        VkExtent3D extent = src_max;
         VkOffset3D src_offset{0, 0, 0};
+
         if (p.has_box)
         {
+            if (p.src_box.right <= p.src_box.left || p.src_box.bottom <= p.src_box.top ||
+                p.src_box.back < p.src_box.front)
+            {
+                return;
+            }
             src_offset = {static_cast<int32_t>(p.src_box.left), static_cast<int32_t>(p.src_box.top),
                           static_cast<int32_t>(p.src_box.front)};
             extent = {p.src_box.right - p.src_box.left, p.src_box.bottom - p.src_box.top,
                       std::max(1u, p.src_box.back - p.src_box.front)};
         }
+
         const VkOffset3D dst_offset{static_cast<int32_t>(p.dst_xyz[0]), static_cast<int32_t>(p.dst_xyz[1]),
                                     static_cast<int32_t>(p.dst_xyz[2])};
+
+        const bool src_oob = src_offset.x < 0 || src_offset.y < 0 || src_offset.z < 0 ||
+                             static_cast<uint32_t>(src_offset.x) >= src_max.width ||
+                             static_cast<uint32_t>(src_offset.y) >= src_max.height ||
+                             static_cast<uint32_t>(src_offset.z) >= src_max.depth;
+        const bool dst_oob = dst_offset.x < 0 || dst_offset.y < 0 || dst_offset.z < 0 ||
+                             static_cast<uint32_t>(dst_offset.x) >= dst_max.width ||
+                             static_cast<uint32_t>(dst_offset.y) >= dst_max.height ||
+                             static_cast<uint32_t>(dst_offset.z) >= dst_max.depth;
+        if (src_oob || dst_oob)
+        {
+            return;
+        }
+
+        extent.width = std::min({extent.width, src_max.width - static_cast<uint32_t>(src_offset.x),
+                                 dst_max.width - static_cast<uint32_t>(dst_offset.x)});
+        extent.height = std::min({extent.height, src_max.height - static_cast<uint32_t>(src_offset.y),
+                                  dst_max.height - static_cast<uint32_t>(dst_offset.y)});
+        extent.depth = std::min({extent.depth, src_max.depth - static_cast<uint32_t>(src_offset.z),
+                                 dst_max.depth - static_cast<uint32_t>(dst_offset.z)});
+        if (extent.width == 0 || extent.height == 0 || extent.depth == 0)
+        {
+            return;
+        }
         auto row_length = [](const Endpoint& e) {
             const uint32_t bpp = dxgiFormat(e.footprint.format).bytes;
             const bool bc = (dxgiFormat(e.footprint.format).flags & kFormatBlockCompressed) != 0;

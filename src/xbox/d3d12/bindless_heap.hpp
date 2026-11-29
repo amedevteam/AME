@@ -189,9 +189,12 @@ namespace ame::xbox::d3d12
         void markDirtyLocked(uint64_t cpu_va, uint32_t count, bool is_uav);
         void addActiveImageSlotLocked(uint32_t pool_slot, VkImage handle, bool allow_uav);
         void removeActiveImageSlotLocked(uint32_t pool_slot);
+        void indexResourceSlotVaLocked(uint32_t pool_slot, uint64_t va, uint64_t end);
+        void unindexResourceSlotVaLocked(uint32_t pool_slot);
         void refreshExcludedRangesLocked(HeapMirror& m, std::vector<uint32_t>& retired);
         void scanHeapWritesLocked(HeapMirror& m, bool use_harvested);
-        void refreshStaleResourceSlotsLocked(std::vector<uint32_t>& touched_image_slots);
+        void refreshStaleResourceSlotsLocked(std::vector<uint32_t>& touched_image_slots,
+                                             uint32_t* refreshed_buffers_out = nullptr);
         void destroyHeapMirrorLocked(HeapMirror& m);
 
         Device& dev_;
@@ -228,6 +231,15 @@ namespace ame::xbox::d3d12
         std::vector<uint32_t> res_free_{};
         uint32_t next_res_slot_{1};
         std::unordered_set<uint32_t> active_image_slots_{};
+        std::unordered_set<uint32_t> active_buffer_slots_{};
+        std::unordered_set<uint32_t> stale_res_slots_{};
+        // VA interval index for O(log N + hits) invalidation in onResourceDestroyed/onMappingChanged.
+        // Slots spanning > kLargeSlotSpan go into large_res_slots_ so one multi-GiB buffer cannot widen
+        // max_res_slot_span_ and degrade lower_bound queries across the whole VA space.
+        static constexpr uint64_t kLargeSlotSpan = 16ull << 20;
+        std::multimap<uint64_t, uint32_t> res_slots_by_va_{};
+        std::unordered_set<uint32_t> large_res_slots_{};
+        uint64_t max_res_slot_span_{0};
         std::unordered_set<uint32_t> unready_image_slots_{};
         std::unordered_set<uint32_t> unwatched_image_slots_{};
         std::unordered_map<VkImage, uint32_t> active_image_handle_refs_{};
@@ -238,7 +250,6 @@ namespace ame::xbox::d3d12
         bool last_harvest_ok_{false};
         uint64_t last_unwatched_frame_{0};
         uint64_t last_image_cache_gen_{0};
-        bool has_stale_slots_{false};
 
         std::vector<SamplerPoolSlot> smp_slots_{};
         std::unordered_map<SamplerKey, uint32_t, SamplerKeyHash> smp_by_key_{};

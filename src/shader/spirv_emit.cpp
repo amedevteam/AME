@@ -773,6 +773,10 @@ namespace ame::shader
                     // stay equal in both banks except where a waterfall makes them per lane.
                     allocBankRegisters();
                 }
+                else
+                {
+                    analyzeLaneSpills(c0);
+                }
 
                 if (isGraphics() && gfx().has_done_export)
                 {
@@ -6779,6 +6783,397 @@ namespace ame::shader
                 }
             }
 
+            static bool isGlobalMemOp(ir::OpKind op) noexcept
+            {
+                using K = ir::OpKind;
+                switch (op)
+                {
+                case K::global_load: case K::global_store: case K::global_load_sub: case K::global_store_sub:
+                case K::global_atomic:
+                    return true;
+                default:
+                    return false;
+                }
+            }
+
+            static bool isBufferMemOp(ir::OpKind op) noexcept
+            {
+                using K = ir::OpKind;
+                switch (op)
+                {
+                case K::buffer_load: case K::buffer_store: case K::buffer_atomic_add: case K::buffer_atomic_sub:
+                case K::buffer_atomic_and: case K::buffer_atomic_or: case K::buffer_atomic_xor:
+                case K::buffer_atomic_umin: case K::buffer_atomic_umax: case K::buffer_atomic_smin:
+                case K::buffer_atomic_smax: case K::buffer_atomic_swap: case K::buffer_atomic_cmpswap:
+                case K::buffer_atomic_inc: case K::buffer_atomic_dec: case K::buffer_atomic:
+                case K::buffer_load_sub: case K::buffer_store_sub: case K::buffer_load_format:
+                case K::buffer_store_format:
+                    return true;
+                default:
+                    return false;
+                }
+            }
+
+            static bool isImageMemOp(ir::OpKind op) noexcept
+            {
+                using K = ir::OpKind;
+                switch (op)
+                {
+                case K::image_load: case K::image_store: case K::image_load_mip: case K::image_store_mip:
+                case K::image_sample: case K::image_gather4: case K::image_get_lod: case K::image_get_resinfo:
+                case K::image_atomic: case K::image_bvh_intersect_ray:
+                    return true;
+                default:
+                    return false;
+                }
+            }
+
+            struct LaneShadow
+            {
+                uint32_t val_var{0};
+                uint32_t valid_var{0};
+            };
+
+            static uint32_t laneKey(uint32_t vgpr, uint32_t lane) noexcept
+            {
+                return (vgpr << 6) | (lane & 63u);
+            }
+
+            // Pre-scans the program (!dual_ only) to identify:
+            //  1. Pure SGPR spill VGPRs: VGPRs accessed exclusively via constant-lane scalar v_writelane_b32
+            //     and constant-lane v_readlane_b32 (and not initialized by the stage prologue). Each written
+            //     (vgpr, lane) gets a Function-scope uint32 OpVariable, making spills immune to wave32
+            //     downgrading, partial waves and subgroup broadcasts, and promoting cleanly to SSA.
+            //  2. Non-pure VGPR scalar shadows: for VGPRs that mix constant-lane v_writelane_b32 / v_readlane_b32
+            //     with regular vector ops, each (vgpr, lane) both written and read gets a {val, valid} shadow
+            //     invalidated whenever a non-v_writelane instruction may write that VGPR.
+            void analyzeLaneSpills(uint32_t c0)
+            {
+                if (dual_)
+                {
+                    return;
+                }
+                using Op = ir::OpKind;
+                using K = ir::ValueRef::Kind;
+                bool any_lane_op = false;
+                for (const auto& bb : prog_.blocks)
+                {
+                    for (const auto& ins : bb.insts)
+                    {
+                        if (ins.op == Op::v_writelane_b32 || ins.op == Op::v_readlane_b32)
+                        {
+                            any_lane_op = true;
+                            break;
+                        }
+                    }
+                    if (any_lane_op)
+                    {
+                        break;
+                    }
+                }
+                if (!any_lane_op)
+                {
+                    return;
+                }
+
+                const uint32_t lane_mask = opts_.wave32 ? 31u : 63u;
+                std::vector<uint8_t> non_pure(num_vgprs_, 0u);
+                std::vector<uint64_t> writelane_lanes(num_vgprs_, 0ull);
+                std::vector<uint64_t> readlane_lanes(num_vgprs_, 0ull);
+                auto mark_non_pure = [&](uint32_t first, uint32_t count) {
+                    for (uint32_t k = 0; k < count && first + k < num_vgprs_; ++k)
+                    {
+                        non_pure[first + k] = 1u;
+                    }
+                };
+                auto mark_ref = [&](const ir::ValueRef& ref) {
+                    if (ref.type == K::vgpr)
+                    {
+                        mark_non_pure(ref.reg, std::max<uint32_t>(1u, ref.dwords));
+                    }
+                };
+
+                // Stage-prologue VGPRs hold hardware inputs, so they are never pure SGPR spill registers.
+                switch (opts_.stage)
+                {
+                case ShaderStage::compute:
+                    mark_non_pure(0u, 3u);
+                    break;
+                case ShaderStage::vertex:
+                {
+                    const auto& g = gfx();
+                    mark_non_pure(g.legacy_es ? 5u : 0u, 1u);
+                    mark_non_pure(g.legacy_es ? 8u : 3u, 1u);
+                    for (const auto& a : g.vertex_attributes)
+                    {
+                        mark_non_pure(a.vgpr, std::min<uint32_t>(a.channels, 4u));
+                    }
+                    break;
+                }
+                case ShaderStage::pixel:
+                {
+                    static constexpr uint8_t kVgprs[16] = {2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+                    uint32_t reg = 0u;
+                    const uint32_t addr = gfx().spi_ps_input_addr;
+                    for (uint32_t bit = 0; bit < 16u; ++bit)
+                    {
+                        if (((addr >> bit) & 1u) != 0u)
+                        {
+                            reg += kVgprs[bit];
+                        }
+                    }
+                    mark_non_pure(0u, reg);
+                    break;
+                }
+                case ShaderStage::geometry:
+                    mark_non_pure(0u, 5u);
+                    break;
+                case ShaderStage::mesh:
+                    mark_non_pure(5u, 1u);
+                    break;
+                }
+
+                for (const auto& bb : prog_.blocks)
+                {
+                    for (const auto& ins : bb.insts)
+                    {
+                        if (ins.op == Op::v_movrels_b32 || ins.op == Op::v_movreld_b32 ||
+                            ins.op == Op::v_movrelsd_b32)
+                        {
+                            std::fill(non_pure.begin(), non_pure.end(), 1u);
+                            continue;
+                        }
+                        if (ins.op == Op::v_writelane_b32)
+                        {
+                            const bool clean = ins.dst.type == K::vgpr && ins.dst.reg < num_vgprs_ &&
+                                               ins.src_count >= 2u && ins.src[0].type != K::vgpr &&
+                                               ins.src[1].type == K::imm_u32 && !ins.has_dpp16 && !ins.has_dpp8 &&
+                                               !ins.has_sdwa;
+                            if (clean)
+                            {
+                                const uint32_t lane = ins.src[1].imm & lane_mask;
+                                writelane_lanes[ins.dst.reg] |= (uint64_t{1} << lane);
+                            }
+                            else
+                            {
+                                mark_ref(ins.dst);
+                                for (uint8_t i = 0; i < ins.src_count; ++i)
+                                {
+                                    mark_ref(ins.src[i]);
+                                }
+                            }
+                            continue;
+                        }
+                        if (ins.op == Op::v_readlane_b32)
+                        {
+                            const bool clean = ins.src_count >= 2u && ins.src[0].type == K::vgpr &&
+                                               ins.src[0].reg < num_vgprs_ && ins.src[1].type == K::imm_u32 &&
+                                               ins.dst.type != K::vgpr && !ins.has_dpp16 && !ins.has_dpp8 &&
+                                               !ins.has_sdwa;
+                            if (clean)
+                            {
+                                const uint32_t lane = ins.src[1].imm & lane_mask;
+                                readlane_lanes[ins.src[0].reg] |= (uint64_t{1} << lane);
+                            }
+                            else
+                            {
+                                mark_ref(ins.dst);
+                                for (uint8_t i = 0; i < ins.src_count; ++i)
+                                {
+                                    mark_ref(ins.src[i]);
+                                }
+                            }
+                            continue;
+                        }
+                        if (ins.op == Op::s_swappc_b64 || ins.op == Op::s_setpc_b64)
+                        {
+                            // Vertex fetch attributes are already marked above; s_setpc_b64 writes no VGPRs.
+                            continue;
+                        }
+
+                        mark_ref(ins.dst);
+                        mark_ref(ins.sdst);
+                        for (uint8_t i = 0; i < ins.src_count; ++i)
+                        {
+                            mark_ref(ins.src[i]);
+                        }
+                        if (ins.op == Op::exp_export)
+                        {
+                            for (uint32_t i = 0; i < 4u; ++i)
+                            {
+                                if (((ins.exp_en >> i) & 1u) != 0u)
+                                {
+                                    const uint32_t slot = ins.exp_compr ? i / 2u : i;
+                                    mark_non_pure(ins.exp_vsrc[slot], 1u);
+                                }
+                            }
+                        }
+                        if (isGlobalMemOp(ins.op))
+                        {
+                            const uint32_t dw = std::max<uint32_t>(4u, static_cast<uint32_t>(ins.data_dwords));
+                            mark_non_pure(ins.vaddr, ins.saddr >= 106u ? 2u : 1u);
+                            mark_non_pure(ins.vdata, dw);
+                            if (ins.op == Op::global_atomic)
+                            {
+                                mark_non_pure(ins.vdst, std::max<uint32_t>(2u, static_cast<uint32_t>(ins.data_dwords)));
+                            }
+                        }
+                        if (isBufferMemOp(ins.op))
+                        {
+                            const uint32_t dw = std::max<uint32_t>({4u, static_cast<uint32_t>(ins.data_dwords),
+                                                                    static_cast<uint32_t>(ins.fmt_channels)});
+                            if (ins.mubuf_offen || ins.mubuf_idxen)
+                            {
+                                mark_non_pure(ins.vaddr, (ins.mubuf_offen && ins.mubuf_idxen) ? 2u : 1u);
+                            }
+                            mark_non_pure(ins.vdata, dw);
+                        }
+                        if (isImageMemOp(ins.op))
+                        {
+                            const uint32_t dw = std::max<uint32_t>(5u, static_cast<uint32_t>(ins.data_dwords));
+                            mark_non_pure(ins.vdata, dw);
+                            for (uint32_t c = 0; c < ins.mimg_addr_count && c < ins.mimg_addr_regs.size(); ++c)
+                            {
+                                mark_non_pure(ins.mimg_addr_regs[c], 1u);
+                            }
+                            if (ins.mimg_addr_count == 0u)
+                            {
+                                mark_non_pure(ins.vaddr, 4u);
+                            }
+                        }
+                        if (isLdsMemoryOp(ins.op) || ins.op == Op::ds_swizzle_b32 || ins.op == Op::ds_permute_b32 ||
+                            ins.op == Op::ds_bpermute_b32)
+                        {
+                            const uint32_t dw = std::max<uint32_t>(4u, static_cast<uint32_t>(ins.data_dwords));
+                            mark_non_pure(ins.vaddr, 1u);
+                            mark_non_pure(ins.vdata, dw);
+                            mark_non_pure(ins.vdata1, dw);
+                            mark_non_pure(ins.vdst, dw);
+                        }
+                    }
+                }
+
+                pure_spill_vgpr_.assign(num_vgprs_, 0u);
+                vgpr_shadows_.assign(num_vgprs_, {});
+                for (uint32_t v = 0; v < num_vgprs_; ++v)
+                {
+                    const uint64_t wl = writelane_lanes[v];
+                    const uint64_t rl = readlane_lanes[v];
+                    if (wl == 0ull && rl == 0ull)
+                    {
+                        continue;
+                    }
+                    if (non_pure[v] == 0u)
+                    {
+                        pure_spill_vgpr_[v] = 1u;
+                        for (uint32_t lane = 0; lane < 64u; ++lane)
+                        {
+                            if (((wl >> lane) & 1ull) == 0ull)
+                            {
+                                continue;
+                            }
+                            const uint32_t var = allocId();
+                            pushInst(func_vars_, spv::OpVariable,
+                                     {ty_ptr_fn_u32_, var, spv::StorageClassFunction, c0});
+                            pure_spill_vars_.emplace(laneKey(v, lane), var);
+                        }
+                    }
+                    else
+                    {
+                        const uint64_t both = wl & rl;
+                        if (both == 0ull)
+                        {
+                            continue;
+                        }
+                        shadowed_vgprs_.push_back(v);
+                        for (uint32_t lane = 0; lane < 64u; ++lane)
+                        {
+                            if (((both >> lane) & 1ull) == 0ull)
+                            {
+                                continue;
+                            }
+                            LaneShadow s{};
+                            s.val_var = allocId();
+                            s.valid_var = allocId();
+                            pushInst(func_vars_, spv::OpVariable,
+                                     {ty_ptr_fn_u32_, s.val_var, spv::StorageClassFunction, c0});
+                            pushInst(func_vars_, spv::OpVariable,
+                                     {ty_ptr_fn_bool_, s.valid_var, spv::StorageClassFunction, const_false_});
+                            lane_shadows_.emplace(laneKey(v, lane), s);
+                            vgpr_shadows_[v].emplace_back(lane, s);
+                        }
+                    }
+                }
+            }
+
+            void invalidateLaneShadows(const ir::Instruction& ins)
+            {
+                if (dual_ || shadowed_vgprs_.empty())
+                {
+                    return;
+                }
+                using Op = ir::OpKind;
+                if (ins.op == Op::v_writelane_b32 || ins.op == Op::v_readlane_b32 || ins.op == Op::s_setpc_b64)
+                {
+                    return;
+                }
+                auto clear_vgpr = [&](uint32_t v) {
+                    if (v >= vgpr_shadows_.size())
+                    {
+                        return;
+                    }
+                    for (const auto& [lane, s] : vgpr_shadows_[v])
+                    {
+                        (void)lane;
+                        emitStore(s.valid_var, const_false_);
+                    }
+                };
+                if (ins.op == Op::s_swappc_b64)
+                {
+                    if (opts_.stage == ShaderStage::vertex)
+                    {
+                        for (const auto& a : gfx().vertex_attributes)
+                        {
+                            const uint32_t ch = std::min<uint32_t>(a.channels, 4u);
+                            for (uint32_t c = 0; c < ch; ++c)
+                            {
+                                clear_vgpr(a.vgpr + c);
+                            }
+                        }
+                    }
+                    return;
+                }
+                for (const uint32_t v : shadowed_vgprs_)
+                {
+                    bool writes = ir::mayWriteVgpr(ins, v);
+                    if (!writes && ins.op == Op::global_atomic && ins.dst.type == ir::ValueRef::Kind::vgpr)
+                    {
+                        const uint32_t dw = std::max<uint32_t>(2u, ins.dst.dwords);
+                        writes = v >= ins.vdst && v < ins.vdst + dw;
+                    }
+                    if (!writes && ins.op == Op::buffer_load_format)
+                    {
+                        const uint32_t dw = std::max<uint32_t>(static_cast<uint32_t>(ins.data_dwords),
+                                                               static_cast<uint32_t>(ins.fmt_channels));
+                        writes = v >= ins.vdata && v < ins.vdata + dw;
+                    }
+                    if (!writes && ins.op == Op::buffer_atomic && ins.mem_bytes == 8u)
+                    {
+                        const uint32_t dw = std::max<uint32_t>(2u, static_cast<uint32_t>(ins.data_dwords));
+                        writes = v >= ins.vdata && v < ins.vdata + dw;
+                    }
+                    if (!writes && ins.op == Op::image_bvh_intersect_ray)
+                    {
+                        const uint32_t dw = std::max<uint32_t>(4u, static_cast<uint32_t>(ins.data_dwords));
+                        writes = v >= ins.vdata && v < ins.vdata + dw;
+                    }
+                    if (writes)
+                    {
+                        clear_vgpr(v);
+                    }
+                }
+            }
+
             bool emitInstruction(const ir::Instruction& ins, std::string* error)
             {
                 if (!dual_ || ins.op == ir::OpKind::barrier)
@@ -6818,7 +7213,12 @@ namespace ame::shader
             {
                 if (!ins.has_dpp16 && !ins.has_dpp8)
                 {
-                    return emitInstructionImpl(ins, error);
+                    if (!emitInstructionImpl(ins, error))
+                    {
+                        return false;
+                    }
+                    invalidateLaneShadows(ins);
+                    return true;
                 }
                 if (!emitDppPrologue(ins, error))
                 {
@@ -6828,6 +7228,10 @@ namespace ame::shader
                 dpp_src_ref_ = nullptr;
                 dpp_src_val_ = 0u;
                 dpp_write_en_ = 0u;
+                if (ok)
+                {
+                    invalidateLaneShadows(ins);
+                }
                 return ok;
             }
 
@@ -8208,10 +8612,61 @@ namespace ame::shader
 
                 case Op::v_readlane_b32:
                 {
-                    const uint32_t lane = emitBinop(spv::OpBitwiseAnd, ty_u32_, readU32(ins.src[1]),
-                                                     constU32(opts_.wave32 ? 31u : 63u));
-                    const uint32_t other = dual_ ? otherBankValue([&] { return readU32(ins.src[0]); }) : 0u;
-                    writeSgprU32(ins.dst, readWaveLane(readU32(ins.src[0]), other, lane));
+                    const uint32_t mask = opts_.wave32 ? 31u : 63u;
+                    const bool const_lane = ins.src_count >= 2u && ins.src[1].type == ir::ValueRef::Kind::imm_u32;
+                    if (!dual_ && const_lane && ins.src[0].type == ir::ValueRef::Kind::vgpr)
+                    {
+                        const uint32_t v = ins.src[0].reg;
+                        if (v < pure_spill_vgpr_.size() && pure_spill_vgpr_[v] != 0u)
+                        {
+                            const uint32_t lane = ins.src[1].imm & mask;
+                            const auto it = pure_spill_vars_.find(laneKey(v, lane));
+                            const uint32_t val =
+                                (it != pure_spill_vars_.end()) ? emitLoad(ty_u32_, it->second) : constU32(0u);
+                            writeSgprU32(ins.dst, val);
+                            return true;
+                        }
+                    }
+                    uint32_t bcast = 0u;
+                    if (!dual_ && !opts_.wave32 && !opts_.features.subgroup64)
+                    {
+                        // Wave64 shader running on 32-wide subgroups: never pass lane >= 32 to
+                        // OpGroupNonUniformBroadcast.
+                        if (const_lane)
+                        {
+                            const uint32_t lane = ins.src[1].imm & 63u;
+                            bcast = (lane < 32u) ? emitBroadcast(readU32(ins.src[0]), constU32(lane)) : constU32(0u);
+                        }
+                        else
+                        {
+                            const uint32_t lane =
+                                emitBinop(spv::OpBitwiseAnd, ty_u32_, readU32(ins.src[1]), constU32(63u));
+                            const uint32_t in_bounds = emitBinop(spv::OpULessThan, ty_bool_, lane, constU32(32u));
+                            const uint32_t safe_lane = emitBinop(spv::OpBitwiseAnd, ty_u32_, lane, constU32(31u));
+                            const uint32_t raw = emitBroadcast(readU32(ins.src[0]), safe_lane);
+                            bcast = emitSelect(ty_u32_, in_bounds, raw, constU32(0u));
+                        }
+                    }
+                    else
+                    {
+                        const uint32_t lane =
+                            const_lane
+                                ? constU32(ins.src[1].imm & mask)
+                                : emitBinop(spv::OpBitwiseAnd, ty_u32_, readU32(ins.src[1]), constU32(mask));
+                        const uint32_t other = dual_ ? otherBankValue([&] { return readU32(ins.src[0]); }) : 0u;
+                        bcast = readWaveLane(readU32(ins.src[0]), other, lane);
+                    }
+                    if (!dual_ && const_lane && ins.src[0].type == ir::ValueRef::Kind::vgpr)
+                    {
+                        const uint32_t lane = ins.src[1].imm & mask;
+                        if (const auto it = lane_shadows_.find(laneKey(ins.src[0].reg, lane));
+                            it != lane_shadows_.end())
+                        {
+                            bcast = emitSelect(ty_u32_, emitLoad(ty_bool_, it->second.valid_var),
+                                               emitLoad(ty_u32_, it->second.val_var), bcast);
+                        }
+                    }
+                    writeSgprU32(ins.dst, bcast);
                     return true;
                 }
 
@@ -8222,11 +8677,54 @@ namespace ame::shader
                     {
                         return true;
                     }
-                    const uint32_t sel = emitBinop(spv::OpBitwiseAnd, ty_u32_, readU32(ins.src[1]),
-                                                    constU32(opts_.wave32 ? 31u : 63u));
+                    const uint32_t v = ins.dst.reg;
+                    const uint32_t mask = opts_.wave32 ? 31u : 63u;
+                    const uint32_t src_val = readU32(ins.src[0]);
+                    const bool const_lane = ins.src_count >= 2u && ins.src[1].type == ir::ValueRef::Kind::imm_u32;
+                    if (!dual_ && const_lane && v < pure_spill_vgpr_.size() && pure_spill_vgpr_[v] != 0u)
+                    {
+                        const uint32_t lane = ins.src[1].imm & mask;
+                        if (const auto it = pure_spill_vars_.find(laneKey(v, lane)); it != pure_spill_vars_.end())
+                        {
+                            emitStore(it->second, src_val);
+                        }
+                        return true;
+                    }
+                    const uint32_t sel =
+                        const_lane ? constU32(ins.src[1].imm & mask)
+                                   : emitBinop(spv::OpBitwiseAnd, ty_u32_, readU32(ins.src[1]), constU32(mask));
+                    if (!dual_ && v < vgpr_shadows_.size() && !vgpr_shadows_[v].empty())
+                    {
+                        if (const_lane)
+                        {
+                            const uint32_t lane = ins.src[1].imm & mask;
+                            if (const auto it = lane_shadows_.find(laneKey(v, lane)); it != lane_shadows_.end())
+                            {
+                                if (ins.src[0].type != ir::ValueRef::Kind::vgpr)
+                                {
+                                    emitStore(it->second.val_var, src_val);
+                                    emitStore(it->second.valid_var, const_true_);
+                                }
+                                else
+                                {
+                                    emitStore(it->second.valid_var, const_false_);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (const auto& [lane, s] : vgpr_shadows_[v])
+                            {
+                                const uint32_t keep = emitBinop(
+                                    spv::OpLogicalAnd, ty_bool_, emitLoad(ty_bool_, s.valid_var),
+                                    emitBinop(spv::OpINotEqual, ty_bool_, sel, constU32(lane)));
+                                emitStore(s.valid_var, keep);
+                            }
+                        }
+                    }
                     const uint32_t hit = emitBinop(spv::OpIEqual, ty_bool_, emitWaveLaneId(), sel);
-                    const uint32_t old_val = emitLoad(ty_u32_, v_regs_[ins.dst.reg]);
-                    emitStore(v_regs_[ins.dst.reg], emitSelect(ty_u32_, hit, readU32(ins.src[0]), old_val));
+                    const uint32_t old_val = emitLoad(ty_u32_, v_regs_[v]);
+                    emitStore(v_regs_[v], emitSelect(ty_u32_, hit, src_val, old_val));
                     return true;
                 }
 
@@ -11807,6 +12305,12 @@ namespace ame::shader
             const ir::ValueRef* dpp_src_ref_{nullptr};
             uint32_t dpp_src_val_{0};
             uint32_t dpp_write_en_{0};
+            // Pure SGPR spill VGPRs and non-pure v_writelane / v_readlane scalar shadows (!dual_ only).
+            std::vector<uint8_t> pure_spill_vgpr_{};
+            std::unordered_map<uint32_t, uint32_t> pure_spill_vars_{};
+            std::unordered_map<uint32_t, LaneShadow> lane_shadows_{};
+            std::vector<std::vector<std::pair<uint32_t, LaneShadow>>> vgpr_shadows_{};
+            std::vector<uint32_t> shadowed_vgprs_{};
         };
     } // namespace
 

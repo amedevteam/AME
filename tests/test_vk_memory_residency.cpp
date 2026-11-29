@@ -381,6 +381,67 @@ int main()
         }
     }
 
+    // 4. VkImageCache slab suballocation: many small optimal sampled images pack into shared slabs, free back to 0
+    //    slabs when forgotten/reaped, and respect budget-driven host overflow without reusing device-local slabs.
+    {
+        VkImageCache images(*vk);
+        std::vector<VkGuestImage*> created;
+        created.reserve(100);
+        for (uint32_t i = 0; i < 100; ++i)
+        {
+            VkImageDesc desc{};
+            desc.va = 0x300000000ull + uint64_t{i} * 0x10000ull;
+            desc.type = VK_IMAGE_TYPE_2D;
+            desc.format = VK_FORMAT_R8G8B8A8_UNORM;
+            desc.width = 64;
+            desc.height = 64;
+            desc.texel_bytes = 4;
+            VkGuestImage* img = images.acquire(desc, ImageRole::sampled);
+            if (!img || img->memory == VK_NULL_HANDLE)
+            {
+                return fail("VkImageCache::acquire (slab suballocation)");
+            }
+            created.push_back(img);
+        }
+        if (images.slabCount() == 0 || images.slabCount() > 2)
+        {
+            return fail("expected 100 small sampled images to pack into 1-2 shared slabs");
+        }
+        if (created[0]->memory != created[1]->memory || created[0]->memory_offset == created[1]->memory_offset)
+        {
+            return fail("expected consecutive small sampled images to share a slab VkDeviceMemory at distinct offsets");
+        }
+        // Under a 0-byte device-local cap, a new sampled image must not carve from an existing device-local slab.
+        VkMemoryRequirements slab_ireq{};
+        vkGetImageMemoryRequirements(vk->device(), created[0]->image, &slab_ireq);
+        if (hasNonDeviceLocalType(*vk, slab_ireq.memoryTypeBits) && created[0]->device_local)
+        {
+            vk->setDeviceBudgetCap(0);
+            const uint64_t overflow_before = vk->overflowAllocations();
+            VkImageDesc desc{};
+            desc.va = 0x310000000ull;
+            desc.type = VK_IMAGE_TYPE_2D;
+            desc.format = VK_FORMAT_R8G8B8A8_UNORM;
+            desc.width = 64;
+            desc.height = 64;
+            desc.texel_bytes = 4;
+            VkGuestImage* spilled = images.acquire(desc, ImageRole::sampled);
+            vk->setDeviceBudgetCap(std::nullopt);
+            if (!spilled || spilled->device_local || vk->overflowAllocations() <= overflow_before)
+            {
+                return fail("expected sampled slab allocation to spill to host memory under 0 budget cap");
+            }
+        }
+        images.forget(0x300000000ull, 0x20000000ull);
+        vk->waitIdle();
+        // Trigger reapLocked() now that queues are idle so all retired images return their slab ranges.
+        images.forget(0x380000000ull, 0x1000ull);
+        if (images.slabCount() != 0)
+        {
+            return fail("expected empty image slabs to be freed once all suballocated images are reaped");
+        }
+    }
+
     // 5. Machine-tier compile admission heuristic.
     {
         constexpr uint64_t kGiB = 1ull << 30;
