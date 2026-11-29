@@ -14,6 +14,8 @@ The GPU translation is validated by running each program on an actual RDNA2 GPU 
 
 Loads in-game with major visual glitches. Very experimental.
 
+All shaders translate successfully. See [notes/shader-coverage.md](notes/shader-coverage.md) for the shader and hardware coverage census.
+
 ## Getting started
 
 Minimum requirements:
