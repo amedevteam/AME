@@ -118,15 +118,44 @@ namespace ame::xbox::d3d12
             std::vector<uint64_t> sources{};
         };
 
-        // Expands the ranges of one destination into runs; false when a range is malformed or leaves the pool.
+        // Expands the ranges of one destination into runs; false when a range is malformed, overflows GPU page tables,
+        // overlaps the source pool, or leaves the pool (xgs12_pc_xs.dll CTiledResourcePageManager::CopyPageMappingsBatch).
         bool expandRanges(GpuVa destination, std::span<const PageMappingRange> ranges, GpuVa pool,
-                           uint64_t pool_pages, uint64_t page_bytes, std::vector<MappingRun>& out)
+                           uint64_t pool_pages, uint64_t page_bytes, uint64_t gpu_va_end, std::vector<MappingRun>& out)
         {
             const uint64_t sub_pages = page_bytes / k64KiB;
             if (destination == 0 || destination % page_bytes != 0)
             {
                 return false;
             }
+            // Pre-validate total destination span before allocating `sources` (guards against garbage page_count, R9).
+            uint64_t cursor = destination;
+            for (const PageMappingRange& r : ranges)
+            {
+                if (r.range_type > kPageMappingRangeSkipRange)
+                {
+                    return false;
+                }
+                const uint64_t span = uint64_t{r.page_count} * page_bytes;
+                if (r.page_count != 0 && (span / page_bytes != r.page_count || cursor > UINT64_MAX - span))
+                {
+                    return false;
+                }
+                cursor += span;
+                if (cursor > gpu_va_end)
+                {
+                    return false;
+                }
+            }
+            if (pool != 0 && pool_pages != 0)
+            {
+                const uint64_t pool_end = pool + pool_pages * page_bytes;
+                if (destination < pool_end && cursor > pool)
+                {
+                    return false; // destination range cannot overlap source page pool
+                }
+            }
+
             MappingRun run{destination, {}};
             auto push_page = [&](std::optional<uint64_t> index) {
                 for (uint64_t k = 0; k < sub_pages; ++k)
@@ -183,19 +212,21 @@ namespace ame::xbox::d3d12
                                     uint32_t pool_pages, uint32_t flags)
         {
             const uint64_t page_bytes = (flags & kPageMappingFlag2MbPages) ? k2MiB : k64KiB;
-            if ((pool != 0 && (pool % k64KiB != 0 || pool_pages == 0)) || (flags & ~3u) != 0)
+            if (batches.empty() || (flags & ~3u) != 0 || pool_pages >= 0x80000000u ||
+                (pool != 0 && (pool % page_bytes != 0 || pool_pages == 0)))
             {
                 return kHrInvalidArg;
             }
+            const uint64_t gpu_va_end = xmemGraphicsAddressEnd();
             std::vector<MappingRun> runs;
             for (const PageMappingBatch& b : batches)
             {
-                if (b.range_count != 0 && !b.ranges)
+                if ((b.range_count != 0 && !b.ranges) || (b.range_count == 0 && b.ranges))
                 {
                     return kHrInvalidArg;
                 }
                 if (!expandRanges(b.destination_address, std::span(b.ranges, b.range_count), pool, pool_pages,
-                                   page_bytes, runs))
+                                   page_bytes, gpu_va_end, runs))
                 {
                     AME_LOG_WARN("d3d12_xs", "CopyPageMappingsX: invalid ranges for destination 0x%llX",
                                  static_cast<unsigned long long>(b.destination_address));
@@ -209,34 +240,46 @@ namespace ame::xbox::d3d12
                          static_cast<unsigned long long>(pool));
             }
 
-            VkBackend& vk = *queue.dev->vk;
-            VkQueueState& q = *queue.queue;
-            // Holding the queue keeps later submissions on it behind the update.
-            std::lock_guard lock(q.submit_mutex);
-            if (!(flags & kPageMappingFlagNoHazard) && !vk.waitSubmitted(q, 5 * kSecondNs))
-            {
-                AME_LOG_WARN("d3d12_xs", "CopyPageMappingsX: queue did not drain within 5 s; remapping anyway");
-            }
-            Hresult hr = kHrOk;
-            for (const MappingRun& run : runs)
-            {
-                // xmem's mapping change hook drops the GPU imports of the destination.
-                if (!xmemAliasPages(run.destination, run.sources))
+            Hresult sync_hr = kHrOk;
+            bool ran_sync = false;
+            const size_t batch_count = batches.size();
+            submitOnCommandQueue(queue, [q_ptr = &queue, runs = std::move(runs), flags, batch_count, &sync_hr,
+                                         &ran_sync, caller_tid = std::this_thread::get_id()] {
+                const bool on_caller = (std::this_thread::get_id() == caller_tid);
+                VkBackend& vk = *q_ptr->dev->vk;
+                VkQueueState& q = *q_ptr->queue;
+                // Holding the queue keeps later submissions on it behind the update.
+                std::lock_guard lock(q.submit_mutex);
+                if (!(flags & kPageMappingFlagNoHazard) && !vk.waitSubmitted(q, 5 * kSecondNs))
                 {
-                    hr = kHrInvalidArg;
+                    AME_LOG_WARN("d3d12_xs", "CopyPageMappingsX: queue did not drain within 5 s; remapping anyway");
                 }
-            }
-            if (traceCalls())
-            {
-                size_t pages = 0;
-                for (const auto& run : runs)
+                Hresult local_hr = kHrOk;
+                for (const MappingRun& run : runs)
                 {
-                    pages += run.sources.size();
+                    // xmem's mapping change hook drops the GPU imports of the destination.
+                    if (!xmemAliasPages(run.destination, run.sources))
+                    {
+                        local_hr = kHrInvalidArg;
+                    }
                 }
-                AME_LOG_DEBUG("d3d12_xs", "CopyPageMappingsX: %zu batches, %zu runs, %zu pages remapped", batches.size(),
-                              runs.size(), pages);
-            }
-            return hr;
+                if (on_caller)
+                {
+                    sync_hr = local_hr;
+                    ran_sync = true;
+                }
+                if (traceCalls())
+                {
+                    size_t pages = 0;
+                    for (const auto& run : runs)
+                    {
+                        pages += run.sources.size();
+                    }
+                    AME_LOG_DEBUG("d3d12_xs", "CopyPageMappingsX: %zu batches, %zu runs, %zu pages remapped",
+                                  batch_count, runs.size(), pages);
+                }
+            });
+            return ran_sync ? sync_hr : kHrOk;
         }
 
         // A display clock without a display: origin events fire every frame interval (SetFrameIntervalX, 60 Hz by
@@ -248,7 +291,11 @@ namespace ame::xbox::d3d12
             std::condition_variable cv{};
             Clock::time_point start{Clock::now()};
             std::chrono::microseconds interval{16667};
-            uint64_t origins_consumed{0}; // origin index of the last handed-out frame
+            uint32_t interval_flags{0};
+            uint64_t interval_epoch{0}; // bumped on SetFrameIntervalX to catch concurrent WaitFrameEventX (P5)
+            bool origin_scheduled{false};
+            bool origin_reschedule_required{false}; // SetFrameIntervalX change clears ORIGIN until rescheduled (Q6)
+            uint64_t origins_consumed{0};           // origin index of the last handed-out frame
             FramePipelineToken next_token{1};
             FramePipelineToken presented_token{0};
             // Origin time of recently handed-out tokens: a frame begun early (token returned on a wait time-out)
@@ -925,71 +972,44 @@ namespace ame::xbox::d3d12
     Hresult AME_WINABI queuePresentX(CommandQueueObj* self, uint32_t plane_count,
                                        const PresentPlaneParameters* planes, const PresentParameters* params)
     {
+        // xgs12_pc_xs.dll CDevice::Present (0x1800b3bc0) validation rules (Q8 / Q13).
+        constexpr Hresult kHrDeviceRemoved = 0x88760870u; // D3DERR_DEVICEREMOVED
+        if (self && self->suspended)
+        {
+            return kHrDeviceRemoved;
+        }
         if (plane_count > kPresentPlanesMax || (plane_count != 0 && !planes))
         {
             return kHrInvalidArg;
+        }
+        if (params && ((params->flags & 0x7FFFFFF0u) != 0u || params->view_count > 8u))
+        {
+            return kHrInvalidArg;
+        }
+        for (uint32_t i = 0; i < plane_count; ++i)
+        {
+            const PresentPlaneParameters& pl = planes[i];
+            if (pl.resource_count > 2u || (pl.resource_count == 0u && pl.resources != nullptr) ||
+                (pl.resource_count != 0u && !pl.resources))
+            {
+                return kHrInvalidArg;
+            }
+            if (pl.src_view_rects)
+            {
+                const Rect& r = pl.src_view_rects[0];
+                if (r.right < r.left || r.bottom < r.top)
+                {
+                    return kHrInvalidArg;
+                }
+            }
         }
         if (plane_count == 0)
         {
             return kHrOk; // nothing to show (GTA 6 does this when it tears down its display state)
         }
-        auto& p = presenting();
-        std::lock_guard lock(p.mutex);
-        ++p.frames;
 
-        // GDK hardware-overlays.md plane order:
-        //   - SDR + SDR: plane 0 = background scene, plane 1 = premultiplied-alpha UI overlay.
-        //   - HDR on plane 1 (SDR or HDR on plane 0): plane 1 = background HDR scene, plane 0 = UI overlay.
-        //   - HDR on plane 0 + SDR on plane 1: plane 1 is the GameDVR SDR mirror, not an overlay.
-        const ResourceObj* res0 = nullptr;
-        const ResourceObj* res1 = nullptr;
-        std::optional<PresentSource> p0 = extractPlane(*self->dev, planes[0], &res0);
-        std::optional<PresentSource> p1 =
-            plane_count > 1 ? extractPlane(*self->dev, planes[1], &res1) : std::nullopt;
-        const std::optional<ColorEncoding> e0 = encodingOfDxgiColorSpace(planes[0].color_space);
-        const std::optional<ColorEncoding> e1 =
-            plane_count > 1 ? encodingOfDxgiColorSpace(planes[1].color_space) : std::nullopt;
-        const bool p0_hdr = e0 && e0->hdr();
-        const bool p1_hdr = e1 && e1->hdr();
-
-        std::optional<PresentSource> source;
-        std::optional<PresentSource> overlay;
-        const ResourceObj* bg_res = res0;
-        const ResourceObj* ov_res = nullptr;
-        if (plane_count > 1)
-        {
-            if (p1_hdr)
-            {
-                source = std::move(p1);
-                overlay = std::move(p0);
-                bg_res = res1;
-                ov_res = res0;
-            }
-            else if (!p0_hdr)
-            {
-                source = std::move(p0);
-                overlay = std::move(p1);
-                bg_res = res0;
-                ov_res = res1;
-            }
-            else
-            {
-                source = std::move(p0);
-                bg_res = res0;
-            }
-        }
-        else
-        {
-            source = std::move(p0);
-        }
-        if (!source && overlay)
-        {
-            source = std::move(overlay);
-            overlay.reset();
-            bg_res = ov_res;
-            ov_res = nullptr;
-        }
-
+        // Frame pacing runs on the calling title thread before entering the per-queue parked FIFO so a parked waiter
+        // thread never sleeps for a frame interval.
         const FramePipelineToken token =
             planes[0].token ? planes[0].token : (plane_count > 1 ? planes[1].token : FramePipelineToken{0});
         {
@@ -1008,130 +1028,266 @@ namespace ame::xbox::d3d12
             c.cv.notify_all();
         }
 
-        const uint64_t plane_sig = (uint64_t{plane_count} << 48) |
-                                   (uint64_t{planes[0].color_space & 0xFFFFu} << 24) |
-                                   (plane_count > 1 ? uint64_t{planes[1].color_space & 0xFFFFu} : 0u) | 1ull;
-        if (p.logged_plane_sig != plane_sig)
+        struct CapturedPlane
         {
-            p.logged_plane_sig = plane_sig;
-            std::string plane1_desc;
-            if (plane_count > 1)
-            {
-                plane1_desc = ", plane 1 colour space " + std::to_string(planes[1].color_space) + " (" +
-                              (!e1 ? "unsupported" : e1->hdr() ? "HDR" : "SDR") + "), DXGI format " +
-                              std::to_string(res1 ? res1->desc.format : 0);
-            }
-            AME_LOG_INFO("d3d12_xs", "PresentX: plane 0 colour space %u (%s), DXGI format %u%s; swapchain %s",
-                         planes[0].color_space, !e0 ? "unsupported" : e0->hdr() ? "HDR" : "SDR",
-                         res0 ? res0->desc.format : 0, plane1_desc.c_str(),
-                         p.presenter ? presentTargetName(p.presenter->target()) : "none (headless)");
-        }
-        const auto now = Clock::now();
-        const uint64_t draws_now = self->dev->draws_total.load(std::memory_order_relaxed);
-        p.last_frame_draws = draws_now - std::exchange(p.prev_draws_total, draws_now);
-        if (p.frames == 1)
+            ResourceObj* res{nullptr};
+            uint32_t color_space{0};
+            bool has_rect{false};
+            Rect rect{};
+        };
+        struct CapturedPresent
         {
-            p.window_start = now;
-            p.fps_window_start = now;
-            p.last_present_time = now;
-            p.fps_window_frames = 0;
-        }
-        else
-        {
-            const double dt_ms = std::chrono::duration<double, std::milli>(now - p.last_present_time).count();
-            p.last_present_time = now;
-            ++p.fps_window_frames;
-            const double fps_secs = std::chrono::duration<double>(now - p.fps_window_start).count();
-            if (fps_secs >= 0.5)
+            uint32_t plane_count{0};
+            uint32_t flags{0};
+            std::array<CapturedPlane, kPresentPlanesMax> planes{};
+            ~CapturedPresent()
             {
-                p.last_fps = p.fps_window_frames / fps_secs;
-                p.last_frame_ms = (fps_secs * 1000.0) / p.fps_window_frames;
-                p.fps_window_frames = 0;
-                p.fps_window_start = now;
-            }
-            else if (p.last_fps == 0.0 && dt_ms > 0.0)
-            {
-                p.last_frame_ms = dt_ms;
-                p.last_fps = 1000.0 / dt_ms;
-            }
-        }
-        syncControllers(p);
-        if (p.presenter)
-        {
-            std::string_view logo;
-            if (p.overlay_on && !p.startup_logo.finished())
-            {
-                const CompileCounts counts = psoCompileCounts();
-                const bool compiling = counts.requested > counts.finished || !p.overlay_shown.empty();
-                if (p.startup_logo.update(compiling, now))
+                for (uint32_t i = 0; i < plane_count; ++i)
                 {
-                    logo = runtimeVersion();
+                    if (planes[i].res)
+                    {
+                        objRelease(planes[i].res);
+                    }
                 }
             }
-            const std::string notifications = p.overlay_on ? overlayNotifications().update(now) : std::string{};
-            const platform::HostWindow* win = environment().window;
-            const bool show_debug = win ? win->debugOverlay() : p.debug_overlay_headless;
-            const std::string debug_text = show_debug ? buildDebugOverlay(p, *self->dev, source) : std::string{};
-            p.presenter->setHdr(wantedHdr());
-            p.presenter->present(source ? &*source : nullptr, *self->queue,
-                                 {.bottom_left = p.overlay_shown,
-                                  .logo_version = logo,
-                                  .debug_info = debug_text,
-                                  .notifications = notifications},
-                                 overlay ? &*overlay : nullptr);
+        };
+        auto cap = std::make_shared<CapturedPresent>();
+        cap->plane_count = plane_count;
+        cap->flags = params ? params->flags : 0u;
+        for (uint32_t i = 0; i < plane_count; ++i)
+        {
+            CapturedPlane& dst = cap->planes[i];
+            dst.color_space = planes[i].color_space;
+            if (planes[i].resource_count && planes[i].resources && planes[i].resources[0])
+            {
+                dst.res = guestCast<ResourceObj>(planes[i].resources[0]);
+                objectAddRef(dst.res->refCount());
+            }
+            if (planes[i].src_view_rects)
+            {
+                dst.has_rect = true;
+                dst.rect = planes[i].src_view_rects[0];
+            }
         }
 
-        if (self->dev->images)
-        {
-            self->dev->images->nextFrame();
-        }
-        dumpFrame(p.dump, *self->dev, *self->queue, p.frames, source, overlay);
-        if (platform::HostWindow* win = environment().window; win && win->takeScreenshotRequest())
-        {
-            saveScreenshot(*self->dev, *self->queue, p.frames, source, overlay, p.overlay_on);
-        }
-        renderdocFrameBoundary(self->dev->vk->instance(), p.frames);
-        if (p.frames == 1)
-        {
-            // The rate windows start here: before the first present the title is still loading and compiling PSOs.
-            std::string ov_desc;
-            if (overlay && ov_res)
+        // PresentX joins the queue's per-D3D-queue parked FIFO so any parked DIRECT work finishes in stream order
+        // before presenting (never flushes parked work early and never presents an incomplete frame).
+        submitOnCommandQueue(*self, [self, cap = std::move(cap)] {
             {
-                ov_desc = " + overlay " + std::to_string(static_cast<uint32_t>(ov_res->desc.width)) + "x" +
-                          std::to_string(ov_res->desc.height) + " fmt " + std::to_string(ov_res->desc.format);
+                VkQueueState& q = *self->queue;
+                std::lock_guard ql(q.submit_mutex);
+                if (!self->waits.empty())
+                {
+                    auto pending_waits = std::exchange(self->waits, {});
+                    self->dev->vk->submit(q, {}, pending_waits, {}, {});
+                }
             }
-            AME_LOG_INFO("d3d12_xs", "PresentX: first frame %ux%u fmt %u%s -> %s, %llu PSOs (%llu untranslated)",
-                         bg_res ? static_cast<uint32_t>(bg_res->desc.width) : 0, bg_res ? bg_res->desc.height : 0,
-                         bg_res ? bg_res->desc.format : 0, ov_desc.c_str(),
-                         p.presenter ? p.presenter->route().c_str() : "headless",
-                         static_cast<unsigned long long>(self->dev->graphics_psos.load()),
-                         static_cast<unsigned long long>(self->dev->graphics_psos_untranslated.load()));
-            return kHrOk;
-        }
-        ++p.presents_in_window;
-        const double secs = std::chrono::duration<double>(now - p.window_start).count();
-        if (secs >= 1.0)
-        {
-            const uint64_t draws_window = self->dev->draws.exchange(0);
-            const uint64_t skipped_window = self->dev->draws_skipped.exchange(0);
-            const uint64_t clears_window = self->dev->clears.exchange(0);
-            p.last_clears_per_frame = p.presents_in_window ? (clears_window / p.presents_in_window) : 0;
-            p.last_skipped_per_frame = p.presents_in_window ? (skipped_window / p.presents_in_window) : 0;
-            const VkImageCache::WriteStats ws =
-                self->dev->images ? self->dev->images->takeWriteStats() : VkImageCache::WriteStats{};
-            const auto level = p.presenter ? log::Level::debug : log::Level::info;
-            log::write(level, "d3d12_xs",
-                       "PresentX: %.1f fps, %ux%u fmt %u, flags %X, %llu draws, %llu skipped, %llu clears, %llu "
-                       "re-uploads (%llu watch checks, %.1f MiB hashed)",
-                       p.presents_in_window / secs, bg_res ? static_cast<uint32_t>(bg_res->desc.width) : 0,
-                       bg_res ? bg_res->desc.height : 0, bg_res ? bg_res->desc.format : 0, params ? params->flags : 0,
-                       static_cast<unsigned long long>(draws_window), static_cast<unsigned long long>(skipped_window),
-                       static_cast<unsigned long long>(clears_window),
-                       static_cast<unsigned long long>(ws.reuploads), static_cast<unsigned long long>(ws.watch_checks),
-                       ws.hashed_bytes / 1048576.0);
-            p.presents_in_window = 0;
-            p.window_start = now;
-        }
+            auto& p = presenting();
+            std::lock_guard lock(p.mutex);
+            ++p.frames;
+
+            auto make_plane = [&](uint32_t idx, void*& res_slot, Rect& rect_slot) {
+                PresentPlaneParameters pl{};
+                const CapturedPlane& cp = cap->planes[idx];
+                pl.color_space = cp.color_space;
+                if (cp.res)
+                {
+                    res_slot = cp.res;
+                    pl.resource_count = 1;
+                    pl.resources = &res_slot;
+                }
+                if (cp.has_rect)
+                {
+                    rect_slot = cp.rect;
+                    pl.src_view_rects = &rect_slot;
+                }
+                return pl;
+            };
+            void* res_slot0 = nullptr;
+            void* res_slot1 = nullptr;
+            Rect rect_slot0{};
+            Rect rect_slot1{};
+            const PresentPlaneParameters pl0 = make_plane(0, res_slot0, rect_slot0);
+            const PresentPlaneParameters pl1 = cap->plane_count > 1 ? make_plane(1, res_slot1, rect_slot1) : PresentPlaneParameters{};
+
+            // GDK hardware-overlays.md plane order:
+            //   - SDR + SDR: plane 0 = background scene, plane 1 = premultiplied-alpha UI overlay.
+            //   - HDR on plane 1 (SDR or HDR on plane 0): plane 1 = background HDR scene, plane 0 = UI overlay.
+            //   - HDR on plane 0 + SDR on plane 1: plane 1 is the GameDVR SDR mirror, not an overlay.
+            const ResourceObj* res0 = nullptr;
+            const ResourceObj* res1 = nullptr;
+            std::optional<PresentSource> p0 = extractPlane(*self->dev, pl0, &res0);
+            std::optional<PresentSource> p1 =
+                cap->plane_count > 1 ? extractPlane(*self->dev, pl1, &res1) : std::nullopt;
+            const std::optional<ColorEncoding> e0 = encodingOfDxgiColorSpace(pl0.color_space);
+            const std::optional<ColorEncoding> e1 =
+                cap->plane_count > 1 ? encodingOfDxgiColorSpace(pl1.color_space) : std::nullopt;
+            const bool p0_hdr = e0 && e0->hdr();
+            const bool p1_hdr = e1 && e1->hdr();
+
+            std::optional<PresentSource> source;
+            std::optional<PresentSource> overlay;
+            const ResourceObj* bg_res = res0;
+            const ResourceObj* ov_res = nullptr;
+            if (cap->plane_count > 1)
+            {
+                if (p1_hdr)
+                {
+                    source = std::move(p1);
+                    overlay = std::move(p0);
+                    bg_res = res1;
+                    ov_res = res0;
+                }
+                else if (!p0_hdr)
+                {
+                    source = std::move(p0);
+                    overlay = std::move(p1);
+                    bg_res = res0;
+                    ov_res = res1;
+                }
+                else
+                {
+                    source = std::move(p0);
+                    bg_res = res0;
+                }
+            }
+            else
+            {
+                source = std::move(p0);
+            }
+            if (!source && overlay)
+            {
+                source = std::move(overlay);
+                overlay.reset();
+                bg_res = ov_res;
+                ov_res = nullptr;
+            }
+
+            const uint64_t plane_sig = (uint64_t{cap->plane_count} << 48) |
+                                       (uint64_t{pl0.color_space & 0xFFFFu} << 24) |
+                                       (cap->plane_count > 1 ? uint64_t{pl1.color_space & 0xFFFFu} : 0u) | 1ull;
+            if (p.logged_plane_sig != plane_sig)
+            {
+                p.logged_plane_sig = plane_sig;
+                std::string plane1_desc;
+                if (cap->plane_count > 1)
+                {
+                    plane1_desc = ", plane 1 colour space " + std::to_string(pl1.color_space) + " (" +
+                                  (!e1 ? "unsupported" : e1->hdr() ? "HDR" : "SDR") + "), DXGI format " +
+                                  std::to_string(res1 ? res1->desc.format : 0);
+                }
+                AME_LOG_INFO("d3d12_xs", "PresentX: plane 0 colour space %u (%s), DXGI format %u%s; swapchain %s",
+                             pl0.color_space, !e0 ? "unsupported" : e0->hdr() ? "HDR" : "SDR",
+                             res0 ? res0->desc.format : 0, plane1_desc.c_str(),
+                             p.presenter ? presentTargetName(p.presenter->target()) : "none (headless)");
+            }
+            const auto now = Clock::now();
+            const uint64_t draws_now = self->dev->draws_total.load(std::memory_order_relaxed);
+            p.last_frame_draws = draws_now - std::exchange(p.prev_draws_total, draws_now);
+            if (p.frames == 1)
+            {
+                p.window_start = now;
+                p.fps_window_start = now;
+                p.last_present_time = now;
+                p.fps_window_frames = 0;
+            }
+            else
+            {
+                const double dt_ms = std::chrono::duration<double, std::milli>(now - p.last_present_time).count();
+                p.last_present_time = now;
+                ++p.fps_window_frames;
+                const double fps_secs = std::chrono::duration<double>(now - p.fps_window_start).count();
+                if (fps_secs >= 0.5)
+                {
+                    p.last_fps = p.fps_window_frames / fps_secs;
+                    p.last_frame_ms = (fps_secs * 1000.0) / p.fps_window_frames;
+                    p.fps_window_frames = 0;
+                    p.fps_window_start = now;
+                }
+                else if (p.last_fps == 0.0 && dt_ms > 0.0)
+                {
+                    p.last_frame_ms = dt_ms;
+                    p.last_fps = 1000.0 / dt_ms;
+                }
+            }
+            syncControllers(p);
+            if (p.presenter)
+            {
+                std::string_view logo;
+                if (p.overlay_on && !p.startup_logo.finished())
+                {
+                    const CompileCounts counts = psoCompileCounts();
+                    const bool compiling = counts.requested > counts.finished || !p.overlay_shown.empty();
+                    if (p.startup_logo.update(compiling, now))
+                    {
+                        logo = runtimeVersion();
+                    }
+                }
+                const std::string notifications = p.overlay_on ? overlayNotifications().update(now) : std::string{};
+                const platform::HostWindow* win = environment().window;
+                const bool show_debug = win ? win->debugOverlay() : p.debug_overlay_headless;
+                const std::string debug_text = show_debug ? buildDebugOverlay(p, *self->dev, source) : std::string{};
+                p.presenter->setHdr(wantedHdr());
+                p.presenter->present(source ? &*source : nullptr, *self->queue,
+                                     {.bottom_left = p.overlay_shown,
+                                      .logo_version = logo,
+                                      .debug_info = debug_text,
+                                      .notifications = notifications},
+                                     overlay ? &*overlay : nullptr);
+            }
+
+            if (self->dev->images)
+            {
+                self->dev->images->nextFrame();
+            }
+            dumpFrame(p.dump, *self->dev, *self->queue, p.frames, source, overlay);
+            if (platform::HostWindow* win = environment().window; win && win->takeScreenshotRequest())
+            {
+                saveScreenshot(*self->dev, *self->queue, p.frames, source, overlay, p.overlay_on);
+            }
+            renderdocFrameBoundary(self->dev->vk->instance(), p.frames);
+            if (p.frames == 1)
+            {
+                // The rate windows start here: before the first present the title is still loading and compiling PSOs.
+                std::string ov_desc;
+                if (overlay && ov_res)
+                {
+                    ov_desc = " + overlay " + std::to_string(static_cast<uint32_t>(ov_res->desc.width)) + "x" +
+                              std::to_string(ov_res->desc.height) + " fmt " + std::to_string(ov_res->desc.format);
+                }
+                AME_LOG_INFO("d3d12_xs", "PresentX: first frame %ux%u fmt %u%s -> %s, %llu PSOs (%llu untranslated)",
+                             bg_res ? static_cast<uint32_t>(bg_res->desc.width) : 0, bg_res ? bg_res->desc.height : 0,
+                             bg_res ? bg_res->desc.format : 0, ov_desc.c_str(),
+                             p.presenter ? p.presenter->route().c_str() : "headless",
+                             static_cast<unsigned long long>(self->dev->graphics_psos.load()),
+                             static_cast<unsigned long long>(self->dev->graphics_psos_untranslated.load()));
+                return;
+            }
+            ++p.presents_in_window;
+            const double secs = std::chrono::duration<double>(now - p.window_start).count();
+            if (secs >= 1.0)
+            {
+                const uint64_t draws_window = self->dev->draws.exchange(0);
+                const uint64_t skipped_window = self->dev->draws_skipped.exchange(0);
+                const uint64_t clears_window = self->dev->clears.exchange(0);
+                p.last_clears_per_frame = p.presents_in_window ? (clears_window / p.presents_in_window) : 0;
+                p.last_skipped_per_frame = p.presents_in_window ? (skipped_window / p.presents_in_window) : 0;
+                const VkImageCache::WriteStats ws =
+                    self->dev->images ? self->dev->images->takeWriteStats() : VkImageCache::WriteStats{};
+                const auto level = p.presenter ? log::Level::debug : log::Level::info;
+                log::write(level, "d3d12_xs",
+                           "PresentX: %.1f fps, %ux%u fmt %u, flags %X, %llu draws, %llu skipped, %llu clears, %llu "
+                           "re-uploads (%llu watch checks, %.1f MiB hashed)",
+                           p.presents_in_window / secs, bg_res ? static_cast<uint32_t>(bg_res->desc.width) : 0,
+                           bg_res ? bg_res->desc.height : 0, bg_res ? bg_res->desc.format : 0, cap->flags,
+                           static_cast<unsigned long long>(draws_window), static_cast<unsigned long long>(skipped_window),
+                           static_cast<unsigned long long>(clears_window),
+                           static_cast<unsigned long long>(ws.reuploads), static_cast<unsigned long long>(ws.watch_checks),
+                           ws.hashed_bytes / 1048576.0);
+                p.presents_in_window = 0;
+                p.window_start = now;
+            }
+        });
         return kHrOk;
     }
 
@@ -1186,7 +1342,7 @@ namespace ame::xbox::d3d12
     }
 
     Hresult AME_WINABI devSetFrameIntervalX(Device* /*self*/, void* /*output*/, uint32_t length_us, uint32_t period,
-                                                uint32_t /*flags*/)
+                                                uint32_t flags)
     {
         if (length_us == 0 || period > 4)
         {
@@ -1194,19 +1350,44 @@ namespace ame::xbox::d3d12
         }
         auto& c = frames();
         std::lock_guard lock(c.mutex);
+        // xgs12_pc_xs.dll SetFrameInterval (0x1800b7640): changing interval length or flags clears the ORIGIN
+        // scheduled bit; WaitFrameEventX(ORIGIN) then fails E_INVALIDARG until ScheduleFrameEventX is called (Q6).
+        const auto next_interval = std::chrono::microseconds(length_us);
+        if (next_interval != c.interval || flags != c.interval_flags)
+        {
+            c.origin_scheduled = false;
+            c.origin_reschedule_required = true;
+        }
         // The period is the pipeline depth (intervals from origin to display), not part of the frame rate. Frames in
         // flight are bounded by the swapchain instead (FIFO presents block).
-        c.interval = std::chrono::microseconds(length_us);
+        c.interval = next_interval;
+        c.interval_flags = flags;
         c.start = Clock::now(); // origin indices count from the new interval's start
         c.origins_consumed = 0;
+        ++c.interval_epoch;
         AME_LOG_INFO("d3d12_xs", "SetFrameIntervalX: %u us interval, period %u", length_us, period);
         return kHrOk;
     }
 
-    Hresult AME_WINABI devScheduleFrameEventX(Device* /*self*/, uint32_t type, uint32_t /*offset_us*/,
+    Hresult AME_WINABI devScheduleFrameEventX(Device* /*self*/, uint32_t type, uint32_t offset_us,
                                                   void* /*signals*/, uint32_t /*flags*/)
     {
-        return type <= kFrameEventDisplayFlip ? kHrOk : kHrInvalidArg;
+        if (type > kFrameEventDisplayFlip)
+        {
+            return kHrInvalidArg;
+        }
+        auto& c = frames();
+        std::lock_guard lock(c.mutex);
+        if (type == kFrameEventOrigin)
+        {
+            if (offset_us >= static_cast<uint32_t>(c.interval.count()))
+            {
+                return kHrInvalidArg;
+            }
+            c.origin_scheduled = true;
+            c.origin_reschedule_required = false;
+        }
+        return kHrOk;
     }
 
     Hresult AME_WINABI devWaitFrameEventX(Device* /*self*/, uint32_t type, uint32_t timeout_ms,
@@ -1224,6 +1405,10 @@ namespace ame::xbox::d3d12
         }
         auto& c = frames();
         std::unique_lock lock(c.mutex);
+        if (type == kFrameEventOrigin && c.origin_reschedule_required && !c.origin_scheduled)
+        {
+            return kHrInvalidArg;
+        }
         const auto deadline = timeout_ms == kWaitFrameEventInfinite ? Clock::time_point::max()
                                                                     : Clock::now() + std::chrono::milliseconds(timeout_ms);
         bool signaled = false;
@@ -1244,6 +1429,7 @@ namespace ame::xbox::d3d12
         else
         {
             // Origin (and vblank): the next interval boundary after the last one handed out.
+            const uint64_t epoch = c.interval_epoch;
             const uint64_t elapsed = static_cast<uint64_t>((Clock::now() - c.start) / c.interval);
             const uint64_t next = std::max(c.origins_consumed + 1, elapsed);
             const auto at = c.start + next * c.interval;
@@ -1260,7 +1446,24 @@ namespace ame::xbox::d3d12
                 std::this_thread::sleep_until(deadline);
                 lock.lock();
             }
-            if (type == kFrameEventOrigin && (signaled || (flags & kWaitFrameEventFlagProcessTokenOnTimeout)))
+            if (type == kFrameEventOrigin && c.interval_epoch != epoch)
+            {
+                // SetFrameIntervalX changed the schedule while we slept (P5): do not write stale `next`.
+                if (c.origin_reschedule_required && !c.origin_scheduled)
+                {
+                    return kHrInvalidArg;
+                }
+                if (signaled || (flags & kWaitFrameEventFlagProcessTokenOnTimeout))
+                {
+                    *token = c.next_token++;
+                    c.origins.emplace_back(*token, Clock::now());
+                    if (c.origins.size() > 8)
+                    {
+                        c.origins.pop_front();
+                    }
+                }
+            }
+            else if (type == kFrameEventOrigin && (signaled || (flags & kWaitFrameEventFlagProcessTokenOnTimeout)))
             {
                 c.origins_consumed = std::max(c.origins_consumed, next);
                 *token = c.next_token++;

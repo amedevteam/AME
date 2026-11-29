@@ -65,8 +65,11 @@ namespace ame::xbox::d3d12
         // Propagates dirty state and UAV handle metadata across CopyDescriptors / CopyDescriptorsSimple.
         void noteCopy(uint64_t dst_va, uint64_t src_va, uint32_t count, uint32_t increment);
 
-        // Invalidates any pool slot referencing guest memory overlapping [va, va + size).
-        void onForgetRange(uint64_t va, uint64_t size);
+        // Nulls any pool slot referencing a destroyed resource overlapping [va, va + size) without resurrecting it.
+        void onResourceDestroyed(uint64_t va, uint64_t size);
+        // Marks pool slots overlapping [va, va + size) stale after physical-page remapping (CopyPageMappingsX /
+        // XMemMapPhysicalPages) so live virtual textures refresh on the next sync.
+        void onMappingChanged(uint64_t va, uint64_t size);
 
         // Allocates a unique per-submission token so each heap scans page write-tracking at most once per submission.
         uint64_t nextSyncToken() noexcept;
@@ -105,7 +108,7 @@ namespace ame::xbox::d3d12
 
         struct SamplerKey
         {
-            std::array<uint32_t, 4> words{};
+            std::array<uint32_t, 8> words{}; // 4 S# words + 4 custom border color words (N3)
             bool operator==(const SamplerKey&) const noexcept = default;
         };
 
@@ -127,6 +130,7 @@ namespace ame::xbox::d3d12
             VkImage image_handle{VK_NULL_HANDLE};
             bool allow_uav{false};
             bool stale{false};
+            bool destroyed{false};
         };
 
         struct SamplerPoolSlot
@@ -160,6 +164,10 @@ namespace ame::xbox::d3d12
             uint32_t dirty_word_hi{0};
             std::vector<HeapChunk> chunks{};
             uint64_t last_scanned_token{0};
+            uint64_t excluded_mem_gen{~uint64_t{0}};
+            // Sorted half-open [first_slot, end_slot) ranges covered by live BUFFER resources (e.g. title scratch
+            // tails sharing a shader-visible heap), excluded from write-tracking and descriptor scanning (D1).
+            std::vector<std::pair<uint32_t, uint32_t>> excluded_slot_ranges{};
         };
 
         bool allocHostBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, BindlessHostBuffer& out);
@@ -174,18 +182,20 @@ namespace ame::xbox::d3d12
         bool populateSamplerSlotLocked(uint32_t pool_slot, const SamplerKey& key);
         uint32_t acquireResourceSlotLocked(const uint32_t* hw);
         void releaseResourceSlotLocked(uint32_t pool_slot, std::vector<uint32_t>& retired);
-        uint32_t acquireSamplerSlotLocked(const uint32_t* hw);
+        uint32_t acquireSamplerSlotLocked(const uint32_t* hw, uint64_t slot_va);
         void releaseSamplerSlotLocked(uint32_t pool_slot, std::vector<uint32_t>& retired);
         void setDirtyBitLocked(HeapMirror& m, uint32_t slot) noexcept;
         void markDirtyLocked(uint64_t cpu_va, uint32_t count, bool is_uav);
+        void refreshExcludedRangesLocked(HeapMirror& m, std::vector<uint32_t>& retired);
         void scanHeapWritesLocked(HeapMirror& m);
-        void refreshStaleResourceSlotsLocked();
+        void refreshStaleResourceSlotsLocked(std::vector<uint32_t>& touched_image_slots);
         void destroyHeapMirrorLocked(HeapMirror& m);
 
         Device& dev_;
         std::mutex mutex_{};
         uint32_t res_pool_slots_{0};
         uint32_t smp_pool_slots_{0};
+        VkDeviceSize max_storage_buffer_range_{0xFFFFFFFFu};
         bool texel_buffers_{false};
         std::array<uint8_t, 256> storage_image_formats_{};
         std::atomic<uint64_t> next_sync_token_{1};
@@ -215,7 +225,10 @@ namespace ame::xbox::d3d12
         std::vector<uint32_t> res_free_{};
         uint32_t next_res_slot_{1};
         std::unordered_set<uint32_t> active_image_slots_{};
+        std::unordered_set<uint32_t> active_uav_image_slots_{};
         uint64_t last_pool_import_gen_{0};
+        uint64_t last_prepared_token_{0};
+        uint64_t last_image_cache_gen_{0};
         bool has_stale_slots_{false};
 
         std::vector<SamplerPoolSlot> smp_slots_{};

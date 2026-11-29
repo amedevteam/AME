@@ -129,6 +129,67 @@ namespace ame::xbox::d3d12
             default: return 0;
             }
         }
+
+        uint64_t estimateImageGuestSpan(const VkImageDesc& d) noexcept
+        {
+            if (d.layout && d.layout->size > 0)
+            {
+                return d.layout->size;
+            }
+            const uint32_t block = d.block_compressed ? 4u : 1u;
+            const bool volume = d.type == VK_IMAGE_TYPE_3D;
+            const uint32_t layers = volume ? 1u : std::max(1u, d.layers);
+            const uint32_t mips = std::max(1u, d.mips);
+            const uint64_t bpe = std::max<uint64_t>(1u, d.texel_bytes);
+            uint64_t total = 0;
+            for (uint32_t m = 0; m < mips; ++m)
+            {
+                const uint64_t w = (std::max(1u, d.width >> m) + block - 1u) / block;
+                const uint64_t h = (std::max(1u, d.height >> m) + block - 1u) / block;
+                const uint64_t z = volume ? std::max(1u, d.depth >> m) : 1u;
+                const uint64_t mip_bytes = w * h * z * layers * bpe;
+                if (total > UINT64_MAX - mip_bytes)
+                {
+                    return UINT64_MAX;
+                }
+                total += mip_bytes;
+            }
+            return std::max<uint64_t>(total, 256u);
+        }
+
+        bool slotInRanges(const std::vector<std::pair<uint32_t, uint32_t>>& ranges, uint32_t slot) noexcept
+        {
+            for (const auto& [lo, hi] : ranges)
+            {
+                if (slot < lo)
+                {
+                    return false;
+                }
+                if (slot < hi)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool chunkFullyInRanges(const std::vector<std::pair<uint32_t, uint32_t>>& ranges, uint32_t first,
+                                uint32_t count) noexcept
+        {
+            const uint32_t end = first + count;
+            for (const auto& [lo, hi] : ranges)
+            {
+                if (first < lo)
+                {
+                    return false;
+                }
+                if (end <= hi)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
     } // namespace
 
     size_t BindlessHeapSystem::ResourceKeyHash::operator()(const ResourceKey& k) const noexcept
@@ -165,6 +226,7 @@ namespace ame::xbox::d3d12
         const uint32_t max_smp = std::min(lim.maxDescriptorSetSamplers, lim.maxPerStageDescriptorSamplers);
         res_pool_slots_ = std::max(2u, std::min(shader::bindless_layout::kDefaultResourcePoolSlots, max_res));
         smp_pool_slots_ = std::max(2u, std::min(shader::bindless_layout::kDefaultSamplerPoolSlots, max_smp));
+        max_storage_buffer_range_ = std::max<VkDeviceSize>(lim.maxStorageBufferRange, 128u << 20);
         for (uint32_t f = 1; f < storage_image_formats_.size(); ++f)
         {
             VkFormatProperties fp{};
@@ -503,6 +565,7 @@ namespace ame::xbox::d3d12
         VkBackend& vk = *dev_.vk;
         ResourcePoolSlot& slot = res_slots_[pool_slot];
         active_image_slots_.erase(pool_slot);
+        active_uav_image_slots_.erase(pool_slot);
         slot.resource_va = 0;
         slot.resource_end = 0;
         slot.image_va = 0;
@@ -511,14 +574,17 @@ namespace ame::xbox::d3d12
         slot.image_handle = VK_NULL_HANDLE;
         slot.allow_uav = false;
         slot.stale = false;
+        slot.destroyed = false;
         writeNullResourceSlotLocked(pool_slot);
 
         const uint32_t* hw = key.words.data();
         if (key.kind == 1u)
         {
-            // Buffer V#.
-            const BufferDescriptor bd = decodeBufferDescriptor(hw);
-            if (!bd.va || !bd.bytes)
+            // Buffer V#. Verify RDNA2 V# invariants and that the target range lies inside mapped GPU-visible guest
+            // memory before calling vk.resolve(), so non-descriptor data (floats, free-list pointers, uninitialized
+            // slots) in a shader-visible descriptor heap never triggers bogus host-memory imports.
+            BufferDescriptor bd{};
+            if (!isPlausibleBufferDescriptor(hw, bd) || !dev_.isGpuAddressMapped(bd.va, bd.bytes))
             {
                 return false;
             }
@@ -536,7 +602,7 @@ namespace ame::xbox::d3d12
             VkDescriptorAddressInfoEXT addr{};
             addr.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
             addr.address = r->address - delta;
-            addr.range = bd.bytes + delta;
+            addr.range = std::min<VkDeviceSize>(bd.bytes + delta, max_storage_buffer_range_);
             VkDescriptorGetInfoEXT gi{};
             gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
             gi.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -586,16 +652,42 @@ namespace ame::xbox::d3d12
         }
         if (key.kind == 2u)
         {
-            // Image T#.
-            const TextureDescriptor t = decodeTextureDescriptor(hw);
-            if (t.va < 0x10000u || t.format == 0u)
+            // Image T#. Verify RDNA2 T# invariants and guest mapping coverage before creating a Vulkan image.
+            // Known placed virtual textures whose pages are not mapped yet stay deferred as null slots (0 VRAM)
+            // until CopyPageMappingsX / XMemMapPhysicalPages maps pages into their VA range. Unknown-VA T#s must
+            // have their entire layout footprint mapped (R1).
+            TextureDescriptor t{};
+            if (!isPlausibleTextureDescriptor(hw, t))
             {
                 return false;
             }
+            const bool known = dev_.isKnownTexture(t.va);
             const VkImageDesc want = dev_.imageDescAt(t.va, &t);
+            const uint64_t span = estimateImageGuestSpan(want);
+            const XmemMappingState map_state = xmemRangeMappingState(t.va, span);
+            if (!known)
+            {
+                if (map_state != XmemMappingState::full)
+                {
+                    return false;
+                }
+            }
+            else if (map_state == XmemMappingState::unmapped)
+            {
+                // Keep the slot interned (null descriptor) so onMappingChanged() wakes it once pages are mapped.
+                slot.resource_va = t.va;
+                slot.resource_end = t.va > UINT64_MAX - span ? UINT64_MAX : t.va + span;
+                return true;
+            }
             VkGuestImage* img = dev_.images->acquire(want);
             if (!img)
             {
+                if (known)
+                {
+                    // Keep the slot anchored to its guest range so a later mapping change can retry it.
+                    slot.resource_va = t.va;
+                    slot.resource_end = t.va > UINT64_MAX - span ? UINT64_MAX : t.va + span;
+                }
                 return false;
             }
             VkFormat fmt = textureViewFormat(t);
@@ -655,14 +747,20 @@ namespace ame::xbox::d3d12
                     allow_uav = (it->second.flags & kResourceFlagAllowUnorderedAccess) != 0;
                 }
             }
+            // Use the guest footprint `span`, not Vulkan's larger allocation size `img->memory_bytes` (P2).
+            const uint64_t end_span = std::max<uint64_t>(span, 1u);
             slot.resource_va = img->desc.va;
-            slot.resource_end = img->desc.va + std::max<uint64_t>(img->memory_bytes, 1u);
+            slot.resource_end = img->desc.va > UINT64_MAX - end_span ? UINT64_MAX : img->desc.va + end_span;
             slot.image_va = img->desc.va;
             slot.image_width = img->desc.width;
             slot.image_height = img->desc.height;
             slot.image_handle = img->image;
             slot.allow_uav = allow_uav;
             active_image_slots_.insert(pool_slot);
+            if (allow_uav)
+            {
+                active_uav_image_slots_.insert(pool_slot);
+            }
             return true;
         }
         return false;
@@ -672,7 +770,15 @@ namespace ame::xbox::d3d12
     {
         VkBackend& vk = *dev_.vk;
         VkSamplerReductionModeCreateInfo reduction{};
-        const VkSamplerCreateInfo info = samplerInfoFromDescriptor(key.words.data(), reduction);
+        VkSamplerCustomBorderColorCreateInfoEXT custom_border{};
+        std::array<float, 4> border{};
+        const bool has_custom = (key.words[3] >> 30) == 3u && vk.customBorderColor();
+        if (has_custom)
+        {
+            std::memcpy(border.data(), key.words.data() + 4, sizeof(border));
+        }
+        const VkSamplerCreateInfo info = samplerInfoFromDescriptor(
+            key.words.data(), reduction, has_custom ? &custom_border : nullptr, has_custom ? &border : nullptr);
         VkSampler smp = dev_.images->sampler(key.words, info);
         if (smp == VK_NULL_HANDLE)
         {
@@ -697,9 +803,10 @@ namespace ame::xbox::d3d12
         }
         ResourceKey key{};
         const uint32_t type4 = hw[3] >> 28;
-        if (type4 >= 8u)
+        if (type4 >= kImgType1D)
         {
-            if (hw[0] == 0u && (hw[1] & 0xFFu) == 0u)
+            TextureDescriptor t{};
+            if (!isPlausibleTextureDescriptor(hw, t))
             {
                 return 0u;
             }
@@ -708,7 +815,8 @@ namespace ame::xbox::d3d12
         }
         else if ((hw[3] >> 30) == 0u)
         {
-            if ((hw[0] == 0u && (hw[1] & 0xFFFFu) == 0u) || hw[2] == 0u)
+            BufferDescriptor bd{};
+            if (!isPlausibleBufferDescriptor(hw, bd))
             {
                 return 0u;
             }
@@ -774,8 +882,12 @@ namespace ame::xbox::d3d12
         {
             return;
         }
-        res_by_key_.erase(s.key);
+        if (!s.destroyed)
+        {
+            res_by_key_.erase(s.key);
+        }
         active_image_slots_.erase(pool_slot);
+        active_uav_image_slots_.erase(pool_slot);
         s.resource_va = 0;
         s.resource_end = 0;
         s.image_va = 0;
@@ -784,17 +896,30 @@ namespace ame::xbox::d3d12
         s.image_handle = VK_NULL_HANDLE;
         s.allow_uav = false;
         s.stale = false;
+        s.destroyed = false;
         // Delay recycling until after this submission retires so in-flight GPU work never reads an overwritten slot.
         retired.push_back(pool_slot);
     }
 
-    uint32_t BindlessHeapSystem::acquireSamplerSlotLocked(const uint32_t* hw)
+    uint32_t BindlessHeapSystem::acquireSamplerSlotLocked(const uint32_t* hw, uint64_t slot_va)
     {
-        if (!hw)
+        if (!isPlausibleSamplerDescriptor(hw))
         {
             return 0u;
         }
-        SamplerKey key{{hw[0], hw[1], hw[2], hw[3] & 0xC0000000u}};
+        SamplerKey key{{hw[0], hw[1], hw[2], hw[3] & 0xC0000000u, 0u, 0u, 0u, 0u}};
+        if ((hw[3] >> 30) == 3u && dev_.vk->customBorderColor())
+        {
+            std::array<float, 4> border{};
+            if (dev_.lookupSamplerBorderColor(slot_va, hw[3] & 0xFFFu, border))
+            {
+                std::memcpy(key.words.data() + 4, border.data(), sizeof(border));
+            }
+            else
+            {
+                key.words[3] &= 0x3FFFFFFFu;
+            }
+        }
         if (key.words[0] == 0u && key.words[1] == 0u && key.words[2] == 0u && key.words[3] == 0u)
         {
             return 0u;
@@ -1049,13 +1174,13 @@ namespace ame::xbox::d3d12
         }
     }
 
-    void BindlessHeapSystem::onForgetRange(uint64_t va, uint64_t size)
+    void BindlessHeapSystem::onResourceDestroyed(uint64_t va, uint64_t size)
     {
         if (!va || !size)
         {
             return;
         }
-        const uint64_t end = va + size;
+        const uint64_t end = va > UINT64_MAX - size ? UINT64_MAX : va + size;
         std::lock_guard lock(mutex_);
         const uint32_t limit = std::min<uint32_t>(next_res_slot_, static_cast<uint32_t>(res_slots_.size()));
         for (uint32_t p = 1; p < limit; ++p)
@@ -1067,10 +1192,129 @@ namespace ame::xbox::d3d12
             }
             if (s.resource_va < end && s.resource_end > va)
             {
+                // Drop stale Vulkan handles and write null descriptors immediately (R7), but mark the slot `stale`
+                // rather than permanently poisoning it (P1) so overlapping live resources or recreated UI textures
+                // at the same VA cleanly re-materialize if their guest memory is still mapped.
                 active_image_slots_.erase(p);
+                active_uav_image_slots_.erase(p);
+                s.image_va = 0;
+                s.image_width = 0;
+                s.image_height = 0;
+                s.image_handle = VK_NULL_HANDLE;
+                s.allow_uav = false;
+                s.stale = true;
+                if (res_desc_buf_.mapped)
+                {
+                    writeNullResourceSlotLocked(p);
+                }
+            }
+        }
+    }
+
+    void BindlessHeapSystem::onMappingChanged(uint64_t va, uint64_t size)
+    {
+        if (!va || !size)
+        {
+            return;
+        }
+        const uint64_t end = va > UINT64_MAX - size ? UINT64_MAX : va + size;
+        std::lock_guard lock(mutex_);
+        const uint32_t limit = std::min<uint32_t>(next_res_slot_, static_cast<uint32_t>(res_slots_.size()));
+        for (uint32_t p = 1; p < limit; ++p)
+        {
+            ResourcePoolSlot& s = res_slots_[p];
+            if (s.refcount == 0u || s.destroyed || s.resource_va == 0u)
+            {
+                continue;
+            }
+            if (s.resource_va < end && s.resource_end > va)
+            {
+                active_image_slots_.erase(p);
+                active_uav_image_slots_.erase(p);
                 s.image_handle = VK_NULL_HANDLE;
                 s.stale = true;
                 has_stale_slots_ = true;
+            }
+        }
+    }
+
+    void BindlessHeapSystem::refreshExcludedRangesLocked(HeapMirror& m, std::vector<uint32_t>& retired)
+    {
+        if (m.is_sampler || m.increment == 0u)
+        {
+            return;
+        }
+        if (dev_.memoryGeneration() == m.excluded_mem_gen)
+        {
+            return;
+        }
+        std::vector<std::pair<uint64_t, uint64_t>> byte_ranges;
+        m.excluded_mem_gen = dev_.bufferSubrangesOverlapping(m.base_va, m.bytes, byte_ranges);
+
+        std::vector<std::pair<uint32_t, uint32_t>> next_excluded;
+        next_excluded.reserve(byte_ranges.size());
+        for (const auto& [b_lo, b_hi] : byte_ranges)
+        {
+            const uint32_t s_lo = static_cast<uint32_t>((b_lo - m.base_va) / m.increment);
+            const uint32_t s_hi =
+                std::min(m.count, static_cast<uint32_t>((b_hi - m.base_va + m.increment - 1u) / m.increment));
+            if (s_lo >= s_hi)
+            {
+                continue;
+            }
+            if (!next_excluded.empty() && s_lo <= next_excluded.back().second)
+            {
+                next_excluded.back().second = std::max(next_excluded.back().second, s_hi);
+            }
+            else
+            {
+                next_excluded.emplace_back(s_lo, s_hi);
+            }
+        }
+        if (next_excluded == m.excluded_slot_ranges)
+        {
+            return;
+        }
+
+        const bool had_excluded = !m.excluded_slot_ranges.empty();
+        m.excluded_slot_ranges = std::move(next_excluded);
+        auto& tracker = platform::WriteTracker::instance();
+        for (auto& ch : m.chunks)
+        {
+            if (chunkFullyInRanges(m.excluded_slot_ranges, ch.first_slot, ch.slot_count))
+            {
+                if (ch.watch != 0)
+                {
+                    tracker.unwatch(ch.watch);
+                    ch.watch = 0;
+                }
+                ch.initialized = false;
+            }
+            else if (had_excluded && !ch.initialized)
+            {
+                // Chunk is no longer excluded; next scan will initialize and watch it.
+            }
+        }
+
+        // Release any pool slots inside newly excluded buffer sub-ranges (D1).
+        auto* indir = m.indir_buf.mapped
+                          ? reinterpret_cast<uint32_t*>(m.indir_buf.mapped) + shader::bindless_layout::kIndirHeaderWords
+                          : nullptr;
+        for (const auto& [lo, hi] : m.excluded_slot_ranges)
+        {
+            for (uint32_t s = lo; s < hi; ++s)
+            {
+                if (const uint32_t old_pool = m.slot_pool[s]; old_pool != 0u)
+                {
+                    releaseResourceSlotLocked(old_pool, retired);
+                    m.slot_pool[s] = 0u;
+                    if (indir)
+                    {
+                        indir[s] = 0u;
+                    }
+                }
+                m.uav_slots.erase(s);
+                m.dirty_bits[s >> 6] &= ~(uint64_t{1} << (s & 63u));
             }
         }
     }
@@ -1087,6 +1331,11 @@ namespace ame::xbox::d3d12
         const bool use_watch = immediate_watch || (mode == platform::WriteTracking::soft_dirty && m.bytes >= (4ull << 20));
         for (auto& ch : m.chunks)
         {
+            if (!m.excluded_slot_ranges.empty() &&
+                chunkFullyInRanges(m.excluded_slot_ranges, ch.first_slot, ch.slot_count))
+            {
+                continue;
+            }
             const uint64_t chunk_addr = m.base_va + uint64_t(ch.first_slot) * m.increment;
             const uint64_t chunk_bytes = uint64_t(ch.slot_count) * m.increment;
             bool need_scan = false;
@@ -1122,6 +1371,10 @@ namespace ame::xbox::d3d12
             const uint32_t end = ch.first_slot + ch.slot_count;
             for (uint32_t s = ch.first_slot; s < end; ++s)
             {
+                if (!m.excluded_slot_ranges.empty() && slotInRanges(m.excluded_slot_ranges, s))
+                {
+                    continue;
+                }
                 const uint32_t* src = guest + size_t(s) * dwords;
                 const uint32_t* sh = m.shadow.data() + size_t(s) * dwords;
                 if (std::memcmp(src, sh, m.increment) != 0)
@@ -1132,7 +1385,7 @@ namespace ame::xbox::d3d12
         }
     }
 
-    void BindlessHeapSystem::refreshStaleResourceSlotsLocked()
+    void BindlessHeapSystem::refreshStaleResourceSlotsLocked(std::vector<uint32_t>& touched_image_slots)
     {
         const uint64_t cur_gen = dev_.vk->importGeneration();
         const bool imports_changed = (cur_gen != last_pool_import_gen_);
@@ -1146,13 +1399,17 @@ namespace ame::xbox::d3d12
         for (uint32_t p = 1; p < limit; ++p)
         {
             ResourcePoolSlot& s = res_slots_[p];
-            if (s.refcount == 0u)
+            if (s.refcount == 0u || s.destroyed)
             {
                 continue;
             }
             if (s.stale || (imports_changed && s.key.kind == 1u))
             {
                 populateResourceSlotLocked(p, s.key);
+                if (s.image_handle != VK_NULL_HANDLE)
+                {
+                    touched_image_slots.push_back(p);
+                }
             }
         }
     }
@@ -1174,12 +1431,15 @@ namespace ame::xbox::d3d12
             return res;
         }
         HeapMirror& m = *it->second;
+        std::vector<uint32_t> retired;
+        refreshExcludedRangesLocked(m, retired);
         if (m.last_scanned_token != sync_token)
         {
             m.last_scanned_token = sync_token;
             scanHeapWritesLocked(m);
         }
-        refreshStaleResourceSlotsLocked();
+        std::vector<uint32_t> touched_image_slots;
+        refreshStaleResourceSlotsLocked(touched_image_slots);
 
         if (m.dirty_word_lo < m.dirty_word_hi)
         {
@@ -1190,7 +1450,6 @@ namespace ame::xbox::d3d12
             const uint32_t hi = std::min<uint32_t>(m.dirty_word_hi, static_cast<uint32_t>(m.dirty_bits.size()));
             m.dirty_word_lo = UINT32_MAX;
             m.dirty_word_hi = 0u;
-            std::vector<uint32_t> retired;
             for (uint32_t wi = lo; wi < hi; ++wi)
             {
                 uint64_t word = m.dirty_bits[wi];
@@ -1208,46 +1467,77 @@ namespace ame::xbox::d3d12
                     {
                         break;
                     }
+                    if (!m.excluded_slot_ranges.empty() && slotInRanges(m.excluded_slot_ranges, s))
+                    {
+                        if (const uint32_t old_pool = m.slot_pool[s]; old_pool != 0u)
+                        {
+                            releaseResourceSlotLocked(old_pool, retired);
+                            m.slot_pool[s] = 0u;
+                            indir[s] = 0u;
+                        }
+                        continue;
+                    }
                     const uint32_t* src = guest + size_t(s) * dwords;
                     uint32_t* sh = m.shadow.data() + size_t(s) * dwords;
                     std::memcpy(sh, src, m.increment);
                     const uint32_t old_pool = m.slot_pool[s];
-                    const uint32_t new_pool = acquireResourceSlotLocked(src);
+                    // Decode from the shadow copy `sh` so concurrent guest writes cannot cause a torn double-read (D4).
+                    const uint32_t new_pool = acquireResourceSlotLocked(sh);
                     if (new_pool != old_pool)
                     {
                         releaseResourceSlotLocked(old_pool, retired);
                         m.slot_pool[s] = new_pool;
                         indir[s] = new_pool;
                     }
+                    else if (new_pool != 0u)
+                    {
+                        // Drop the extra refcount added by acquireResourceSlotLocked on an unchanged key hit (D2).
+                        releaseResourceSlotLocked(new_pool, retired);
+                    }
+                    if (new_pool != 0u && res_slots_[new_pool].image_handle != VK_NULL_HANDLE)
+                    {
+                        touched_image_slots.push_back(new_pool);
+                    }
                 }
             }
-            if (!retired.empty())
-            {
-                completions.push_back([this, slots = std::move(retired)]() {
-                    std::lock_guard l(mutex_);
-                    res_free_.insert(res_free_.end(), slots.begin(), slots.end());
-                });
-            }
+        }
+        if (!retired.empty())
+        {
+            completions.push_back([this, slots = std::move(retired)]() {
+                std::lock_guard l(mutex_);
+                res_free_.insert(res_free_.end(), slots.begin(), slots.end());
+            });
         }
 
         // Verify live images against VkImageCache (handles acquire() replacement without storing raw pointers) and
-        // collect any images needing upload/transition or UAV write marking.
+        // collect any images needing upload/transition or UAV write marking. Sweep all active slots at most once per
+        // submission (or when VkImageCache mutates); subsequent draws in the same submission inspect only newly
+        // populated slots and UAV-capable slots.
         if (!active_image_slots_.empty())
         {
-            std::vector<uint32_t> image_slots(active_image_slots_.begin(), active_image_slots_.end());
+            const uint64_t cur_img_gen = dev_.images->generation();
+            const bool full_sweep = (last_prepared_token_ != sync_token || last_image_cache_gen_ != cur_img_gen);
+            std::vector<uint32_t> check_slots;
+            if (full_sweep)
+            {
+                check_slots.assign(active_image_slots_.begin(), active_image_slots_.end());
+            }
+            else if (!touched_image_slots.empty())
+            {
+                check_slots = std::move(touched_image_slots);
+            }
             std::unordered_set<VkGuestImage*> seen_pending;
-            std::unordered_set<VkGuestImage*> seen_uav;
-            for (uint32_t p : image_slots)
+            for (uint32_t p : check_slots)
             {
                 ResourcePoolSlot& s = res_slots_[p];
-                if (s.refcount == 0u)
+                if (s.refcount == 0u || s.destroyed || s.image_va == 0u)
                 {
                     continue;
                 }
                 VkGuestImage* img = dev_.images->find(s.image_va, s.image_width, s.image_height);
                 if (!img || img->image != s.image_handle)
                 {
-                    if (!populateResourceSlotLocked(p, s.key))
+                    if (!populateResourceSlotLocked(p, s.key) || s.image_handle == VK_NULL_HANDLE)
                     {
                         continue;
                     }
@@ -1261,13 +1551,30 @@ namespace ame::xbox::d3d12
                 {
                     pending_images.emplace_back(img, !img->gpu_written);
                 }
-                if (has_storage_writes && s.allow_uav && seen_uav.insert(img).second)
-                {
-                    uav_images.push_back(img);
-                }
             }
-            if (has_storage_writes)
+            if (full_sweep)
             {
+                last_prepared_token_ = sync_token;
+                last_image_cache_gen_ = dev_.images->generation();
+            }
+            if (has_storage_writes && (!active_uav_image_slots_.empty() || !m.uav_slots.empty()))
+            {
+                std::unordered_set<VkGuestImage*> seen_uav;
+                for (uint32_t p : active_uav_image_slots_)
+                {
+                    const ResourcePoolSlot& slot = res_slots_[p];
+                    if (slot.refcount == 0u || slot.destroyed || slot.image_va == 0u)
+                    {
+                        continue;
+                    }
+                    if (VkGuestImage* img = dev_.images->find(slot.image_va, slot.image_width, slot.image_height))
+                    {
+                        if (seen_uav.insert(img).second)
+                        {
+                            uav_images.push_back(img);
+                        }
+                    }
+                }
                 for (uint32_t s_idx : m.uav_slots)
                 {
                     const uint32_t p = s_idx < m.slot_pool.size() ? m.slot_pool[s_idx] : 0u;
@@ -1276,7 +1583,7 @@ namespace ame::xbox::d3d12
                         continue;
                     }
                     const ResourcePoolSlot& slot = res_slots_[p];
-                    if (slot.image_va == 0u)
+                    if (slot.destroyed || slot.image_va == 0u)
                     {
                         continue;
                     }
@@ -1347,12 +1654,18 @@ namespace ame::xbox::d3d12
                     uint32_t* sh = m.shadow.data() + size_t(s) * dwords;
                     std::memcpy(sh, src, m.increment);
                     const uint32_t old_pool = m.slot_pool[s];
-                    const uint32_t new_pool = acquireSamplerSlotLocked(src);
+                    // Decode from the shadow copy `sh` (D4).
+                    const uint32_t new_pool = acquireSamplerSlotLocked(sh, m.base_va + uint64_t(s) * m.increment);
                     if (new_pool != old_pool)
                     {
                         releaseSamplerSlotLocked(old_pool, retired);
                         m.slot_pool[s] = new_pool;
                         indir[s] = new_pool;
+                    }
+                    else if (new_pool != 0u)
+                    {
+                        // Drop the extra refcount on an unchanged key hit (D2).
+                        releaseSamplerSlotLocked(new_pool, retired);
                     }
                 }
             }

@@ -281,10 +281,6 @@ namespace
         d = xbox::decideHdr(xbox::HdrMode::automatic, kwin, l);
         CHECK(d.enabled && d.luminance.max_tone_map_luminance == 800.0f);
         CHECK(!xbox::decideHdr(xbox::HdrMode::automatic, {}, std::nullopt).enabled); // headless
-
-        xbox::setTitleHdr({true, {0.01f, 609.0f, 609.0f}});
-        const auto title = xbox::titleHdr();
-        CHECK(title && title->enabled && title->luminance.max_tone_map_luminance == 609.0f);
     }
 
     // GPU

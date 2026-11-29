@@ -160,6 +160,7 @@ namespace ame::xbox
             std::unordered_map<uint64_t, uint64_t> virtual_flags{}; // XMemVirtualAlloc base -> XMem flags
 
             std::unordered_map<void*, DefaultBlock> default_blocks{};
+            std::map<uint64_t, uint64_t> default_ranges{}; // base VA -> size (mirrors default_blocks for range lookup)
             uint64_t default_bytes{0};
             uint64_t peak_bytes{0};
 
@@ -513,6 +514,7 @@ namespace ame::xbox
             auto& st = state();
             std::lock_guard lock(st.mutex);
             st.default_blocks[ptr] = block;
+            st.default_ranges[reinterpret_cast<uint64_t>(ptr)] = actual;
             st.default_bytes += actual;
             mem_stats::add(mem_stats::Category::xmem_default, static_cast<int64_t>(actual));
             noteUsageLocked(st);
@@ -538,6 +540,7 @@ namespace ame::xbox
                 block = it->second;
                 st.default_bytes -= block.size;
                 mem_stats::sub(mem_stats::Category::xmem_default, static_cast<int64_t>(block.size));
+                st.default_ranges.erase(reinterpret_cast<uint64_t>(ptr));
                 st.default_blocks.erase(it);
             }
             if (block.vm)
@@ -1029,6 +1032,72 @@ namespace ame::xbox
         return true;
     }
 
+    XmemMappingState xmemRangeMappingState(uint64_t va, uint64_t size) noexcept
+    {
+        if (va < 0x10000u || size == 0u || va > UINT64_MAX - size)
+        {
+            return XmemMappingState::unmapped;
+        }
+        const uint64_t end = va + size;
+        const uint64_t first_page = va / kPhysicalPageSize;
+        const uint64_t last_page = (end - 1u) / kPhysicalPageSize;
+        {
+            auto& st = state();
+            std::lock_guard lock(st.mutex);
+            bool in_placeholder = false;
+            if (auto it = st.placeholders.upper_bound(va); it != st.placeholders.begin())
+            {
+                --it;
+                in_placeholder = va < it->first + it->second.size;
+            }
+            if (in_placeholder || st.mapped_pages.contains(first_page))
+            {
+                uint64_t mapped = 0;
+                const uint64_t total = last_page - first_page + 1u;
+                for (uint64_t p = first_page; p <= last_page; ++p)
+                {
+                    if (st.mapped_pages.contains(p))
+                    {
+                        ++mapped;
+                    }
+                    else if (mapped != 0)
+                    {
+                        return XmemMappingState::partial;
+                    }
+                }
+                if (mapped == total)
+                {
+                    return XmemMappingState::full;
+                }
+                return mapped != 0 ? XmemMappingState::partial : XmemMappingState::unmapped;
+            }
+            if (auto it = st.default_ranges.upper_bound(va); it != st.default_ranges.begin())
+            {
+                --it;
+                if (end <= it->first + it->second)
+                {
+                    return XmemMappingState::full;
+                }
+            }
+        }
+        if (nt::MemorySpace* mem = environment().memory)
+        {
+            nt::MemoryBasicInformation mbi{};
+            if (mem->query(va, mbi) == nt::kStatusSuccess && mbi.state == nt::kMemCommit &&
+                (mbi.protect & 0xFFu) != nt::kPageNoAccess && mbi.type != nt::kMemImage &&
+                end <= mbi.base_address + mbi.region_size)
+            {
+                return XmemMappingState::full;
+            }
+        }
+        return XmemMappingState::unmapped;
+    }
+
+    bool xmemRangeMapped(uint64_t va, uint64_t size) noexcept
+    {
+        return xmemRangeMappingState(va, size) == XmemMappingState::full;
+    }
+
     bool xmemPageViews(uint64_t va, size_t pages, XmemPageView* views) noexcept
     {
         if (va % kPhysicalPageSize != 0)
@@ -1091,6 +1160,11 @@ namespace ame::xbox
     void xmemSetGraphicsAddressEnd(uint64_t end) noexcept
     {
         state().graphics_end.store(std::max(end, kFourGiB + kTwoMiB), std::memory_order_relaxed);
+    }
+
+    uint64_t xmemGraphicsAddressEnd() noexcept
+    {
+        return state().graphics_end.load(std::memory_order_relaxed);
     }
 
     void xmemSetPageReleaseHook(void (*hook)(uint64_t host)) noexcept

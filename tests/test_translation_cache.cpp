@@ -331,6 +331,20 @@ namespace
             CHECK(e.path().extension() == ".xlat");
         }
 
+        // Small shaders below minCodeBytes bypass disk reads and writes completely.
+        const ame::Md5Digest small_key = d3d::TranslationCache::keyBase("compute", features).update("small").finish();
+        const auto stats_before = cache.stats();
+        int small_calls = 0;
+        auto small_translate = [&] {
+            ++small_calls;
+            return std::optional<sh::CompiledCompute>(sampleCompute(99));
+        };
+        CHECK(cache.getOrTranslate<sh::CompiledCompute>(small_key, small_translate, 512).has_value());
+        CHECK(cache.getOrTranslate<sh::CompiledCompute>(small_key, small_translate, 512).has_value());
+        CHECK(small_calls == 2);
+        CHECK(cache.stats().hits == stats_before.hits && cache.stats().misses == stats_before.misses &&
+              cache.stats().stores == stats_before.stores);
+
         // Not opened, or opened without a directory: never stores.
         d3d::TranslationCache off;
         off.open({}, "build-a");

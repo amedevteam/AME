@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -41,6 +42,44 @@ namespace ame::xbox::d3d12
         // A capture tool is loaded: keep the buffer-device-address and descriptor-buffer capture/replay features,
         // without which RenderDoc cannot replay captures (VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS).
         bool capture_replay{false};
+    };
+
+    // Tracks per-D3D-queue enqueued vs GPU-retired work so queueMarks()/marksPassed() cover CPU-parked queues too.
+    struct VkVirtualQueueMark
+    {
+        std::mutex mutex{};
+        uint64_t next_seq{0};
+        uint64_t completed_seq{0};
+        std::set<uint64_t> done_out_of_order{};
+
+        uint64_t issue()
+        {
+            std::lock_guard lock(mutex);
+            return ++next_seq;
+        }
+
+        void complete(uint64_t seq)
+        {
+            std::lock_guard lock(mutex);
+            done_out_of_order.insert(seq);
+            while (!done_out_of_order.empty() && *done_out_of_order.begin() == completed_seq + 1)
+            {
+                completed_seq = *done_out_of_order.begin();
+                done_out_of_order.erase(done_out_of_order.begin());
+            }
+        }
+
+        uint64_t enqueuedNow()
+        {
+            std::lock_guard lock(mutex);
+            return next_seq;
+        }
+
+        uint64_t completedNow()
+        {
+            std::lock_guard lock(mutex);
+            return completed_seq;
+        }
     };
 
     struct VkQueueState
@@ -269,6 +308,7 @@ namespace ame::xbox::d3d12
         // The per-device shader cache directory (empty when disabled); the binary cache keeps its files here.
         const std::filesystem::path& shaderCacheDir() const noexcept { return shader_cache_dir_; }
         bool depthClipControl() const noexcept { return depth_clip_; }
+        bool customBorderColor() const noexcept { return custom_border_color_; }
         float timestampPeriodNs() const noexcept { return timestamp_period_ns_; }
         const VkPhysicalDeviceMemoryProperties& memoryProperties() const noexcept { return mem_props_; }
         bool memoryBudget() const noexcept { return memory_budget_; }
@@ -326,16 +366,22 @@ namespace ame::xbox::d3d12
         bool probeDeviceLost(VkQueueState& queue);
 
         // Per-queue submission counters now (one more for a queue that is recording a command buffer, which may
-        // already reference the object), and whether every queue has completed the work up to them: objects retired
-        // while work is in flight or being recorded are destroyed once marksPassed() holds.
+        // already reference the object), plus per-D3D-queue virtual-queue marks covering CPU-parked work: objects
+        // retired while work is parked, recording, or in flight are destroyed once marksPassed() holds.
         std::vector<uint64_t> queueMarks() const;
+        std::shared_ptr<VkVirtualQueueMark> registerVirtualQueue();
         // Resources every queue family uses: concurrent sharing over the queues' families, since nothing transfers
         // queue family ownership (the pointer stays valid for the device's lifetime).
         void setSharing(VkSharingMode& mode, uint32_t& count, const uint32_t*& families) const noexcept;
         // The sum of every queue's submitted and completed submissions: it stops moving only while nothing is
         // submitted and the GPU is idle or hung.
         uint64_t workCounter() const;
+        // True while any queue is actively recording/translating commands into a command buffer.
+        bool anyRecording() const noexcept;
         bool marksPassed(const std::vector<uint64_t>& marks) const;
+        // Defers Vulkan object destruction until every queue passes its current marks (W5: Release must never wait).
+        void retireAfterQueues(std::function<void()> destroy);
+        void reapDeferred();
 
         VkSemaphore createTimeline(uint64_t initial);
         std::optional<uint32_t> findMemoryType(uint32_t bits, VkMemoryPropertyFlags flags,
@@ -346,9 +392,10 @@ namespace ame::xbox::d3d12
         // Updates a live allocation's residency priority when VK_EXT_pageable_device_local_memory is enabled.
         void setMemoryPriority(VkDeviceMemory memory, float priority) const noexcept;
 
-        // Both require queue.submit_mutex.
+        // Require queue.submit_mutex. discardCommands frees a command buffer that was begun but never submitted.
         VkCommandBuffer beginCommands(VkQueueState& queue);
         void freeCommands(VkQueueState& queue, VkCommandBuffer cmd);
+        void discardCommands(VkQueueState& queue, VkCommandBuffer cmd);
 
         // Compiles one shader object. A driver compile of a large translated program takes hundreds of MiB of host
         // heap (RADV: about 0.5 KiB per SPIR-V word), and titles create PSOs from many threads at once, so large
@@ -522,11 +569,19 @@ namespace ame::xbox::d3d12
         std::vector<uint32_t> queue_families_{}; // of queues_, for concurrent sharing
         size_t next_queue_{0};
         bool universal_taken_{false};
-        std::mutex queue_mutex_{};
+        mutable std::mutex queue_mutex_{};
+        mutable std::vector<std::shared_ptr<VkVirtualQueueMark>> virtual_queues_{};
 
         std::mutex import_mutex_{};
         std::map<uint64_t, VkImport> imports_{}; // keyed by page-aligned base
         std::vector<RetiredImports> retired_{};
+        struct DeferredDestroy
+        {
+            std::vector<uint64_t> marks{};
+            std::function<void()> destroy{};
+        };
+        std::mutex deferred_mutex_{};
+        std::vector<DeferredDestroy> deferred_{};
         // The last imports destroyed (ranges only), so a fault address can be traced to a use after destruction.
         static constexpr size_t kDestroyedHistory = 1u << 18;
         std::deque<VkImport> destroyed_{};
@@ -542,6 +597,7 @@ namespace ame::xbox::d3d12
         bool host_import_{false}; // VK_EXT_external_memory_host
         bool swapchain_colorspace_{false};
         bool hdr_metadata_{false};
+        bool custom_border_color_{false}; // VK_EXT_custom_border_color (N3)
         bool device_fault_{false}; // VK_EXT_device_fault
         // VK_EXT_device_address_binding_report (AME_VK_ADDRESS_REPORT): live bindings by (address, object handle)
         // and the last ones unbound.

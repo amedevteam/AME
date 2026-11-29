@@ -286,7 +286,8 @@ namespace ame::xbox::d3d12
                 }
                 const Md5Digest disk_key = h.updateValue(stage_options).update(bytecode).finish();
                 if (auto compiled = dev.translation_store.getOrTranslate<shader::CompiledGraphicsStage>(
-                        disk_key, [&] { return shader::compileGraphicsStage(*program, stage_options, &err); }))
+                        disk_key, [&] { return shader::compileGraphicsStage(*program, stage_options, &err); },
+                        program->code.size()))
                 {
                     out = std::make_shared<TranslatedStage>();
                     out->program = *program;

@@ -422,6 +422,196 @@ int main()
         }
     }
 
+    // 6. Virtual-texture partial-mip uploads, mappingChanged reload (R4), prepareBatch, and overlap forget (R6).
+    {
+        constexpr uint32_t kDim = 64;
+        constexpr uint64_t kMip0Bytes = kDim * kDim * 4;             // 16384
+        constexpr uint64_t kMip1Bytes = (kDim / 2) * (kDim / 2) * 4; // 4096
+        constexpr uint64_t kTotalBytes = kMip0Bytes + kMip1Bytes;
+        constexpr uint64_t kBufBytes = 65536;
+        void* raw_guest = nullptr;
+        if (posix_memalign(&raw_guest, 65536, kBufBytes) != 0 || !raw_guest)
+        {
+            return fail("posix_memalign (partial mip guest)");
+        }
+        std::unique_ptr<void, decltype(&std::free)> guest_guard(raw_guest, &std::free);
+        auto* guest = static_cast<uint32_t*>(raw_guest);
+        std::memset(guest, 0, kBufBytes);
+        for (uint32_t i = 0; i < kMip0Bytes / 4; ++i)
+        {
+            guest[i] = 0xAA000000u | i;
+        }
+        for (uint32_t i = 0; i < kMip1Bytes / 4; ++i)
+        {
+            guest[kMip0Bytes / 4 + i] = 0xBB000000u | i;
+        }
+        const uint64_t base_va = reinterpret_cast<uint64_t>(raw_guest);
+
+        int phase = 0; // 0 = unmapped, 1 = mip1 only (partial), 2 = full
+        VkImageCache images(*vk);
+        images.setMappingQuery([&](uint64_t va, uint64_t size) {
+            if (phase == 0)
+            {
+                return VkImageCache::RangeMapping::unmapped;
+            }
+            if (phase == 1)
+            {
+                if (va >= base_va + kMip0Bytes && va + size <= base_va + kTotalBytes)
+                {
+                    return VkImageCache::RangeMapping::full;
+                }
+                if (va + size > base_va + kMip0Bytes && va < base_va + kTotalBytes)
+                {
+                    return VkImageCache::RangeMapping::partial;
+                }
+                return VkImageCache::RangeMapping::unmapped;
+            }
+            return VkImageCache::RangeMapping::full;
+        });
+
+        VkImageDesc desc{};
+        desc.va = base_va;
+        desc.type = VK_IMAGE_TYPE_2D;
+        desc.format = VK_FORMAT_R8G8B8A8_UNORM;
+        desc.width = kDim;
+        desc.height = kDim;
+        desc.mips = 2;
+        desc.texel_bytes = 4;
+        VkGuestImage* img = images.acquire(desc, ImageRole::sampled);
+        if (!img)
+        {
+            return fail("VkImageCache::acquire (partial mip image)");
+        }
+
+        auto run_batch = [&]() -> bool {
+            VkQueueState& q = vk->universalQueue();
+            uint64_t val = 0;
+            {
+                std::lock_guard lock(q.submit_mutex);
+                VkCommandBuffer cb = vk->beginCommands(q);
+                if (cb == VK_NULL_HANDLE)
+                {
+                    return false;
+                }
+                std::vector<std::function<void()>> after;
+                const std::pair<VkGuestImage*, bool> item{img, true};
+                images.prepareBatch(cb, std::span{&item, 1}, &after);
+                vkEndCommandBuffer(cb);
+                val = vk->submit(q, std::span(&cb, 1), {}, {}, [vk = vk.get(), &q, cb, after = std::move(after)]() {
+                    for (const auto& fn : after)
+                    {
+                        fn();
+                    }
+                    vk->freeCommands(q, cb);
+                });
+            }
+            return val != 0 && vk->waitValue(q, val, 5'000'000'000ull);
+        };
+
+        auto read_mip = [&](uint32_t mip, uint32_t extent, std::vector<uint32_t>& out) -> bool {
+            const VkDeviceSize bytes = VkDeviceSize(extent) * extent * 4;
+            out.assign(extent * extent, 0u);
+            VkBufferCreateInfo bci{};
+            bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bci.size = bytes;
+            bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            VkBuffer rb = VK_NULL_HANDLE;
+            if (vkCreateBuffer(dev, &bci, nullptr, &rb) != VK_SUCCESS)
+            {
+                return false;
+            }
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(dev, rb, &req);
+            VkMemoryAllocRequest areq{};
+            areq.requirements = req;
+            areq.required_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            const VkMemoryAllocation alloc = vk->allocateMemory(areq);
+            void* mapped = nullptr;
+            if (alloc.memory == VK_NULL_HANDLE || vkBindBufferMemory(dev, rb, alloc.memory, 0) != VK_SUCCESS ||
+                vkMapMemory(dev, alloc.memory, 0, bytes, 0, &mapped) != VK_SUCCESS)
+            {
+                vkDestroyBuffer(dev, rb, nullptr);
+                if (alloc.memory != VK_NULL_HANDLE)
+                {
+                    vkFreeMemory(dev, alloc.memory, nullptr);
+                }
+                return false;
+            }
+            VkQueueState& q = vk->universalQueue();
+            uint64_t val = 0;
+            {
+                std::lock_guard lock(q.submit_mutex);
+                VkCommandBuffer cb = vk->beginCommands(q);
+                VkBufferImageCopy copy{};
+                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1};
+                copy.imageExtent = {extent, extent, 1};
+                vkCmdCopyImageToBuffer(cb, img->image, VK_IMAGE_LAYOUT_GENERAL, rb, 1, &copy);
+                vkEndCommandBuffer(cb);
+                val = vk->submit(q, std::span(&cb, 1), {}, {}, [vk = vk.get(), &q, cb]() { vk->freeCommands(q, cb); });
+            }
+            const bool ok = val != 0 && vk->waitValue(q, val, 5'000'000'000ull);
+            if (ok)
+            {
+                std::memcpy(out.data(), mapped, bytes);
+            }
+            vkDestroyBuffer(dev, rb, nullptr);
+            vkFreeMemory(dev, alloc.memory, nullptr);
+            return ok;
+        };
+
+        // Phase 0: unmapped — prepareBatch succeeds without uploading.
+        if (!run_batch() || img->upload_bytes != 0)
+        {
+            return fail("expected unmapped virtual image to skip upload cleanly");
+        }
+
+        // Phase 1: mip 1 mapped -> mappingChanged must trigger reload even though img had no watch (R4).
+        phase = 1;
+        images.mappingChanged(base_va + kMip0Bytes, kMip1Bytes);
+        if (!images.needsPrepare(*img, true))
+        {
+            return fail("expected mappingChanged to mark previously unmapped image dirty (R4)");
+        }
+        if (!run_batch())
+        {
+            return fail("prepareBatch failed on partial-mip virtual image");
+        }
+        std::vector<uint32_t> mip1_got;
+        if (!read_mip(1, kDim / 2, mip1_got) || mip1_got[0] != 0xBB000000u ||
+            mip1_got[kMip1Bytes / 4 - 1] != (0xBB000000u | (kMip1Bytes / 4 - 1)))
+        {
+            return fail("partial-mip upload did not copy resident mip 1");
+        }
+
+        // Phase 2: mip 0 arrives -> mappingChanged reloads full image.
+        phase = 2;
+        images.mappingChanged(base_va, kMip0Bytes);
+        if (!images.needsPrepare(*img, true))
+        {
+            return fail("expected mappingChanged to mark partially-mapped image dirty when mip 0 arrives");
+        }
+        if (!run_batch())
+        {
+            return fail("prepareBatch failed after full-mip mapping");
+        }
+        std::vector<uint32_t> mip0_got;
+        if (!read_mip(0, kDim, mip0_got) || mip0_got[0] != 0xAA000000u ||
+            mip0_got[kMip0Bytes / 4 - 1] != (0xAA000000u | (kMip0Bytes / 4 - 1)))
+        {
+            return fail("full-mip upload after mappingChanged did not copy mip 0");
+        }
+
+        // R6: forgetting a sub-range starting INSIDE the image must still drop it.
+        images.forget(base_va + 4096, 4096);
+        if (images.find(base_va, kDim, kDim) != nullptr)
+        {
+            return fail("expected VkImageCache::forget to match images starting below va (R6)");
+        }
+        vk->forget(base_va, kBufBytes);
+        vk->waitIdle();
+    }
+
     std::printf("[PASS] vk_memory_residency (%s, overflow_allocs=%llu, overflow_bytes=%llu)\n",
                 vk->deviceName().c_str(), static_cast<unsigned long long>(vk->overflowAllocations()),
                 static_cast<unsigned long long>(vk->overflowBytes()));

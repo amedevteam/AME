@@ -382,8 +382,7 @@ if(AME_BUILD_TESTS)
         set_tests_properties(detile_spirv_up_to_date PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
-    # Present overlay: PSO compile counters, overlay text timing, font raster, and the GPU drawing when a Vulkan
-    # device exists.
+    # Present overlay: PSO compile counters and overlay show / hide timing.
     add_executable(test_d3d12_overlay tests/test_d3d12_overlay.cpp)
     target_link_libraries(test_d3d12_overlay PRIVATE ame_xbox)
     ame_configure_warnings(test_d3d12_overlay)

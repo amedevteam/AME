@@ -33,7 +33,7 @@ namespace
         uint32_t dev_create_queue, dev_create_allocator, dev_create_list_x, dev_create_committed, dev_create_fence;
         uint32_t res_map, res_gpu_va;
         uint32_t list_close, list_copy_buffer, list_write32_bop, list_write64_bop, list_wait32, list_wait64;
-        uint32_t queue_execute, queue_signal;
+        uint32_t queue_execute, queue_signal, queue_wait;
         uint32_t fence_set_event, fence_get_completed;
         uint32_t failed_check;
     };
@@ -93,6 +93,7 @@ int main()
     ctx.list_wait64 = slots::ID3D12GraphicsCommandList::Wait64BitValueX;
     ctx.queue_execute = slots::ID3D12CommandQueue::ExecuteCommandLists;
     ctx.queue_signal = slots::ID3D12CommandQueue::Signal;
+    ctx.queue_wait = slots::ID3D12CommandQueue::Wait;
     ctx.fence_set_event = slots::ID3D12Fence::SetEventOnCompletion;
     ctx.fence_get_completed = slots::ID3D12Fence::GetCompletedValue;
 

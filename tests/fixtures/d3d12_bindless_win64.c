@@ -591,6 +591,70 @@ uint64_t main_entry(fixture_context* ctx)
         }
     }
 
+    // Check 8: Poison unused resource/sampler heap slots with non-descriptor data (floats, unmapped VAs, bogus
+    // 1x1 mips=15 / MSAA-16 T#s, out-of-range sampler anisotropy/LOD bias). Scanning must reject them cleanly
+    // without importing bogus ranges, creating invalid Vulkan images, or failing VVL; poisoned slots read 0.
+    {
+        uint32_t* s100 = (uint32_t*)(res_cpu.ptr + 100ull * res_inc);
+        s100[0] = 0x3F800000u; s100[1] = 0x00000000u; s100[2] = 0x3F800000u; s100[3] = 0x00000000u;
+        uint32_t* s101 = (uint32_t*)(res_cpu.ptr + 101ull * res_inc);
+        s101[0] = 0x3F79F9FDu; s101[1] = 0x0000F9FDu; s101[2] = 0x3F79F9FDu; s101[3] = 0x0002403Cu;
+        uint32_t* s102 = (uint32_t*)(res_cpu.ptr + 102ull * res_inc);
+        for (int k = 0; k < 8; ++k) s102[k] = 0xBF800000u;
+        // Bogus T# with 1x1, max_mip=14 (mips=15), invalid swizzle mode 15, unmapped VA.
+        uint32_t* s103 = (uint32_t*)(res_cpu.ptr + 103ull * res_inc);
+        s103[0] = 0x8C9A9400u; s103[1] = (130u << 20) | 0x3Eu; s103[2] = 0x80000000u;
+        s103[3] = (9u << 28) | (15u << 20) | (14u << 16) | 0x0FACu;
+        s103[4] = 0u; s103[5] = (14u << 4);
+        // Bogus MSAA T# with last_level=15 (samples overflow) and max_mip=10.
+        uint32_t* s104 = (uint32_t*)(res_cpu.ptr + 104ull * res_inc);
+        s104[0] = 0x929F5200u; s104[1] = (56u << 20) | 0x99u; s104[2] = 0x80000000u;
+        s104[3] = (14u << 28) | (15u << 16) | 0x0FACu;
+        s104[4] = 0u; s104[5] = (10u << 4);
+        // Bogus sampler with aniso=7 (128x), minLod > maxLod, extreme LOD bias.
+        uint32_t* smp100 = (uint32_t*)(smp_cpu.ptr + 100ull * smp_inc);
+        smp100[0] = (7u << 9);
+        smp100[1] = (0xFFFu) | (0x010u << 12);
+        smp100[2] = 0x1FFFu | (3u << 20) | (3u << 22) | (2u << 26);
+        smp100[3] = 0xC0000000u;
+
+        p_out[0] = 0xDEADBEEFu;
+        p_out[1] = 0xDEADBEEFu;
+        uint32_t c_bad_buf[4] = {100, 101, 8000, 0};
+        if (reset_list(ctx, alloc, list) != 0) return 0xBAD0002Du;
+        ((set_heaps_fn)FN(list, ctx->list_set_heaps))(list, 2, heaps);
+        ((set_obj_fn)FN(list, ctx->list_set_root_sig))(list, rs);
+        ((set_obj_fn)FN(list, ctx->list_set_pso))(list, pso_buf);
+        ((set_consts_fn)FN(list, ctx->list_set_root_constants))(list, 0, 4, c_bad_buf, 0);
+        ((dispatch_fn)FN(list, ctx->list_dispatch))(list, 1, 1, 1);
+        if (submit_and_wait(ctx, queue, list, fence, &fv) != 0) return 0xBAD0002Eu;
+        if (p_out[0] != 0u || p_out[1] != 0u)
+        {
+            ctx->failed_check = 8;
+            ctx->observed[0] = p_out[0];
+            ctx->observed[1] = p_out[1];
+            return 0xBAD00108u;
+        }
+
+        uint32_t c_bad_img[4] = {103, 100, 8000, float_bits(0.5f)};
+        if (reset_list(ctx, alloc, list) != 0) return 0xBAD0002Fu;
+        ((set_heaps_fn)FN(list, ctx->list_set_heaps))(list, 2, heaps);
+        ((set_obj_fn)FN(list, ctx->list_set_root_sig))(list, rs);
+        ((set_obj_fn)FN(list, ctx->list_set_pso))(list, pso_img_sample);
+        ((set_consts_fn)FN(list, ctx->list_set_root_constants))(list, 0, 4, c_bad_img, 0);
+        ((dispatch_fn)FN(list, ctx->list_dispatch))(list, 1, 1, 1);
+        if (submit_and_wait(ctx, queue, list, fence, &fv) != 0) return 0xBAD00030u;
+        if (p_out[0] != 0u || p_out[1] != 0u || p_out[2] != 0u || p_out[3] != 0u)
+        {
+            ctx->failed_check = 9;
+            ctx->observed[0] = p_out[0];
+            ctx->observed[1] = p_out[1];
+            ctx->observed[2] = p_out[2];
+            ctx->observed[3] = p_out[3];
+            return 0xBAD00109u;
+        }
+    }
+
     ((release_fn)FN(tex, ctx->unknown_release))(tex);
     ((release_fn)FN(buf_out, ctx->unknown_release))(buf_out);
     ((release_fn)FN(buf_typed, ctx->unknown_release))(buf_typed);

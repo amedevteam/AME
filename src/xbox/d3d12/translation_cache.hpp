@@ -20,9 +20,14 @@ namespace ame::xbox::d3d12
     class TranslationCache
     {
       public:
+        // Small RDNA2 programs translate in microseconds — faster than flat-directory stat/open/zlib I/O.
+        static constexpr size_t kDefaultMinCodeBytes = 4096;
+
         // Until opened (or with an empty directory) nothing is loaded or stored.
         void open(std::filesystem::path dir, std::string_view build_id);
         bool enabled() const noexcept { return !dir_.empty(); }
+        void setMinCodeBytes(size_t bytes) noexcept { min_code_bytes_ = bytes; }
+        size_t minCodeBytes() const noexcept { return min_code_bytes_; }
 
         // The key of one translation: everything its output depends on besides what the caller adds (the program
         // bytes and the stage's options): the kind of translation, the translator's environment switches and the
@@ -30,10 +35,13 @@ namespace ame::xbox::d3d12
         static Md5 keyBase(std::string_view kind, const shader::TargetFeatures& features);
 
         // The cached result for `key`, else translate()'s (std::optional<T>), which is stored when it succeeds.
+        // Programs smaller than `min_code_bytes_` bypass disk reads and writes completely.
         template <class T, class Translate>
-        std::optional<T> getOrTranslate(const Md5Digest& key, Translate&& translate) const
+        std::optional<T> getOrTranslate(const Md5Digest& key, Translate&& translate,
+                                        size_t code_bytes = SIZE_MAX) const
         {
-            if (enabled())
+            const bool cacheable = enabled() && code_bytes >= min_code_bytes_;
+            if (cacheable)
             {
                 T cached{};
                 if (const auto payload = load(key); payload && shader::deserialize(*payload, cached))
@@ -44,7 +52,7 @@ namespace ame::xbox::d3d12
                 count(false);
             }
             std::optional<T> out = translate();
-            if (out && enabled())
+            if (out && cacheable)
             {
                 std::vector<uint8_t> payload;
                 shader::serialize(*out, payload);
@@ -70,6 +78,7 @@ namespace ame::xbox::d3d12
 
         std::filesystem::path dir_{};
         Md5Digest build_id_{};
+        size_t min_code_bytes_{kDefaultMinCodeBytes};
         mutable std::atomic<uint64_t> hits_{0};
         mutable std::atomic<uint64_t> misses_{0};
         mutable std::atomic<uint64_t> stores_{0};

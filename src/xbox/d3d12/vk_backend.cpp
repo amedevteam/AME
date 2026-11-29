@@ -62,6 +62,8 @@ namespace ame::xbox::d3d12
         // run over 15 minutes.
         constexpr uint64_t kMaxCompileCost = 10'000'000'000ull;
         constexpr uint64_t kNvidiaMaxCompileWords = 2'000'000;
+        // Small SPIR-V modules (<16 KiB) compile faster on NVIDIA (and hit its own GLCache) than flat-dir disk I/O.
+        constexpr uint64_t kNvidiaCacheMinWords = 4096;
         // The title creates five non-DIRECT queues; a D3D12 queue held by a memory wait (memory_wait.hpp) must not
         // block another one behind it on a shared VkQueue. NVIDIA's compute family has 8, RADV's 4.
         constexpr uint32_t kMaxComputeQueues = 8;
@@ -557,10 +559,12 @@ namespace ame::xbox::d3d12
         const bool has_bary = has_ext(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
         const bool has_clip = has_ext(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
         const bool has_vid = has_ext(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+        const bool has_custom_border = has_ext(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
         for (const char* e : {VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, VK_EXT_MESH_SHADER_EXTENSION_NAME,
                               VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME,
                               VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME,
-                              VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME})
+                              VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME,
+                              VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME})
         {
             if (has_ext(e))
             {
@@ -604,6 +608,8 @@ namespace ame::xbox::d3d12
         mem_priority.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
         VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable{};
         pageable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
+        VkPhysicalDeviceCustomBorderColorFeaturesEXT custom_border{};
+        custom_border.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
         void* gfx_chain = nullptr;
         auto chain = [&](auto& s, bool present) {
             if (present)
@@ -622,6 +628,7 @@ namespace ame::xbox::d3d12
         chain(binding_report, has_binding_report);
         chain(mem_priority, has_memory_priority);
         chain(pageable, has_pageable);
+        chain(custom_border, has_custom_border);
         VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR deriv{};
         deriv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
         deriv.pNext = gfx_chain;
@@ -671,6 +678,8 @@ namespace ame::xbox::d3d12
         be->mesh_shaders_ = has_mesh && mesh.meshShader;
         be->geometry_shaders_ = f2.features.geometryShader;
         be->depth_clip_ = has_clip && clip.depthClipEnable;
+        be->custom_border_color_ =
+            has_custom_border && custom_border.customBorderColors && custom_border.customBorderColorWithoutFormat;
         fault.deviceFaultVendorBinary = VK_FALSE;
         be->device_fault_ = has_fault && fault.deviceFault;
         be->memory_budget_ = has_budget;
@@ -951,6 +960,20 @@ namespace ame::xbox::d3d12
                     destroyImport(imp);
                 }
             }
+            {
+                std::vector<DeferredDestroy> remaining;
+                {
+                    std::lock_guard lock(deferred_mutex_);
+                    remaining = std::move(deferred_);
+                }
+                for (auto& d : remaining)
+                {
+                    if (d.destroy)
+                    {
+                        d.destroy();
+                    }
+                }
+            }
             if (sparse_fence_ != VK_NULL_HANDLE)
             {
                 vkDestroyFence(device_, sparse_fence_, nullptr);
@@ -1072,8 +1095,11 @@ namespace ame::xbox::d3d12
     VkQueueState& VkBackend::acquireQueue(uint32_t command_list_type)
     {
         std::lock_guard lock(queue_mutex_);
-        // DIRECT queues record graphics work, which only the universal queue runs, so they all share it; the rest
-        // rotate over the compute queues and share once they run out.
+        // DIRECT (0) queues record graphics work, which only the universal queue runs.
+        // COMPUTE (2) queues rotate over the compute family from the front so up to 4 async compute queues stay
+        // unshared on RADV (4 compute VkQueues) and up to 8 on NVIDIA.
+        // COPY (3) queues take from the back of the compute family when there are >4 compute queues (NVIDIA: 8), or
+        // share universal (queue 0) when there are <=4 (RADV: 4), so COPY never collides with a held compute queue (W1).
         if (command_list_type == 0)
         {
             if (universal_taken_)
@@ -1087,10 +1113,18 @@ namespace ame::xbox::d3d12
         {
             return *queues_[0];
         }
-        const size_t idx = 1 + (next_queue_++ % (queues_.size() - 1));
-        if (next_queue_ > queues_.size() - 1)
+        const size_t compute_queues = queues_.size() - 1;
+        if (command_list_type == 3)
         {
-            AME_LOG_WARN("d3d12_xs", "more D3D12 queues than VkQueues; queue %zu is shared", idx);
+            // Share COPY with the last compute VkQueue rather than DIRECT: DIRECT parks on the title's CPU gate
+            // every frame and runs heavy graphics submissions on universal queue 0.
+            return *queues_.back();
+        }
+        const size_t compute_slots = compute_queues > 4 ? compute_queues - 1 : compute_queues;
+        const size_t idx = 1 + (next_queue_++ % compute_slots);
+        if (next_queue_ > compute_slots)
+        {
+            AME_LOG_WARN("d3d12_xs", "more D3D12 compute queues than VkQueues; queue %zu is shared", idx);
         }
         return *queues_[idx];
     }
@@ -2538,7 +2572,7 @@ namespace ame::xbox::d3d12
             p.bytes_per_word = 640;
             p.estimate_cap = ~uint64_t{0};
             p.max_words = kNvidiaMaxCompileWords;
-            p.cache_min_words = 0;
+            p.cache_min_words = kNvidiaCacheMinWords;
             switch (tier)
             {
             case MachineTier::low: p.budget = 3 * kGiB; break;
@@ -2822,6 +2856,14 @@ namespace ame::xbox::d3d12
         }
     }
 
+    std::shared_ptr<VkVirtualQueueMark> VkBackend::registerVirtualQueue()
+    {
+        auto vq = std::make_shared<VkVirtualQueueMark>();
+        std::lock_guard lock(queue_mutex_);
+        virtual_queues_.push_back(vq);
+        return vq;
+    }
+
     std::vector<uint64_t> VkBackend::queueMarks() const
     {
         std::vector<uint64_t> marks;
@@ -2830,6 +2872,11 @@ namespace ame::xbox::d3d12
             // `recording` first: submit() bumps last_submitted before clearing it.
             const bool recording = q->recording.load() != 0;
             marks.push_back(q->last_submitted.load() + (recording ? 1 : 0));
+        }
+        std::lock_guard lock(queue_mutex_);
+        for (const auto& vq : virtual_queues_)
+        {
+            marks.push_back(vq->enqueuedNow());
         }
         return marks;
     }
@@ -2846,6 +2893,18 @@ namespace ame::xbox::d3d12
         return sum;
     }
 
+    bool VkBackend::anyRecording() const noexcept
+    {
+        for (const auto& q : queues_)
+        {
+            if (q->recording.load(std::memory_order_relaxed) != 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool VkBackend::marksPassed(const std::vector<uint64_t>& marks) const
     {
         for (size_t i = 0; i < queues_.size() && i < marks.size(); ++i)
@@ -2855,6 +2914,17 @@ namespace ame::xbox::d3d12
             if (done < marks[i])
             {
                 return false;
+            }
+        }
+        if (marks.size() > queues_.size())
+        {
+            std::lock_guard lock(queue_mutex_);
+            for (size_t j = 0; j < virtual_queues_.size() && queues_.size() + j < marks.size(); ++j)
+            {
+                if (virtual_queues_[j]->completedNow() < marks[queues_.size() + j])
+                {
+                    return false;
+                }
             }
         }
         return true;
@@ -2897,6 +2967,15 @@ namespace ame::xbox::d3d12
     void VkBackend::freeCommands(VkQueueState& queue, VkCommandBuffer cmd)
     {
         vkFreeCommandBuffers(device_, queue.pool, 1, &cmd);
+    }
+
+    void VkBackend::discardCommands(VkQueueState& queue, VkCommandBuffer cmd)
+    {
+        if (cmd != VK_NULL_HANDLE)
+        {
+            vkFreeCommandBuffers(device_, queue.pool, 1, &cmd);
+            --queue.recording;
+        }
     }
 
     uint64_t VkBackend::submit(VkQueueState& queue, std::span<const VkCommandBuffer> cmds,
@@ -2948,21 +3027,23 @@ namespace ame::xbox::d3d12
         si.pCommandBufferInfos = cmd_infos.data();
         si.signalSemaphoreInfoCount = static_cast<uint32_t>(signal_infos.size());
         si.pSignalSemaphoreInfos = signal_infos.data();
+        const auto submitted = static_cast<uint32_t>(cmds.size());
         if (VkResult r = vkQueueSubmit2(queue.queue, 1, &si, VK_NULL_HANDLE); r != VK_SUCCESS)
         {
-            if (r == VK_ERROR_DEVICE_LOST)
+            // A failed submit never signals progress or attached semaphores; mark the device lost so waits do not
+            // hang forever, drop `recording`, and release unsubmitted resources immediately (Q2).
+            noteDeviceLost(r, "vkQueueSubmit2");
+            const uint32_t prev = queue.recording.load();
+            queue.recording.store(prev > submitted ? prev - submitted : 0);
+            if (on_retire)
             {
-                noteDeviceLost(r, "vkQueueSubmit2");
+                on_retire();
             }
-            else
-            {
-                AME_LOG_ERROR("d3d12_xs", "vkQueueSubmit2 failed (%d)", r);
-            }
+            return 0;
         }
         // `recording` after last_submitted: queueMarks reads them in the other order. Subtract only the submitted
         // command buffers so an already-opened next buffer (cut()) never drops `recording` to 0.
         queue.last_submitted.store(value);
-        const auto submitted = static_cast<uint32_t>(cmds.size());
         const uint32_t prev = queue.recording.load();
         queue.recording.store(prev > submitted ? prev - submitted : 0);
         if (on_retire)
@@ -2972,8 +3053,53 @@ namespace ame::xbox::d3d12
         return value;
     }
 
+    void VkBackend::retireAfterQueues(std::function<void()> destroy)
+    {
+        if (!destroy)
+        {
+            return;
+        }
+        reapDeferred();
+        std::vector<uint64_t> marks = queueMarks();
+        if (marksPassed(marks))
+        {
+            destroy();
+            return;
+        }
+        std::lock_guard lock(deferred_mutex_);
+        deferred_.push_back({std::move(marks), std::move(destroy)});
+    }
+
+    void VkBackend::reapDeferred()
+    {
+        std::vector<std::function<void()>> ready;
+        {
+            std::lock_guard lock(deferred_mutex_);
+            if (deferred_.empty())
+            {
+                return;
+            }
+            std::erase_if(deferred_, [&](DeferredDestroy& d) {
+                if (!marksPassed(d.marks))
+                {
+                    return false;
+                }
+                if (d.destroy)
+                {
+                    ready.push_back(std::move(d.destroy));
+                }
+                return true;
+            });
+        }
+        for (auto& fn : ready)
+        {
+            fn();
+        }
+    }
+
     void VkBackend::collect(VkQueueState& queue)
     {
+        reapDeferred();
         if (queue.retire.empty())
         {
             return;

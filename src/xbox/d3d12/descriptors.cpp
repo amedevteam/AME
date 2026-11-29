@@ -4,6 +4,7 @@
 #include "xbox/d3d12/texture_layout.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 namespace ame::xbox::d3d12
@@ -30,7 +31,7 @@ namespace ame::xbox::d3d12
         // Indexed by DXGI_FORMAT. Typeless formats take the UNORM/UINT member of their family: images are created
         // mutable, so every size-compatible view works.
         constexpr auto kDxgiFormats = [] {
-            std::array<DxgiFormatInfo, 120> t{};
+            std::array<DxgiFormatInfo, 121> t{};
             using F = FormatClass;
             t[1] = make(VK_FORMAT_R32G32B32A32_UINT, 75, 16, F::uint);
             t[2] = make(VK_FORMAT_R32G32B32A32_SFLOAT, 77, 16);
@@ -129,6 +130,10 @@ namespace ame::xbox::d3d12
             t[98] = t[97];
             t[99] = make(VK_FORMAT_BC7_SRGB_BLOCK, 182, 16, F::fp, {kSelX, kSelY, kSelZ, kSelW}, bc);
             t[115] = make(VK_FORMAT_A4R4G4B4_UNORM_PACK16, 136, 2, F::fp, kBgra);
+            // Xbox GDK depth/stencil 16+8 formats (primary depth plane is 2 bytes/texel; falls back to D32_SFLOAT_S8_UINT on GPUs without D16_UNORM_S8_UINT).
+            t[118] = make(VK_FORMAT_D16_UNORM_S8_UINT, 7, 2, F::fp, {kSelX, kSelY, kSelZ, kSelW}, kFormatDepth | kFormatStencil);
+            t[119] = make(VK_FORMAT_D16_UNORM_S8_UINT, 7, 2, F::fp, {kSelX, kSel0, kSel0, kSel1}, kFormatDepth | kFormatStencil);
+            t[120] = make(VK_FORMAT_D16_UNORM_S8_UINT, 5, 2, F::uint, {kSel0, kSelX, kSel0, kSel1}, kFormatDepth | kFormatStencil);
             return t;
         }();
 
@@ -322,10 +327,47 @@ namespace ame::xbox::d3d12
         d[5] = ((t.max_mip & 0xFu) << 4) | (4u << 20); // PERF_MOD 4, as Mesa programs it
     }
 
+    namespace
+    {
+        // TinyD3D::Image::GetBaseAlignmentInBytes (xgs12_pc_xs.dll): swizzle-mode base alignment used to mask
+        // pipe/bank XOR bits out of T# word 0/1 when recovering the registered resource VA (N2).
+        uint64_t swizzleBaseAlignment(uint32_t sw_mode) noexcept
+        {
+            static constexpr uint8_t kKind[32] = {
+                0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+                2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+            };
+            switch (kKind[sw_mode & 0x1Fu])
+            {
+            case 0: return 256u;
+            case 1: return 4096u;
+            case 2: return 65536u;
+            default: return 512u * 1024u;
+            }
+        }
+
+        // DescriptorValidator::ValidateTextureOrBufferDescriptor (xgs12_pc_xs.dll): valid GFX10 DST_SEL values
+        // are 0 (0), 1 (1), 4 (X), 5 (Y), 6 (Z), 7 (W); 2 and 3 are reserved/invalid.
+        bool validDstSel(uint32_t word3) noexcept
+        {
+            for (uint32_t shift = 0; shift < 12; shift += 3)
+            {
+                const uint32_t sel = (word3 >> shift) & 7u;
+                if (sel == 2u || sel == 3u)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+    } // namespace
+
     TextureDescriptor decodeTextureDescriptor(const uint32_t* d) noexcept
     {
         TextureDescriptor t{};
-        t.va = (static_cast<uint64_t>(d[0]) << 8) | (static_cast<uint64_t>(bits(d[1], 0, 8)) << 40);
+        t.sw_mode = bits(d[3], 20, 5);
+        const uint64_t raw_va = (static_cast<uint64_t>(d[0]) << 8) | (static_cast<uint64_t>(bits(d[1], 0, 8)) << 40);
+        t.va = raw_va & ~(swizzleBaseAlignment(t.sw_mode) - 1u);
         t.format = bits(d[1], 20, 9);
         t.width = (bits(d[1], 30, 2) | (bits(d[2], 0, 12) << 2)) + 1;
         t.height = bits(d[2], 14, 14) + 1;
@@ -335,12 +377,127 @@ namespace ame::xbox::d3d12
         }
         t.base_level = bits(d[3], 12, 4);
         t.last_level = bits(d[3], 16, 4);
-        t.sw_mode = bits(d[3], 20, 5);
         t.type = bits(d[3], 28, 4);
         t.depth = bits(d[4], 0, 13);
         t.base_array = bits(d[4], 16, 13);
         t.max_mip = bits(d[5], 4, 4);
         return t;
+    }
+
+    bool isValidSwizzleMode(uint32_t sw_mode) noexcept
+    {
+        // RDNA2 (GFX10.3) swizzle modes: 0 (LINEAR), 1..3 (256B), 4..7 (4KB), 8..11 (64KB),
+        // 16..19 (64KB_*_T), 20..23 (4KB_*_X), 24..27 (64KB_*_X). Modes 12..15 and 28..31 are unused/VAR.
+        return sw_mode <= 11u || (sw_mode >= 16u && sw_mode <= 27u);
+    }
+
+    uint32_t maxMipLevels(uint32_t width, uint32_t height, uint32_t depth) noexcept
+    {
+        const uint32_t m = std::max({width, height, depth, 1u});
+        return 32u - static_cast<uint32_t>(std::countl_zero(m));
+    }
+
+    bool isPlausibleBufferDescriptor(const uint32_t* d, BufferDescriptor& out) noexcept
+    {
+        if (!d)
+        {
+            return false;
+        }
+        // RDNA2 SQ_BUF_RSRC_WORD3: TYPE [31:30] must be 0, non-zero DST_SEL/FORMAT, valid DST_SEL values, and
+        // FORMAT [18:12] <= 0x4D (0 is allowed for raw/structured buffers; matches DescriptorValidator).
+        if ((d[3] >> 30) != 0u || (d[3] & 0x7FFFFu) == 0u || !validDstSel(d[3]) || ((d[3] >> 12) & 0x7Fu) > 0x4Du)
+        {
+            return false;
+        }
+        out = decodeBufferDescriptor(d);
+        constexpr uint64_t kMaxBufferBytes = 16ull << 30;
+        if (out.va < 0x10000u || out.bytes == 0u || out.bytes > kMaxBufferBytes || out.va > UINT64_MAX - out.bytes)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    bool isPlausibleTextureDescriptor(const uint32_t* d, TextureDescriptor& out) noexcept
+    {
+        if (!d)
+        {
+            return false;
+        }
+        // RDNA2 SQ_IMG_RSRC_WORD3: TYPE [31:28] must be 8..15 (SQ_RSRC_IMG_*), valid DST_SEL, d[7][31:24] == 0,
+        // and width/height extension bits d[2][13:12] and d[2][29:28] == 0 (<= 16384; DescriptorValidator).
+        if ((d[3] >> 28) < kImgType1D || !validDstSel(d[3]) || (d[7] & 0xFF000000u) != 0u ||
+            (d[2] & ((3u << 12) | (3u << 28))) != 0u)
+        {
+            return false;
+        }
+        out = decodeTextureDescriptor(d);
+        if (out.va < 0x10000u || out.format == 0u || textureViewFormat(out) == VK_FORMAT_UNDEFINED)
+        {
+            return false;
+        }
+        if (!isValidSwizzleMode(out.sw_mode))
+        {
+            return false;
+        }
+        const bool one_d = out.type == kImgType1D || out.type == kImgType1DArray;
+        const bool volume = out.type == kImgType3D;
+        const bool cube = out.type == kImgTypeCube;
+        const bool msaa = out.type == kImgType2DMsaa || out.type == kImgType2DMsaaArray;
+        const bool layered = out.type == kImgType1DArray || out.type == kImgType2DArray ||
+                             out.type == kImgType2DMsaaArray || cube;
+        if (one_d)
+        {
+            const uint32_t dxgi = dxgiFormatForGfx10(out.format);
+            if (out.height != 1u || (dxgi != 0u && (dxgiFormat(dxgi).flags & kFormatBlockCompressed) != 0u))
+            {
+                return false;
+            }
+        }
+        if (volume && (out.width > 2048u || out.height > 2048u || out.depth >= 2048u))
+        {
+            return false;
+        }
+        if (cube && out.width != out.height)
+        {
+            return false;
+        }
+        // Non-render-target texture arrays allow up to 8192 slices (depth + 1 <= 0x2000; xgs12_pc_xs.dll R1).
+        if (layered && (out.depth >= 8192u || out.base_array > out.depth))
+        {
+            return false;
+        }
+        if (msaa)
+        {
+            if (out.last_level > 4u || out.max_mip != 0u)
+            {
+                return false;
+            }
+        }
+        else
+        {
+            const uint32_t max_m = maxMipLevels(out.width, out.height, volume ? out.depth + 1u : 1u);
+            if (out.max_mip + 1u > max_m || out.base_level > out.last_level || out.last_level > out.max_mip)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool isPlausibleSamplerDescriptor(const uint32_t* d) noexcept
+    {
+        if (!d)
+        {
+            return false;
+        }
+        // Invariants guaranteed by xgs12_pc_xs.dll DeviceX_ComposeSamplerState (D9).
+        if ((d[0] & (1u << 31)) != 0u || ((d[0] >> 9) & 7u) > 4u || (d[2] & 0xC0000000u) != 0u ||
+            (d[3] & 0x3FFFF000u) != 0u)
+        {
+            return false;
+        }
+        return true;
     }
 
     VkFormat textureViewFormat(const TextureDescriptor& t) noexcept
@@ -351,6 +508,7 @@ namespace ame::xbox::d3d12
     ResourceDesc tsharpResourceDesc(const TextureDescriptor& t) noexcept
     {
         const bool volume = t.type == kImgType3D;
+        const bool msaa = t.type == kImgType2DMsaa || t.type == kImgType2DMsaaArray;
         const bool layered = t.type == kImgType1DArray || t.type == kImgType2DArray || t.type == kImgType2DMsaaArray ||
                              t.type == kImgTypeCube;
         ResourceDesc r{};
@@ -360,8 +518,9 @@ namespace ame::xbox::d3d12
         r.width = t.width;
         r.height = t.height;
         r.depth_or_array_size = static_cast<uint16_t>(volume || layered ? t.depth + 1 : 1);
-        r.mip_levels = static_cast<uint16_t>(t.max_mip + 1);
-        r.sample.count = (t.type == kImgType2DMsaa || t.type == kImgType2DMsaaArray) ? 1u << t.last_level : 1u;
+        const uint32_t max_m = maxMipLevels(t.width, t.height, volume ? t.depth + 1u : 1u);
+        r.mip_levels = msaa ? 1u : static_cast<uint16_t>(std::min(t.max_mip + 1u, max_m));
+        r.sample.count = msaa ? (1u << std::min(t.last_level, 4u)) : 1u;
         r.format = dxgiFormatForGfx10(t.format);
         r.layout = xg::kLayoutSwizzleBase | t.sw_mode;
         return r;
@@ -433,7 +592,9 @@ namespace ame::xbox::d3d12
                ((s.filter_min & 3u) << 22) | ((s.filter_z & 3u) << 24) | ((s.filter_mip & 3u) << 26);
     }
 
-    VkSamplerCreateInfo samplerInfoFromDescriptor(const uint32_t* d, VkSamplerReductionModeCreateInfo& reduction) noexcept
+    VkSamplerCreateInfo samplerInfoFromDescriptor(const uint32_t* d, VkSamplerReductionModeCreateInfo& reduction,
+                                                  VkSamplerCustomBorderColorCreateInfoEXT* custom_border,
+                                                  const std::array<float, 4>* border_color) noexcept
     {
         VkSamplerCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -445,9 +606,9 @@ namespace ame::xbox::d3d12
         const uint32_t filter_mode = bits(d[0], 29, 2);
         ci.unnormalizedCoordinates = VK_FALSE;
         ci.minLod = static_cast<float>(bits(d[1], 0, 12)) / 256.0f;
-        ci.maxLod = static_cast<float>(bits(d[1], 12, 12)) / 256.0f;
+        ci.maxLod = std::max(ci.minLod, static_cast<float>(bits(d[1], 12, 12)) / 256.0f);
         const int32_t bias = static_cast<int32_t>(bits(d[2], 0, 14) << 18) >> 18;
-        ci.mipLodBias = static_cast<float>(bias) / 256.0f;
+        ci.mipLodBias = std::clamp(static_cast<float>(bias) / 256.0f, -15.0f, 15.0f);
         const uint32_t mag = bits(d[2], 20, 2);
         const uint32_t min = bits(d[2], 22, 2);
         const uint32_t mip = bits(d[2], 26, 2);
@@ -456,21 +617,41 @@ namespace ame::xbox::d3d12
         ci.mipmapMode = mip == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
         if (mip == 0)
         {
-            ci.maxLod = std::min(ci.maxLod, 0.25f); // MIP_FILTER_NONE: base level only
+            ci.maxLod = std::max(ci.minLod, std::min(ci.maxLod, 0.25f)); // MIP_FILTER_NONE: base level only
         }
         if ((mag >= 2 || min >= 2) && aniso_ratio > 0)
         {
             ci.anisotropyEnable = VK_TRUE;
-            ci.maxAnisotropy = static_cast<float>(1u << aniso_ratio);
+            ci.maxAnisotropy = static_cast<float>(1u << std::min(aniso_ratio, 4u));
         }
-        // The hardware compares whenever sample_c runs; Vulkan needs compareEnable for those images. Comparisons
-        // never land on non-_c samples in D3D, so enabling it for a "never" func would only break plain sampling.
-        ci.compareEnable = compare != 0 ? VK_TRUE : VK_FALSE;
+        // The hardware compares whenever sample_c runs; Vulkan needs compareEnable for those images.
+        // xgs12_pc_xs.dll writes (ComparisonFunc - 1) & 7 into every sampler (even non-comparison ones), so
+        // ComparisonFunc 0 or ALWAYS (8) yields 7 and NEVER (1) yields 0. Only enable compare for real
+        // comparison functions (LESS..GREATER_EQUAL, 1..6) so plain samplers never trigger comparison sampling (N1).
+        // Comparison sampling is mutually exclusive with MIN/MAX reduction modes (VUID-VkSamplerCreateInfo-compareEnable-01423, P3).
+        ci.compareEnable = (filter_mode == 0u && compare >= 1u && compare <= 6u) ? VK_TRUE : VK_FALSE;
         ci.compareOp = vkCompareFromHw(compare);
         switch (bits(d[3], 30, 2))
         {
         case 1: ci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK; break;
         case 2: ci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE; break;
+        case 3:
+            if (custom_border && border_color)
+            {
+                ci.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+                *custom_border = {};
+                custom_border->sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT;
+                std::memcpy(custom_border->customBorderColor.float32, border_color->data(),
+                            sizeof(custom_border->customBorderColor.float32));
+                custom_border->format = VK_FORMAT_UNDEFINED;
+                custom_border->pNext = ci.pNext;
+                ci.pNext = custom_border;
+            }
+            else
+            {
+                ci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+            }
+            break;
         default: ci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK; break;
         }
         if (filter_mode != 0)
@@ -478,6 +659,7 @@ namespace ame::xbox::d3d12
             reduction = {};
             reduction.sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO;
             reduction.reductionMode = filter_mode == 1 ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX;
+            reduction.pNext = ci.pNext;
             ci.pNext = &reduction;
         }
         return ci;

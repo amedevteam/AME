@@ -4,6 +4,8 @@
 #include "xbox/d3d12/d3d12x_internal.hpp"
 #include "xbox/d3d12/frame_dump.hpp"
 #include "xbox/d3d12/memory_wait.hpp"
+#include "xbox/d3d12/texture_layout.hpp"
+#include "xbox/hle_modules.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -102,18 +104,81 @@ namespace ame::xbox::d3d12
             std::array<uint32_t, 64> constants{};
         };
 
+        // Intrusive ref-counted pointer for D3D12 objects stored in persisted ExecState (prevents MINIMAL_STATE UAF, P6).
+        template <class T>
+        class D3dRef
+        {
+          public:
+            D3dRef() = default;
+            ~D3dRef() { reset(); }
+            D3dRef(const D3dRef& o) : ptr_(o.ptr_)
+            {
+                if (ptr_)
+                {
+                    objectAddRef(ptr_->refCount());
+                }
+            }
+            D3dRef(D3dRef&& o) noexcept : ptr_(std::exchange(o.ptr_, nullptr)) {}
+            D3dRef& operator=(const D3dRef& o)
+            {
+                if (this != &o)
+                {
+                    reset(o.ptr_);
+                }
+                return *this;
+            }
+            D3dRef& operator=(D3dRef&& o) noexcept
+            {
+                if (this != &o)
+                {
+                    reset();
+                    ptr_ = std::exchange(o.ptr_, nullptr);
+                }
+                return *this;
+            }
+            D3dRef& operator=(T* p)
+            {
+                reset(p);
+                return *this;
+            }
+            void reset(T* p = nullptr)
+            {
+                if (p == ptr_)
+                {
+                    return;
+                }
+                if (p)
+                {
+                    objectAddRef(p->refCount());
+                }
+                if (ptr_)
+                {
+                    objRelease(ptr_);
+                }
+                ptr_ = p;
+            }
+            T* get() const noexcept { return ptr_; }
+            T* operator->() const noexcept { return ptr_; }
+            explicit operator bool() const noexcept { return ptr_ != nullptr; }
+            operator T*() const noexcept { return ptr_; }
+
+          private:
+            T* ptr_{nullptr};
+        };
+
         struct RootState
         {
-            RootSignatureObj* root_signature{nullptr};
+            D3dRef<RootSignatureObj> root_signature{};
             std::vector<RootParamState> params{};
 
             RootParamState& param(uint32_t i)
             {
-                if (i >= params.size())
+                const uint32_t clamped = std::min(i, kRootParameterMaxIndex);
+                if (clamped >= params.size())
                 {
-                    params.resize(i + 1);
+                    params.resize(clamped + 1);
                 }
-                return params[i];
+                return params[clamped];
             }
         };
 
@@ -133,8 +198,8 @@ namespace ame::xbox::d3d12
 
         struct ExecState
         {
-            PipelineStateObj* pso{nullptr}; // compute PSO for dispatches
-            PipelineStateObj* gfx_pso{nullptr};
+            D3dRef<PipelineStateObj> pso{}; // compute PSO for dispatches
+            D3dRef<PipelineStateObj> gfx_pso{};
             RootState compute{};
             RootState graphics{};
             GraphicsState gfx{};
@@ -292,6 +357,9 @@ namespace ame::xbox::d3d12
             bool operator==(const Attachment& o) const noexcept { return view == o.view; }
         };
 
+        void enqueueCompletions(VkBackend& vk, VkQueueState& q, uint64_t value,
+                                std::vector<std::function<void()>> fns);
+
         struct Translation
         {
             Device& dev;
@@ -319,6 +387,27 @@ namespace ame::xbox::d3d12
             std::vector<VkGuestImage*> written{}; // storage images bound by the current draw/dispatch
             std::vector<std::function<void()>> completions{}; // CPU work once the submission has completed
             std::vector<VkGuestImage*> touched{};            // images written by this submission (frame dumps)
+            // Per-submission compute spill chunks (retired only once the GPU completes this submission, P9).
+            std::vector<std::unique_ptr<Device::SpillChunk>> spill_chunks{};
+
+            std::pair<uint8_t*, uint64_t> allocateSpill(uint64_t bytes)
+            {
+                const uint64_t aligned = (std::max<uint64_t>(bytes, 64u) + 63u) & ~uint64_t{63};
+                if (spill_chunks.empty() || spill_chunks.back()->used + aligned > spill_chunks.back()->size)
+                {
+                    auto chunk = dev.acquireSpillChunk(aligned);
+                    if (!chunk)
+                    {
+                        return {nullptr, 0u};
+                    }
+                    spill_chunks.push_back(std::move(chunk));
+                }
+                Device::SpillChunk& c = *spill_chunks.back();
+                const uint64_t offset = c.used;
+                c.used += aligned;
+                uint8_t* ptr = c.base + offset;
+                return {ptr, reinterpret_cast<uint64_t>(ptr)};
+            }
             // A traced frame (PassDump::draws): the colour targets after each draw, read once the submission is done.
             bool trace_draws{false};
             uint32_t traced_draws{0};
@@ -433,6 +522,9 @@ namespace ame::xbox::d3d12
             uint32_t open_queries{0};
             uint32_t piece_work{0}; // commands recorded into `cb` that do work
             std::vector<std::pair<VkSemaphore, uint64_t>> waits{}; // for the submission of `cb`
+            std::shared_ptr<void> batch_keepalive{}; // keeps PreparedBatch alive until split pieces retire
+            bool wrote_values{false}; // at least one Write*BottomOfPipeX recorded into `cb`
+            std::optional<std::pair<MemoryWait, uint64_t>> paused_wait{}; // set when a memory wait parks on CPU
             bool published{false};        // the list has a crumb (publishCrumb)
             size_t published_programs{0}; // already in it
             size_t published_marks{0};
@@ -454,31 +546,58 @@ namespace ame::xbox::d3d12
                 }
                 draws_since_split = 0;
                 piece_work = 0;
-                endRendering();
+                fullBarrier(VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT);
                 vkEndCommandBuffer(cb);
                 const VkCommandBuffer piece = cb;
                 VkBackend& backend = vk;
                 VkQueueState& q = *split_queue;
-                const uint64_t value = backend.submit(q, std::span(&piece, 1), waits, {},
-                                                      [&backend, &q, piece] { backend.freeCommands(q, piece); });
+                auto piece_arenas = std::exchange(arenas, {});
+                arena = nullptr;
+                data_arena = nullptr;
+                bound_res_pool = 0;
+                bound_smp_pool = 0;
+                auto piece_completions = std::exchange(completions, {});
+                auto piece_spills = std::make_shared<std::vector<std::unique_ptr<Device::SpillChunk>>>(
+                    std::exchange(spill_chunks, {}));
+                auto keep = batch_keepalive;
+                Device* dev_ptr = &dev;
+                const uint64_t value =
+                    backend.submit(q, std::span(&piece, 1), waits, {},
+                                   [&backend, &q, piece, piece_arenas = std::move(piece_arenas), piece_spills, dev_ptr,
+                                    keep = std::move(keep)] {
+                                       backend.freeCommands(q, piece);
+                                       for (auto* a : piece_arenas)
+                                       {
+                                           backend.releaseArena(a);
+                                       }
+                                       if (!piece_spills->empty())
+                                       {
+                                           dev_ptr->releaseSpillChunks(std::move(*piece_spills));
+                                       }
+                                   });
                 waits.clear();
                 publishCrumb(q, mark_tag, value, programs, published_programs, marks, published_marks, !published);
                 published = true;
                 published_programs = programs.size();
                 published_marks = marks.size();
+                if (!piece_completions.empty())
+                {
+                    enqueueCompletions(backend, q, value, std::move(piece_completions));
+                }
+                if (std::exchange(wrote_values, false))
+                {
+                    notifyMemoryWaiters();
+                }
                 // submit() subtracted only `piece` from recording, so `next` stayed counted throughout.
                 cb = next;
-                if (arena)
-                {
-                    bindDescriptorBuffers();
-                }
                 // As at the start of a list: the work after a memory wait reads what other queues wrote.
                 recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                       VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
                 return true;
             }
 
-            // Wait32/64BitValueX: the rest of the submission waits for the queue's hold value (memory_wait.hpp).
+            // Wait32/64BitValueX: pass immediately, chain onto a known producer's GPU timeline semaphore, or pause
+            // translation and park only this D3D12 queue on the CPU (never blocking a shared VkQueue).
             void waitValue(const Cmd& c)
             {
                 if (open_queries != 0)
@@ -488,12 +607,27 @@ namespace ame::xbox::d3d12
                     return;
                 }
                 const MemoryWait w{.va = c.a, .bytes = c.count, .func = c.index, .reference = c.b, .mask = c.size};
-                const uint64_t hold = holdQueue(vk, *split_queue, w);
-                if (hold == 0 || (piece_work != 0 && !cut()))
+                const WaitResolution res = resolveMemoryWait(vk, *split_queue, w);
+                if (res.action == WaitResolution::Action::pass)
                 {
+                    fullBarrier();
                     return;
                 }
-                waits.emplace_back(split_queue->hold, hold);
+                if (res.action == WaitResolution::Action::gpu_wait)
+                {
+                    if (res.wait_semaphore == split_queue->progress)
+                    {
+                        fullBarrier();
+                        return;
+                    }
+                    if (piece_work != 0 && !cut())
+                    {
+                        return;
+                    }
+                    waits.emplace_back(res.wait_semaphore, res.wait_value);
+                    return;
+                }
+                paused_wait = std::pair<MemoryWait, uint64_t>{w, res.same_queue_not_before};
             }
             const std::vector<TableRemap>* table_remaps{nullptr}; // of the stage writeSet fills, if any
 
@@ -721,13 +855,40 @@ namespace ame::xbox::d3d12
             // T# -> a view of the shadow image at its VA, of the class the shader declared.
             VkImageView imageView(const shader::ResourceBinding& b, const uint32_t* hw)
             {
-                const TextureDescriptor t = decodeTextureDescriptor(hw);
-                if (t.va == 0)
+                TextureDescriptor t{};
+                if (!isPlausibleTextureDescriptor(hw, t))
                 {
                     return VK_NULL_HANDLE;
                 }
                 const bool storage = b.kind == shader::ResourceKind::storage_image;
+                const bool known = dev.isKnownTexture(t.va);
                 const VkImageDesc want = dev.imageDescAt(t.va, &t);
+                uint64_t span = want.layout && want.layout->size > 0 ? want.layout->size : 0u;
+                if (span == 0u)
+                {
+                    const uint32_t block = want.block_compressed ? 4u : 1u;
+                    const bool volume = want.type == VK_IMAGE_TYPE_3D;
+                    const uint32_t layers = volume ? 1u : std::max(1u, want.layers);
+                    const uint64_t bpe = std::max<uint64_t>(1u, want.texel_bytes);
+                    for (uint32_t m = 0; m < std::max(1u, want.mips); ++m)
+                    {
+                        const uint64_t w = (std::max(1u, want.width >> m) + block - 1u) / block;
+                        const uint64_t h = (std::max(1u, want.height >> m) + block - 1u) / block;
+                        const uint64_t z = volume ? std::max(1u, want.depth >> m) : 1u;
+                        const uint64_t mb = w * h * z * layers * bpe;
+                        span = span > UINT64_MAX - mb ? UINT64_MAX : span + mb;
+                    }
+                    span = std::max<uint64_t>(span, 256u);
+                }
+                const XmemMappingState map_state = xmemRangeMappingState(t.va, span);
+                if (!known && map_state != XmemMappingState::full)
+                {
+                    return VK_NULL_HANDLE;
+                }
+                if (known && map_state == XmemMappingState::unmapped)
+                {
+                    return VK_NULL_HANDLE;
+                }
                 VkGuestImage* img = dev.images->acquire(want, storage ? ImageRole::storage : ImageRole::sampled);
                 if (!img)
                 {
@@ -792,11 +953,11 @@ namespace ame::xbox::d3d12
                                          type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
                 // A buffer binding of a bindless array also covers heap slots that hold image descriptors (T#: word 3
                 // TYPE [31:28] is 8 or more), which the shader never reads as buffers. A V#'s TYPE [31:30] is 0
-                // (Mesa gfx10-rsrc.json); importing a T# read as a V# only costs time.
-                if (hw && buffer_kind && (hw[3] >> 30) == 0)
+                // (Mesa gfx10-rsrc.json); importing a T# or non-descriptor data read as a V# only costs time.
+                BufferDescriptor bd{};
+                if (hw && buffer_kind && isPlausibleBufferDescriptor(hw, bd))
                 {
-                    const BufferDescriptor bd = decodeBufferDescriptor(hw);
-                    if (bd.va && bd.bytes)
+                    if (bd.va && bd.bytes && dev.isGpuAddressMapped(bd.va, bd.bytes))
                     {
                         auto r = vk.resolve(bd.va, bd.bytes);
                         if (!r)
@@ -853,13 +1014,27 @@ namespace ame::xbox::d3d12
                 }
                 else if (hw && type == VK_DESCRIPTOR_TYPE_SAMPLER)
                 {
-                    const std::array<uint32_t, 4> key{hw[0], hw[1], hw[2], hw[3] & 0xC0000000u};
-                    VkSamplerReductionModeCreateInfo reduction{};
-                    const VkSamplerCreateInfo info = samplerInfoFromDescriptor(key.data(), reduction);
-                    sampler = dev.images->sampler(key, info);
-                    resolved = sampler != VK_NULL_HANDLE;
+                    if (isPlausibleSamplerDescriptor(hw))
+                    {
+                        std::array<uint32_t, 8> key{hw[0], hw[1], hw[2], hw[3] & 0xC0000000u, 0u, 0u, 0u, 0u};
+                        VkSamplerReductionModeCreateInfo reduction{};
+                        VkSamplerCustomBorderColorCreateInfoEXT custom_border{};
+                        std::array<float, 4> border{};
+                        bool has_custom = false;
+                        if ((hw[3] >> 30) == 3u && vk.customBorderColor() &&
+                            dev.lookupSamplerBorderColor(reinterpret_cast<uint64_t>(hw), hw[3] & 0xFFFu, border))
+                        {
+                            std::memcpy(key.data() + 4, border.data(), sizeof(border));
+                            has_custom = true;
+                        }
+                        const VkSamplerCreateInfo info = samplerInfoFromDescriptor(
+                            key.data(), reduction, has_custom ? &custom_border : nullptr,
+                            has_custom ? &border : nullptr);
+                        sampler = dev.images->sampler(key, info);
+                        resolved = sampler != VK_NULL_HANDLE;
+                    }
                 }
-                else if (hw)
+                else if (hw && !buffer_kind)
                 {
                     image.imageView = imageView(b, hw);
                     resolved = image.imageView != VK_NULL_HANDLE;
@@ -885,12 +1060,12 @@ namespace ame::xbox::d3d12
                 vk.vkGetDescriptorEXT(vk.device(), &gi, size, dst);
             }
 
-            bool tableInHeap(uint64_t at)
+            bool tableInHeap(uint64_t at, uint32_t bytes)
             {
                 std::lock_guard lock(dev.mutex);
                 for (const auto& [base, size] : dev.descriptor_heaps)
                 {
-                    if (at >= base && at + 32 <= base + size)
+                    if (at >= base && bytes <= size && at - base <= size - bytes)
                     {
                         return true;
                     }
@@ -954,7 +1129,8 @@ namespace ame::xbox::d3d12
                             }
                         }
                         const uint64_t at = base + offset + uint64_t(element) * b.array_stride_bytes;
-                        return tableInHeap(at) ? reinterpret_cast<const uint32_t*>(at) : nullptr;
+                        const uint32_t desc_bytes = std::clamp<uint32_t>(uint32_t(b.descriptor_dwords) * 4u, 16u, 32u);
+                        return tableInHeap(at, desc_bytes) ? reinterpret_cast<const uint32_t*>(at) : nullptr;
                     }
                 }
                 return nullptr;
@@ -1280,10 +1456,7 @@ namespace ame::xbox::d3d12
                     // dispatches may have written.
                     recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-                    for (auto& [img, load] : pending)
-                    {
-                        dev.images->prepare(cb, *img, load, &completions);
-                    }
+                    dev.images->prepareBatch(cb, pending, &completions);
                     recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
                 }
@@ -1297,14 +1470,19 @@ namespace ame::xbox::d3d12
                 written.clear();
             }
 
-            // Root entries past the user SGPRs a compute program receives (COMPUTE_PGM_RSRC2.USER_SGPR) live in a
-            // spill table it loads through s[0:1], user data dword 16 + n at byte 4n (the XboxBvhBuilder kernels).
-            static bool readsSpilledUserData(const shader::NativeProgram& program)
+            // Highest FSSM user-data dword index referenced by a compute program's root layout. Dwords >= 16 live in
+            // a GPU spill table passed in s[0:1] (xgs12_pc_xs.dll CComputeCommandList::CommitParameterSpill).
+            static uint32_t maxUserDataDword(const shader::NativeProgram& program) noexcept
             {
-                const uint32_t sgprs = (program.compute_pgm_rsrc2 >> 1) & 0x1Fu;
-                return std::any_of(program.root_layout.begin(), program.root_layout.end(), [&](const auto& rl) {
-                    return rl.user_sgprs != 0 && rl.first_user_data_dword + rl.user_sgprs > sgprs;
-                });
+                uint32_t max_dw = 0;
+                for (const auto& rl : program.root_layout)
+                {
+                    if (rl.user_sgprs != 0)
+                    {
+                        max_dw = std::max(max_dw, rl.first_user_data_dword + rl.user_sgprs);
+                    }
+                }
+                return max_dw;
             }
 
             void dispatch(const ExecState& st, const Cmd& c)
@@ -1316,15 +1494,26 @@ namespace ame::xbox::d3d12
                     logOnce(logged, "Dispatch skipped: pipeline %p has no translated shader", static_cast<void*>(pso));
                     return;
                 }
-                if (pso->plan.addressTable() && readsSpilledUserData(pso->program))
-                {
-                    // Its pointers come from root data this runtime does not provide, and kernels that chase them
-                    // (linked nodes, wait loops) may never finish on the zeros they would read instead.
-                    static std::atomic<bool> logged{false};
-                    logOnce(logged, "dispatch skipped: spilled user data in %p", static_cast<void*>(pso));
-                    return;
-                }
                 endRendering();
+                const uint32_t max_dword = maxUserDataDword(pso->program);
+                const bool has_spill = max_dword > kUserDataDwords;
+                std::vector<uint32_t> full_user(std::max(max_dword, kUserDataDwords), 0u);
+                userData(st, st.compute, pso->program, full_user.data(), static_cast<uint32_t>(full_user.size()));
+                uint64_t spill_va = 0;
+                uint32_t spill_bytes = 0;
+                if (has_spill)
+                {
+                    spill_bytes = static_cast<uint32_t>((max_dword - kUserDataDwords) * sizeof(uint32_t));
+                    // Allocate from this submission's exclusive spill chunks BEFORE writeSet() so writeAddressTable()
+                    // imports any new chunk; retired only once the GPU completes this submission (P9).
+                    if (const auto [spill_ptr, va] = allocateSpill(spill_bytes); spill_ptr != nullptr)
+                    {
+                        spill_va = va;
+                        std::memcpy(spill_ptr, full_user.data() + kUserDataDwords, spill_bytes);
+                        full_user[0] = static_cast<uint32_t>(spill_va);
+                        full_user[1] = static_cast<uint32_t>(spill_va >> 32);
+                    }
+                }
                 std::lock_guard il(dev.images->mutex());
                 const bool any_bindless = pso->has_bindless_resources || pso->has_bindless_samplers;
                 if (any_bindless && !prepareBindless(st, pso->has_bindless_resources, pso->has_bindless_samplers,
@@ -1340,6 +1529,14 @@ namespace ame::xbox::d3d12
                     return;
                 }
                 flushPending();
+                if (spill_va != 0)
+                {
+                    if (auto r = vk.resolve(spill_va, spill_bytes))
+                    {
+                        vkCmdUpdateBuffer(cb, r->buffer, r->offset, spill_bytes, full_user.data() + kUserDataDwords);
+                        recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+                    }
+                }
                 if (any_bindless)
                 {
                     const std::array<uint32_t, kComputeSets> buf_indices{
@@ -1355,10 +1552,8 @@ namespace ame::xbox::d3d12
                     vk.vkCmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pso->pipeline_layout, 0,
                                                           1, &buffer_index, &offset);
                 }
-                std::array<uint32_t, kUserDataDwords> user{};
-                userData(st, st.compute, pso->program, user.data(), kUserDataDwords);
                 vkCmdPushConstants(cb, pso->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                   static_cast<uint32_t>(user.size() * 4), user.data());
+                                   kUserDataDwords * sizeof(uint32_t), full_user.data());
                 const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
                 vk.vkCmdBindShadersEXT(cb, 1, &stage, &pso->shader);
                 if (c.op == Cmd::Kind::execute_indirect)
@@ -1382,11 +1577,10 @@ namespace ame::xbox::d3d12
                 VkImageDesc want = dev.imageDescAt(v.va, nullptr);
                 if (want.format == VK_FORMAT_UNDEFINED)
                 {
-                    // The resource is gone or never registered: describe the image from the view's copy of it.
-                    std::lock_guard lock(dev.mutex);
-                    dev.textures.emplace(v.va, v.resource);
+                    // The resource is gone or never registered: describe the image from the view's copy of it
+                    // locally without inserting a stale unowned entry into dev.textures (R3).
+                    want = dev.imageDescFromResource(v.va, v.resource, nullptr, false);
                 }
-                want = dev.imageDescAt(v.va, nullptr);
                 if (depth_view)
                 {
                     want.format = depthFormatFor(v.resource.format);
@@ -1652,8 +1846,10 @@ namespace ame::xbox::d3d12
                     for (const auto& b : bindings)
                     {
                         const VertexBufferView& v = g.vertex_buffers[b.binding];
-                        auto range = v.buffer_location ? vk.resolve(v.buffer_location, std::max(1u, v.size_in_bytes))
-                                                       : std::nullopt;
+                        // D3D12: a zero-size vertex buffer view is empty/null (BufferLocation need not be valid).
+                        auto range = (v.buffer_location && v.size_in_bytes > 0)
+                                         ? vk.resolve(v.buffer_location, v.size_in_bytes)
+                                         : std::nullopt;
                         if (range)
                         {
                             const VkDeviceSize size = v.size_in_bytes;
@@ -1881,7 +2077,14 @@ namespace ame::xbox::d3d12
                 {
                 case kIndirectArgumentDispatch:
                 case kIndirectArgumentXboxDispatchX:
-                case kIndirectArgumentXboxDispatchSingle:
+                case kIndirectArgumentXboxDispatchSingle: {
+                    if (c.size != 0)
+                    {
+                        // Do not read GPU-written count buffers on the CPU at translate time (P11).
+                        static std::atomic<bool> logged{false};
+                        logOnce(logged, "ExecuteIndirect dispatch count buffer 0x%llX ignored; running max_count",
+                                static_cast<unsigned long long>(c.size));
+                    }
                     for (uint32_t i = 0; i < c.count; ++i)
                     {
                         Cmd one = c;
@@ -1889,6 +2092,7 @@ namespace ame::xbox::d3d12
                         dispatch(st, one);
                     }
                     break;
+                }
                 case kIndirectArgumentDraw:
                 case kIndirectArgumentDrawIndexed:
                 case kIndirectArgumentDispatchMesh: draw(st, c, nullptr); break;
@@ -1989,6 +2193,111 @@ namespace ame::xbox::d3d12
                 touched.push_back(a.image);
             }
 
+            void clearUav(const Cmd& c, const CommandListObj& list)
+            {
+                ClearUavPayload p{};
+                std::memcpy(&p, list.data.data() + c.data_offset, sizeof(p));
+                endRendering();
+                if (p.resource_desc.dimension == kResourceDimensionBuffer)
+                {
+                    BufferDescriptor bd{};
+                    uint64_t va = p.resource_va;
+                    uint64_t bytes = p.resource_size;
+                    if (isPlausibleBufferDescriptor(p.descriptor, bd))
+                    {
+                        va = bd.va;
+                        bytes = bd.bytes;
+                    }
+                    auto dst = vk.resolve(va, bytes);
+                    if (!dst || bytes < 4u || (dst->offset & 3u) != 0u)
+                    {
+                        return;
+                    }
+                    const uint64_t fill_bytes = bytes & ~uint64_t{3};
+                    recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                    copies_written = true;
+                    const bool uniform =
+                        p.values[0] == p.values[1] && p.values[1] == p.values[2] && p.values[2] == p.values[3];
+                    const uint32_t stride_dwords =
+                        (!uniform && bd.stride >= 8u && bd.stride <= 16u && (bd.stride & 3u) == 0u) ? (bd.stride / 4u)
+                                                                                                     : 1u;
+                    if (uniform || stride_dwords == 1u)
+                    {
+                        vkCmdFillBuffer(cb, dst->buffer, dst->offset, fill_bytes, p.values[0]);
+                    }
+                    else
+                    {
+                        constexpr uint64_t kMaxUpdate = 65536u;
+                        const uint64_t chunk_bytes = std::min(fill_bytes, kMaxUpdate);
+                        std::vector<uint32_t> pattern(chunk_bytes / 4u);
+                        for (size_t i = 0; i < pattern.size(); ++i)
+                        {
+                            pattern[i] = p.values[i % stride_dwords];
+                        }
+                        for (uint64_t off = 0; off < fill_bytes; off += chunk_bytes)
+                        {
+                            const uint64_t n = std::min(chunk_bytes, fill_bytes - off);
+                            vkCmdUpdateBuffer(cb, dst->buffer, dst->offset + off, n, pattern.data());
+                        }
+                    }
+                    return;
+                }
+                std::lock_guard il(dev.images->mutex());
+                TextureDescriptor t{};
+                const bool have_tsharp = isPlausibleTextureDescriptor(p.descriptor, t);
+                const VkImageDesc want = dev.imageDescFromResource(p.resource_va, p.resource_desc,
+                                                                   have_tsharp ? &t : nullptr, false);
+                VkGuestImage* img = dev.images->acquire(want, ImageRole::storage);
+                if (!img)
+                {
+                    return;
+                }
+                dev.images->prepare(cb, *img, false);
+                const uint32_t mip = have_tsharp ? std::min(t.base_level, img->desc.mips - 1u) : 0u;
+                const bool layered = img->desc.type != VK_IMAGE_TYPE_3D;
+                const uint32_t first_layer =
+                    (layered && have_tsharp) ? std::min(t.base_array, img->desc.layers - 1u) : 0u;
+                const uint32_t layer_count =
+                    layered
+                        ? (have_tsharp
+                               ? std::min(t.depth - std::min(t.depth, first_layer) + 1u, img->desc.layers - first_layer)
+                               : img->desc.layers)
+                        : 1u;
+                VkClearColorValue value{};
+                if (p.is_float)
+                {
+                    std::memcpy(value.float32, p.values, sizeof(value.float32));
+                }
+                else
+                {
+                    std::memcpy(value.uint32, p.values, sizeof(value.uint32));
+                }
+                recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                if (c.count == 0)
+                {
+                    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, mip, 1u, first_layer, layer_count};
+                    vkCmdClearColorImage(cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+                    attachments_written = true;
+                }
+                else
+                {
+                    const VkFormat fmt = have_tsharp && textureViewFormat(t) != VK_FORMAT_UNDEFINED
+                                             ? textureViewFormat(t)
+                                             : img->desc.format;
+                    const VkImageViewType vt = layer_count > 1u ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+                    const VkImageView view = dev.images->view(*img, vt, fmt, VK_IMAGE_ASPECT_COLOR_BIT,
+                                                              VkComponentMapping{}, mip, 1u, first_layer, layer_count);
+                    if (view != VK_NULL_HANDLE)
+                    {
+                        Attachment a{img, view, fmt, std::max(1u, img->desc.width >> mip),
+                                     std::max(1u, img->desc.height >> mip)};
+                        clearRects(a, nullptr, value, {}, c, list, sizeof(p));
+                    }
+                }
+                img->loaded = img->gpu_written = true;
+                touched.push_back(img);
+            }
+
             // Rect clears run inside a one-attachment rendering scope with vkCmdClearAttachments.
             void clearRects(const Attachment& a, const VkImageAspectFlags* depth_aspects, VkClearColorValue color,
                              VkClearDepthStencilValue ds, const Cmd& c, const CommandListObj& list, size_t skip)
@@ -2056,7 +2365,8 @@ namespace ame::xbox::d3d12
                 const bool timestamp = (c.index & (kWriteValueGpuTimestamp | kWriteValueSystemTimestamp)) != 0;
                 if (!timestamp)
                 {
-                    noteValueWrite(*split_queue, c.a, c.b);
+                    noteValueWrite(*split_queue, c.a, c.b, c.count, dst.has_value());
+                    wrote_values = true;
                 }
                 uint32_t q = 0;
                 VkQueryPool pool = timestamp ? timestampPool(dev, q) : VK_NULL_HANDLE;
@@ -2080,6 +2390,7 @@ namespace ame::xbox::d3d12
                             vkGetQueryPoolResults(device, pool, q, 1, sizeof(v), &v, sizeof(v), VK_QUERY_RESULT_64_BIT);
                         }
                         std::memcpy(reinterpret_cast<void*>(va), &v, bytes);
+                        notifyMemoryWaiters();
                     });
                     return;
                 }
@@ -2103,17 +2414,21 @@ namespace ame::xbox::d3d12
             {
                 auto* heap = reinterpret_cast<QueryHeapObj*>(c.a);
                 endRendering();
+                if (!heap || heap->pool == VK_NULL_HANDLE || c.index >= heap->desc.count)
+                {
+                    return;
+                }
                 if (c.count == kQueryTypeTimestamp)
                 {
-                    if (c.op == Cmd::Kind::end_query && heap->pool != VK_NULL_HANDLE)
+                    if (c.op == Cmd::Kind::end_query)
                     {
                         vkCmdResetQueryPool(cb, heap->pool, c.index, 1);
                         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, heap->pool, c.index);
+                        if (c.index < heap->written.size())
+                        {
+                            heap->written[c.index] = 1u;
+                        }
                     }
-                    return;
-                }
-                if (heap->pool == VK_NULL_HANDLE || c.index >= heap->desc.count)
-                {
                     return;
                 }
                 if (c.op == Cmd::Kind::begin_query)
@@ -2126,6 +2441,10 @@ namespace ame::xbox::d3d12
                 else
                 {
                     vkCmdEndQuery(cb, heap->pool, c.index);
+                    if (c.index < heap->written.size())
+                    {
+                        heap->written[c.index] = 1u;
+                    }
                     open_queries -= open_queries != 0 ? 1 : 0;
                 }
             }
@@ -2135,14 +2454,38 @@ namespace ame::xbox::d3d12
                 auto* heap = reinterpret_cast<QueryHeapObj*>(c.a);
                 const uint32_t type = c.xyz[0];
                 const uint64_t stride = type == kQueryTypePipelineStatistics ? 11 * 8 : 8;
+                if (!heap || heap->pool == VK_NULL_HANDLE || c.index > heap->desc.count ||
+                    c.count > heap->desc.count - c.index)
+                {
+                    return;
+                }
                 auto dst = vk.resolve(c.b, stride * c.count);
-                if (!dst || heap->pool == VK_NULL_HANDLE || c.index + c.count > heap->desc.count)
+                if (!dst)
                 {
                     return;
                 }
                 fullBarrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                vkCmdCopyQueryPoolResults(cb, heap->pool, c.index, c.count, dst->buffer, dst->offset, stride,
-                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                // Only copy slots that have had EndQuery recorded: vkCmdCopyQueryPoolResults with WAIT_BIT hangs
+                // forever on an unwritten query slot, whereas xgs12_pc_xs.dll ResolveQueryData never waits (C7).
+                uint32_t i = 0;
+                while (i < c.count)
+                {
+                    while (i < c.count && (c.index + i >= heap->written.size() || heap->written[c.index + i] == 0u))
+                    {
+                        ++i;
+                    }
+                    const uint32_t run_start = i;
+                    while (i < c.count && c.index + i < heap->written.size() && heap->written[c.index + i] != 0u)
+                    {
+                        ++i;
+                    }
+                    if (i > run_start)
+                    {
+                        vkCmdCopyQueryPoolResults(cb, heap->pool, c.index + run_start, i - run_start, dst->buffer,
+                                                  dst->offset + uint64_t(run_start) * stride, stride,
+                                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                    }
+                }
                 if (type == kQueryTypeBinaryOcclusion)
                 {
                     static std::atomic<bool> logged{false};
@@ -2171,6 +2514,12 @@ namespace ame::xbox::d3d12
             // or another texture.
             void copyTexture(const TextureCopyPayload& p)
             {
+                // xgs12_pc_xs.dll C9: an empty source box is a no-op.
+                if (p.has_box && (p.src_box.right <= p.src_box.left || p.src_box.bottom <= p.src_box.top ||
+                                  p.src_box.back <= p.src_box.front))
+                {
+                    return;
+                }
                 endRendering();
                 std::lock_guard il(dev.images->mutex());
                 struct Endpoint
@@ -2178,6 +2527,7 @@ namespace ame::xbox::d3d12
                     VkGuestImage* image{nullptr};
                     uint32_t mip{0};
                     uint32_t layer{0};
+                    VkImageAspectFlags aspect{VK_IMAGE_ASPECT_COLOR_BIT};
                     std::optional<VkGpuRange> buffer{};
                     SubresourceFootprint footprint{};
                 };
@@ -2186,8 +2536,16 @@ namespace ame::xbox::d3d12
                     if (s.location.type == kTextureCopyPlacedFootprint)
                     {
                         e.footprint = s.location.placed_footprint.footprint;
-                        const uint64_t bytes = uint64_t(e.footprint.row_pitch) * std::max(1u, e.footprint.height) *
-                                               std::max(1u, e.footprint.depth);
+                        // C9: placed-footprint size is format-aware (block rows for BC) and row_pitch must be 256-aligned.
+                        constexpr uint32_t kTextureDataPitchAlignment = 256u;
+                        if (e.footprint.row_pitch == 0 || (e.footprint.row_pitch % kTextureDataPitchAlignment) != 0)
+                        {
+                            return e;
+                        }
+                        const bool bc = (dxgiFormat(e.footprint.format).flags & kFormatBlockCompressed) != 0;
+                        const uint32_t rows = bc ? (std::max(1u, e.footprint.height) + 3u) / 4u
+                                                 : std::max(1u, e.footprint.height);
+                        const uint64_t bytes = uint64_t(e.footprint.row_pitch) * rows * std::max(1u, e.footprint.depth);
                         e.buffer = vk.resolve(s.va + s.location.placed_footprint.offset, bytes);
                         return e;
                     }
@@ -2200,8 +2558,23 @@ namespace ame::xbox::d3d12
                     if (e.image)
                     {
                         const uint32_t mips = std::max<uint32_t>(1, s.resource.mip_levels);
-                        e.mip = s.location.subresource_index % mips;
-                        e.layer = s.location.subresource_index / mips;
+                        const uint32_t layers = s.resource.dimension == kResourceDimensionTexture3D
+                                                    ? 1u
+                                                    : std::max<uint32_t>(1, s.resource.depth_or_array_size);
+                        const uint32_t plane_stride = mips * layers;
+                        const uint32_t plane = s.location.subresource_index / plane_stride;
+                        const uint32_t in_plane = s.location.subresource_index % plane_stride;
+                        e.mip = in_plane % mips;
+                        e.layer = in_plane / mips;
+                        const bool has_stencil = (e.image->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+                        const uint32_t max_planes = has_stencil ? 2u : 1u;
+                        if (plane >= max_planes || e.mip >= e.image->desc.mips || e.layer >= e.image->desc.layers)
+                        {
+                            e.image = nullptr;
+                            return e;
+                        }
+                        e.aspect = plane == 1u ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                               : (e.image->aspects & ~VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT));
                         if (dev.images->needsPrepare(*e.image, source))
                         {
                             // As in flushPending: earlier work may still use the image or write its guest memory.
@@ -2244,10 +2617,8 @@ namespace ame::xbox::d3d12
                 if (src.image && dst.image)
                 {
                     VkImageCopy region{};
-                    region.srcSubresource = {src.image->aspects & ~VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT), src.mip,
-                                             src.layer, 1};
-                    region.dstSubresource = {dst.image->aspects & ~VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT), dst.mip,
-                                             dst.layer, 1};
+                    region.srcSubresource = {src.aspect, src.mip, src.layer, 1};
+                    region.dstSubresource = {dst.aspect, dst.mip, dst.layer, 1};
                     region.srcOffset = src_offset;
                     region.dstOffset = dst_offset;
                     region.extent = extent;
@@ -2261,8 +2632,7 @@ namespace ame::xbox::d3d12
                     VkBufferImageCopy region{};
                     region.bufferOffset = dst.buffer->offset;
                     region.bufferRowLength = row_length(dst);
-                    region.imageSubresource = {src.image->aspects & ~VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT),
-                                               src.mip, src.layer, 1};
+                    region.imageSubresource = {src.aspect, src.mip, src.layer, 1};
                     region.imageOffset = src_offset;
                     region.imageExtent = extent;
                     vkCmdCopyImageToBuffer(cb, src.image->image, VK_IMAGE_LAYOUT_GENERAL, dst.buffer->buffer, 1, &region);
@@ -2275,16 +2645,30 @@ namespace ame::xbox::d3d12
                                      "frame dump: copy buffer 0x%llX -> image %011llx %ux%u mip %u at (%d,%d) %ux%u (%s)",
                                      static_cast<unsigned long long>(p.src.va), static_cast<unsigned long long>(dst.image->desc.va),
                                      dst.image->desc.width, dst.image->desc.height, dst.mip, dst_offset.x, dst_offset.y,
-                                     src.footprint.width, src.footprint.height,
+                                     extent.width, extent.height,
                                      dst.image->gpu_written ? "GPU-written" : dst.image->loaded ? "uploaded" : "not loaded");
                     }
                     VkBufferImageCopy region{};
-                    region.bufferOffset = src.buffer->offset;
+                    VkDeviceSize box_offset = 0;
+                    if (p.has_box)
+                    {
+                        // Account for non-zero source box origin in buffer-to-image copies (P8).
+                        const DxgiFormatInfo& fi = dxgiFormat(src.footprint.format);
+                        const bool bc = (fi.flags & kFormatBlockCompressed) != 0;
+                        const uint32_t bw = bc ? 4u : 1u;
+                        const uint32_t bpp = fi.bytes;
+                        const uint32_t rows_per_slice = bc ? (std::max(1u, src.footprint.height) + 3u) / 4u
+                                                           : std::max(1u, src.footprint.height);
+                        const uint64_t slice_bytes = uint64_t(src.footprint.row_pitch) * rows_per_slice;
+                        box_offset = uint64_t(src_offset.z) * slice_bytes +
+                                     uint64_t(src_offset.y / bw) * src.footprint.row_pitch +
+                                     uint64_t(src_offset.x / bw) * bpp;
+                    }
+                    region.bufferOffset = src.buffer->offset + box_offset;
                     region.bufferRowLength = row_length(src);
-                    region.imageSubresource = {dst.image->aspects & ~VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT),
-                                               dst.mip, dst.layer, 1};
+                    region.imageSubresource = {dst.aspect, dst.mip, dst.layer, 1};
                     region.imageOffset = dst_offset;
-                    region.imageExtent = {src.footprint.width, src.footprint.height, std::max(1u, src.footprint.depth)};
+                    region.imageExtent = extent;
                     vkCmdCopyBufferToImage(cb, src.buffer->buffer, dst.image->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
                     dst.image->loaded = dst.image->gpu_written = true;
                     touched.push_back(dst.image);
@@ -2305,11 +2689,51 @@ namespace ame::xbox::d3d12
                 return out;
             }
 
-            void run(CommandListObj& list)
+            size_t runSlice(std::span<const Cmd> cmds, std::span<const uint32_t> consts, std::span<const uint8_t> bytes,
+                            bool minimal_state, bool is_start, ExecState& st, size_t start_cmd = 0)
             {
-                ExecState st{};
-                for (const Cmd& c : list.commands)
+                if (start_cmd == 0 && is_start && !minimal_state)
                 {
+                    st = {};
+                }
+                // Temporary view matching the payload/clear helpers without copying closed lists.
+                CommandListObj view{};
+                view.constants.assign(consts.begin(), consts.end());
+                view.data.assign(bytes.begin(), bytes.end());
+                for (size_t ci = start_cmd; ci < cmds.size(); ++ci)
+                {
+                    runOne(cmds[ci], view, st);
+                    if (paused_wait)
+                    {
+                        endRendering();
+                        return ci + 1;
+                    }
+                }
+                endRendering();
+                return cmds.size();
+            }
+
+            size_t run(const CommandListObj& list, ExecState& st, size_t start_cmd = 0)
+            {
+                if (start_cmd == 0 && !list.minimal_state)
+                {
+                    st = {};
+                }
+                for (size_t ci = start_cmd; ci < list.commands.size(); ++ci)
+                {
+                    runOne(list.commands[ci], list, st);
+                    if (paused_wait)
+                    {
+                        endRendering();
+                        return ci + 1;
+                    }
+                }
+                endRendering();
+                return list.commands.size();
+            }
+
+            void runOne(const Cmd& c, const CommandListObj& list, ExecState& st)
+            {
                     switch (c.op)
                     {
                     case Cmd::Kind::set_pipeline: {
@@ -2317,28 +2741,53 @@ namespace ame::xbox::d3d12
                         (pso && pso->graphics ? st.gfx_pso : st.pso) = pso;
                         break;
                     }
+                    case Cmd::Kind::clear_state:
+                        // xgs12_pc_xs.dll D3d12GraphicsCommandList_ClearState (0x180088440): resets render targets,
+                        // default graphics state and PSO, but preserves root signatures, root tables and heaps (C12).
+                        st.gfx = {};
+                        st.pso = nullptr;
+                        st.gfx_pso = nullptr;
+                        break;
                     case Cmd::Kind::set_root_signature: {
-                        RootState& r = st.roots(c.graphics);
-                        r.root_signature = reinterpret_cast<RootSignatureObj*>(c.a);
-                        r.params.clear(); // D3D12: changing the root signature invalidates root arguments
-                        if (!c.graphics && c.a == 0)
+                        // xgs12_pc_xs.dll: NULL root signature is an error (does not wipe graphics state, C12), and
+                        // re-setting the same root signature keeps existing root arguments intact (C8).
+                        if (c.a == 0)
                         {
-                            st.graphics = {}; // ClearState
-                            st.gfx = {};
+                            break;
+                        }
+                        RootState& r = st.roots(c.graphics);
+                        auto* next_rs = reinterpret_cast<RootSignatureObj*>(c.a);
+                        if (r.root_signature.get() != next_rs)
+                        {
+                            r.root_signature = next_rs;
+                            r.params.clear();
                         }
                         break;
                     }
-                    case Cmd::Kind::set_root_table: st.roots(c.graphics).param(c.index).table = c.a; break;
-                    case Cmd::Kind::set_root_va: st.roots(c.graphics).param(c.index).va = c.a; break;
+                    case Cmd::Kind::set_root_table:
+                        if (c.index <= kRootParameterMaxIndex)
+                        {
+                            st.roots(c.graphics).param(c.index).table = c.a;
+                        }
+                        break;
+                    case Cmd::Kind::set_root_va:
+                        if (c.index <= kRootParameterMaxIndex)
+                        {
+                            st.roots(c.graphics).param(c.index).va = c.a;
+                        }
+                        break;
                     case Cmd::Kind::set_descriptor_heaps:
                         st.resource_heap = c.a;
                         st.sampler_heap = c.b;
                         break;
                     case Cmd::Kind::set_root_constants: {
-                        auto& p = st.roots(c.graphics).param(c.index);
-                        for (uint32_t k = 0; k < c.count && c.b + k < p.constants.size(); ++k)
+                        if (c.index <= kRootParameterMaxIndex)
                         {
-                            p.constants[c.b + k] = list.constants[c.constants_offset + k];
+                            auto& p = st.roots(c.graphics).param(c.index);
+                            for (uint32_t k = 0; k < c.count && c.b + k < p.constants.size(); ++k)
+                            {
+                                p.constants[c.b + k] = list.constants[c.constants_offset + k];
+                            }
                         }
                         break;
                     }
@@ -2376,6 +2825,10 @@ namespace ame::xbox::d3d12
                         ++dev.clears;
                         clearDsv(c, list);
                         break;
+                    case Cmd::Kind::clear_uav:
+                        ++dev.clears;
+                        clearUav(c, list);
+                        break;
                     case Cmd::Kind::draw:
                     case Cmd::Kind::draw_indexed:
                     case Cmd::Kind::dispatch_mesh: draw(st, c, &list); break;
@@ -2393,6 +2846,7 @@ namespace ame::xbox::d3d12
                     case Cmd::Kind::copy_buffer:
                     case Cmd::Kind::clear_rtv:
                     case Cmd::Kind::clear_dsv:
+                    case Cmd::Kind::clear_uav:
                     case Cmd::Kind::draw:
                     case Cmd::Kind::draw_indexed:
                     case Cmd::Kind::dispatch_mesh:
@@ -2414,8 +2868,6 @@ namespace ame::xbox::d3d12
                     case Cmd::Kind::execute_indirect: maybeSplit(); break;
                     default: break;
                     }
-                }
-                endRendering();
             }
         };
     } // namespace
@@ -2424,19 +2876,31 @@ namespace ame::xbox::d3d12
     {
         // Runs CPU-side completions (see translation::writeValue) as soon as their submission finishes, rather than
         // at the queue's next submit: the title may poll the value before submitting anything else.
+        // Each VkQueueState gets its own FIFO thread (Q11) so a held queue never head-of-line blocks another queue's
+        // writes (which could be the very write the held queue is waiting for).
         class CompletionWorker
         {
           public:
             void add(VkBackend& vk, VkQueueState& q, uint64_t value, std::vector<std::function<void()>> fns)
             {
-                std::lock_guard lock(mutex_);
-                if (!started_)
+                QueueRunner* runner = nullptr;
                 {
-                    started_ = true;
-                    std::thread([this] { run(); }).detach();
+                    std::lock_guard lock(map_mutex_);
+                    auto& slot = queues_[&q];
+                    if (!slot)
+                    {
+                        slot = std::make_unique<QueueRunner>();
+                    }
+                    runner = slot.get();
                 }
-                items_.push_back({&vk, &q, value, std::move(fns)});
-                cv_.notify_one();
+                std::lock_guard lock(runner->mutex);
+                if (!runner->started)
+                {
+                    runner->started = true;
+                    std::thread([runner] { runner->run(); }).detach();
+                }
+                runner->items.push_back({&vk, &q, value, std::move(fns)});
+                runner->cv.notify_one();
             }
 
           private:
@@ -2448,45 +2912,51 @@ namespace ame::xbox::d3d12
                 std::vector<std::function<void()>> fns;
             };
 
-            void run()
+            struct QueueRunner
             {
-                std::unique_lock lock(mutex_);
-                for (;;)
-                {
-                    cv_.wait(lock, [&] { return !items_.empty(); });
-                    Item it = std::move(items_.front());
-                    items_.pop_front();
-                    lock.unlock();
-                    // After a device loss the work never completes; the CPU writes still run, as complete.
-                    uint32_t waited = 0;
-                    while (!it.vk->waitValue(*it.queue, it.value, 1'000'000'000ull) && !it.vk->deviceLost())
-                    {
-                        // NVIDIA reports a GPU fault only to the next submission, and a title waiting on this
-                        // submission's fence submits nothing more: ask every 10 s, and name the stuck work once.
-                        if (++waited % 10 != 0)
-                        {
-                            continue;
-                        }
-                        if (waited == 10)
-                        {
-                            AME_LOG_WARN("d3d12_xs", "queue family %u: submission %llu not complete after 10 s",
-                                         it.queue->family, static_cast<unsigned long long>(it.value));
-                            reportLostSubmissions(*it.vk);
-                        }
-                        it.vk->probeDeviceLost(*it.queue);
-                    }
-                    for (const auto& fn : it.fns)
-                    {
-                        fn();
-                    }
-                    lock.lock();
-                }
-            }
+                std::mutex mutex{};
+                std::condition_variable cv{};
+                std::deque<Item> items{};
+                bool started{false};
 
-            std::mutex mutex_{};
-            std::condition_variable cv_{};
-            std::deque<Item> items_{};
-            bool started_{false};
+                void run()
+                {
+                    std::unique_lock lock(mutex);
+                    for (;;)
+                    {
+                        cv.wait(lock, [&] { return !items.empty(); });
+                        Item it = std::move(items.front());
+                        items.pop_front();
+                        lock.unlock();
+                        // After a device loss the work never completes; the CPU writes still run, as complete.
+                        uint32_t waited = 0;
+                        while (!it.vk->waitValue(*it.queue, it.value, 1'000'000'000ull) && !it.vk->deviceLost())
+                        {
+                            // NVIDIA reports a GPU fault only to the next submission, and a title waiting on this
+                            // submission's fence submits nothing more: ask every 10 s, and name the stuck work once.
+                            if (++waited % 10 != 0)
+                            {
+                                continue;
+                            }
+                            if (waited == 10)
+                            {
+                                AME_LOG_WARN("d3d12_xs", "queue family %u: submission %llu not complete after 10 s",
+                                             it.queue->family, static_cast<unsigned long long>(it.value));
+                                reportLostSubmissions(*it.vk);
+                            }
+                            it.vk->probeDeviceLost(*it.queue);
+                        }
+                        for (const auto& fn : it.fns)
+                        {
+                            fn();
+                        }
+                        lock.lock();
+                    }
+                }
+            };
+
+            std::mutex map_mutex_{};
+            std::map<VkQueueState*, std::unique_ptr<QueueRunner>> queues_{};
         };
 
         CompletionWorker& completionsWorker()
@@ -2495,6 +2965,12 @@ namespace ame::xbox::d3d12
             // blocks the exit forever (glibc's pthread_cond_destroy waits for waiters).
             static CompletionWorker* w = new CompletionWorker();
             return *w;
+        }
+
+        void enqueueCompletions(VkBackend& vk, VkQueueState& q, uint64_t value,
+                                std::vector<std::function<void()>> fns)
+        {
+            completionsWorker().add(vk, q, value, std::move(fns));
         }
     } // namespace
 
@@ -2739,99 +3215,545 @@ namespace ame::xbox::d3d12
         }
     }
 
-    void executeCommandLists(CommandQueueObj& queue, uint32_t count, CommandListObj* const* lists)
+    CommandQueueObj::~CommandQueueObj()
     {
-        VkBackend& vk = *queue.dev->vk;
-        VkQueueState& q = *queue.queue;
-        std::unique_lock lock(q.submit_mutex);
-        Translation tr{*queue.dev, vk};
-        if (queue.dev->bindless)
         {
-            tr.bindless_sync_token = queue.dev->bindless->nextSyncToken();
+            std::lock_guard lock(park_mutex);
+            executor_stop = true;
         }
-        if (queue.dev->images)
+        park_cv.notify_all();
+        if (executor_thread.joinable())
         {
-            queue.dev->images->nextSubmission();
-        }
-        bool pinned_images = false;
-        if (passDumps().armed.load(std::memory_order_acquire))
-        {
-            std::lock_guard pl(passDumps().mutex);
-            tr.trace_draws = passDumps().draws;
-            if (queue.dev->images)
+            if (executor_thread.get_id() == std::this_thread::get_id())
             {
-                queue.dev->images->pin();
-                pinned_images = true;
+                executor_thread.detach();
+            }
+            else
+            {
+                executor_thread.join();
             }
         }
-        struct UnpinImages
+    }
+
+    namespace
+    {
+        struct VqScope
         {
-            VkImageCache* cache;
-            ~UnpinImages()
+            std::shared_ptr<VkVirtualQueueMark> mark{};
+            uint64_t seq{0};
+            explicit VqScope(std::shared_ptr<VkVirtualQueueMark> m) : mark(std::move(m)), seq(mark ? mark->issue() : 0) {}
+            ~VqScope()
             {
-                if (cache)
+                if (mark && seq != 0)
                 {
-                    cache->unpin();
+                    mark->complete(seq);
                 }
             }
-        } unpin_images{pinned_images ? queue.dev->images.get() : nullptr};
-        tr.cb = vk.beginCommands(q);
-        tr.split_queue = &q;
-        tr.split_draws = vk.submitSplitDraws();
-        // The first submission below takes the next value (submit_mutex is held from here to there); a list cut into
-        // several submissions keeps that tag.
-        tr.mark_tag = static_cast<uint32_t>((q.last_submitted.load() + 1) & 0xFFFF);
-        if (vk.gpuMarkers())
+        };
+
+        struct PreparedList
         {
-            tr.mark_queue = &q;
-        }
-        if (tr.cb == VK_NULL_HANDLE)
+            CommandListObj* list{nullptr}; // AddRef'd; released in ~PreparedBatch
+            bool is_open{false};
+            bool minimal{false};
+            bool is_start{true};
+            std::vector<RecordedCommand> open_cmds{};
+            std::vector<uint32_t> open_consts{};
+            std::vector<uint8_t> open_data{};
+
+            size_t commandCount() const noexcept { return is_open ? open_cmds.size() : list->commands.size(); }
+        };
+
+        struct PreparedBatch
         {
-            AME_LOG_ERROR("d3d12_xs", "ExecuteCommandLists: no command buffer");
-            return;
+            std::shared_ptr<VqScope> vq_scope{};
+            std::vector<PreparedList> lists{};
+            ~PreparedBatch()
+            {
+                for (const PreparedList& pl : lists)
+                {
+                    if (pl.list)
+                    {
+                        objRelease(pl.list);
+                    }
+                }
+            }
+        };
+
+        // Dedicated per-D3D-queue executor thread: translates and submits parked continuations so the global waiter
+        // thread never blocks on submit_mutex or PSO compilation.
+        void commandQueueExecutorMain(CommandQueueObj& queue)
+        {
+            std::unique_lock lock(queue.park_mutex);
+            for (;;)
+            {
+                queue.park_cv.wait(lock, [&] {
+                    return queue.executor_stop ||
+                           (queue.park_active && !queue.parked.empty() && (!queue.park_waiting || queue.park_ready));
+                });
+                if (queue.executor_stop)
+                {
+                    return;
+                }
+                if (queue.park_ready)
+                {
+                    queue.park_ready = false;
+                    auto gw = std::exchange(queue.park_unpark_wait, std::nullopt);
+                    CommandQueueObj::ParkedItem item = std::move(queue.parked.front());
+                    queue.parked.pop_front();
+                    lock.unlock();
+                    if (item.run)
+                    {
+                        if (auto cont = item.run(gw))
+                        {
+                            lock.lock();
+                            queue.parked.push_front(std::move(*cont));
+                        }
+                        else
+                        {
+                            lock.lock();
+                        }
+                    }
+                    else
+                    {
+                        lock.lock();
+                    }
+                }
+                else if (queue.parked.front().has_gate)
+                {
+                    const CommandQueueObj::ParkedItem& front = queue.parked.front();
+                    const MemoryWait gate{.va = front.gate_va,
+                                          .bytes = front.gate_bytes,
+                                          .func = front.gate_func,
+                                          .reference = front.gate_reference,
+                                          .mask = front.gate_mask};
+                    const uint64_t not_before = front.gate_not_before;
+                    queue.park_waiting = true;
+                    objectAddRef(queue.refCount());
+                    lock.unlock();
+                    parkMemoryWait(*queue.dev->vk, &queue, *queue.queue, gate, not_before,
+                                   [q = &queue](std::optional<std::pair<VkSemaphore, uint64_t>> gpu_wait) {
+                                       {
+                                           std::lock_guard ql(q->park_mutex);
+                                           q->park_unpark_wait = gpu_wait;
+                                           q->park_waiting = false;
+                                           q->park_ready = true;
+                                       }
+                                       q->park_cv.notify_one();
+                                       objRelease(q);
+                                   });
+                    lock.lock();
+                    continue;
+                }
+                else
+                {
+                    CommandQueueObj::ParkedItem item = std::move(queue.parked.front());
+                    queue.parked.pop_front();
+                    lock.unlock();
+                    if (auto cont = item.run(std::nullopt))
+                    {
+                        lock.lock();
+                        queue.parked.push_front(std::move(*cont));
+                    }
+                    else
+                    {
+                        lock.lock();
+                    }
+                }
+
+                if (queue.parked.empty() && !queue.park_waiting)
+                {
+                    queue.park_active = false;
+                    lock.unlock();
+                    if (objRelease(&queue) == 0)
+                    {
+                        return;
+                    }
+                    lock.lock();
+                    if (queue.executor_stop)
+                    {
+                        return;
+                    }
+                }
+            }
         }
-        tr.waits = std::exchange(queue.waits, {});
-        // Host writes before the submit are visible to the GPU (implicit host-write ordering of vkQueueSubmit);
-        // lists start after a full barrier, mirroring the cache flushes between console command lists.
-        std::vector<CommandListObj*> kept;
+
+        void enqueueOrRunOnCommandQueue(CommandQueueObj& queue, CommandQueueObj::ParkedItem item)
+        {
+            {
+                std::lock_guard lock(queue.park_mutex);
+                if (queue.park_active || !queue.parked.empty())
+                {
+                    queue.parked.push_back(std::move(item));
+                    queue.park_cv.notify_one();
+                    return;
+                }
+                queue.park_active = true;
+            }
+            std::optional<CommandQueueObj::ParkedItem> cont;
+            if (!item.has_gate)
+            {
+                cont = item.run(std::nullopt);
+            }
+            else
+            {
+                cont = std::move(item);
+            }
+            std::lock_guard lock(queue.park_mutex);
+            if (cont)
+            {
+                queue.parked.push_front(std::move(*cont));
+            }
+            if (queue.parked.empty())
+            {
+                queue.park_active = false;
+                return;
+            }
+            // Hand active ownership to this queue's dedicated executor thread so the calling title thread never blocks.
+            objectAddRef(queue.refCount());
+            if (!queue.executor_started)
+            {
+                queue.executor_started = true;
+                queue.executor_thread = std::thread([q = &queue] { commandQueueExecutorMain(*q); });
+            }
+            queue.park_cv.notify_one();
+        }
+
+        std::optional<CommandQueueObj::ParkedItem>
+        runPreparedBatch(CommandQueueObj& queue, std::shared_ptr<PreparedBatch> batch, size_t start_list,
+                         size_t start_cmd, std::vector<std::pair<VkSemaphore, uint64_t>> carried_waits,
+                         std::optional<std::pair<VkSemaphore, uint64_t>> unpark_gpu_wait)
+        {
+            VkBackend& vk = *queue.dev->vk;
+            VkQueueState& q = *queue.queue;
+            std::unique_lock lock(q.submit_mutex);
+            Translation tr{*queue.dev, vk};
+            tr.batch_keepalive = batch;
+            if (queue.dev->bindless)
+            {
+                tr.bindless_sync_token = queue.dev->bindless->nextSyncToken();
+            }
+            if (queue.dev->images)
+            {
+                queue.dev->images->nextSubmission();
+            }
+            bool pinned_images = false;
+            if (passDumps().armed.load(std::memory_order_acquire))
+            {
+                std::lock_guard pl(passDumps().mutex);
+                tr.trace_draws = passDumps().draws;
+                if (queue.dev->images)
+                {
+                    queue.dev->images->pin();
+                    pinned_images = true;
+                }
+            }
+            struct UnpinImages
+            {
+                VkImageCache* cache;
+                ~UnpinImages()
+                {
+                    if (cache)
+                    {
+                        cache->unpin();
+                    }
+                }
+            } unpin_images{pinned_images ? queue.dev->images.get() : nullptr};
+            tr.cb = vk.beginCommands(q);
+            tr.split_queue = &q;
+            tr.split_draws = vk.submitSplitDraws();
+            tr.mark_tag = static_cast<uint32_t>((q.last_submitted.load() + 1) & 0xFFFF);
+            if (vk.gpuMarkers())
+            {
+                tr.mark_queue = &q;
+            }
+            if (tr.cb == VK_NULL_HANDLE)
+            {
+                AME_LOG_ERROR("d3d12_xs", "ExecuteCommandLists: no command buffer");
+                return std::nullopt;
+            }
+            tr.waits = std::move(carried_waits);
+            for (const auto& w : std::exchange(queue.waits, {}))
+            {
+                tr.waits.push_back(w);
+            }
+            if (unpark_gpu_wait && unpark_gpu_wait->first != q.progress)
+            {
+                tr.waits.push_back(*unpark_gpu_wait);
+            }
+            if (!queue.persisted_state)
+            {
+                queue.persisted_state = std::make_shared<ExecState>();
+            }
+            auto& st = *static_cast<ExecState*>(queue.persisted_state.get());
+
+            auto submit_current = [&]() -> uint64_t {
+                // Make GPU writes visible to CPU reads of the guest pages once the fence/progress value is reached.
+                tr.fullBarrier(VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT);
+                vkEndCommandBuffer(tr.cb);
+                VkCommandBuffer cb = tr.cb;
+                auto arenas = std::move(tr.arenas);
+                auto completions = std::move(tr.completions);
+                auto spills =
+                    std::make_shared<std::vector<std::unique_ptr<Device::SpillChunk>>>(std::move(tr.spill_chunks));
+                Device* dev_ptr = queue.dev;
+                auto keep = batch;
+                const uint64_t value = vk.submit(q, std::span(&cb, 1), tr.waits, {},
+                                                 [&vk, &q, cb, arenas = std::move(arenas), spills, dev_ptr,
+                                                  keep = std::move(keep)] {
+                                                     vk.freeCommands(q, cb);
+                                                     for (auto* a : arenas)
+                                                     {
+                                                         vk.releaseArena(a);
+                                                     }
+                                                     if (!spills->empty())
+                                                     {
+                                                         dev_ptr->releaseSpillChunks(std::move(*spills));
+                                                     }
+                                                 });
+                publishCrumb(q, tr.mark_tag, value, tr.programs, tr.published_programs, tr.marks, tr.published_marks,
+                             !tr.published);
+                if (!completions.empty())
+                {
+                    completionsWorker().add(vk, q, value, std::move(completions));
+                }
+                if (std::exchange(tr.wrote_values, false))
+                {
+                    notifyMemoryWaiters();
+                }
+                return value;
+            };
+
+            for (size_t li = start_list; li < batch->lists.size(); ++li)
+            {
+                const PreparedList& pl = batch->lists[li];
+                const size_t ci0 = (li == start_list) ? start_cmd : 0;
+                tr.fullBarrier();
+                const size_t next_ci =
+                    pl.is_open ? tr.runSlice(pl.open_cmds, pl.open_consts, pl.open_data, pl.minimal, pl.is_start, st, ci0)
+                               : tr.run(*pl.list, st, ci0);
+                if (tr.paused_wait)
+                {
+                    const auto [gate, not_before] = *tr.paused_wait;
+                    const size_t resume_li = next_ci < pl.commandCount() ? li : li + 1;
+                    const size_t resume_ci = next_ci < pl.commandCount() ? next_ci : 0;
+                    std::vector<std::pair<VkSemaphore, uint64_t>> next_carried;
+                    if (tr.piece_work == 0)
+                    {
+                        vk.discardCommands(q, tr.cb);
+                        next_carried = std::move(tr.waits);
+                    }
+                    else
+                    {
+                        const uint64_t value = submit_current();
+                        if (passDumps().armed.load(std::memory_order_acquire))
+                        {
+                            lock.unlock();
+                            dumpSubmission(*queue.dev, q, value, tr.touched, tr.draw_readbacks);
+                        }
+                    }
+                    CommandQueueObj::ParkedItem cont{};
+                    cont.has_gate = true;
+                    cont.gate_va = gate.va;
+                    cont.gate_bytes = gate.bytes;
+                    cont.gate_func = gate.func;
+                    cont.gate_reference = gate.reference;
+                    cont.gate_mask = gate.mask;
+                    cont.gate_not_before = not_before;
+                    cont.run = [&queue, batch = std::move(batch), resume_li, resume_ci,
+                                next_carried = std::move(next_carried)](
+                                   std::optional<std::pair<VkSemaphore, uint64_t>> gw) mutable {
+                        return runPreparedBatch(queue, std::move(batch), resume_li, resume_ci, std::move(next_carried),
+                                                gw);
+                    };
+                    return cont;
+                }
+            }
+
+            if (start_list >= batch->lists.size() && tr.piece_work == 0)
+            {
+                // Continuation resumed past the final command (e.g. a wait at the very end of a list): hand any
+                // GPU timeline waits to the queue's next submission (such as a following Signal) and skip an empty cb.
+                for (const auto& w : tr.waits)
+                {
+                    queue.waits.push_back(w);
+                }
+                vk.discardCommands(q, tr.cb);
+                return std::nullopt;
+            }
+
+            const uint64_t value = submit_current();
+            if (passDumps().armed.load(std::memory_order_acquire))
+            {
+                // The readback submits on the universal queue, which may be this one.
+                lock.unlock();
+                dumpSubmission(*queue.dev, q, value, tr.touched, tr.draw_readbacks);
+            }
+            return std::nullopt;
+        }
+    } // namespace
+
+    void submitOnCommandQueue(CommandQueueObj& queue, std::function<void()> fn)
+    {
+        auto scope = std::make_shared<VqScope>(queue.vq_mark);
+        CommandQueueObj::ParkedItem item{};
+        item.run = [&queue, scope = std::move(scope), fn = std::move(fn)](
+                       std::optional<std::pair<VkSemaphore, uint64_t>>) mutable -> std::optional<CommandQueueObj::ParkedItem> {
+            VkQueueState& q = *queue.queue;
+            const uint64_t before = q.last_submitted.load(std::memory_order_acquire);
+            fn();
+            const uint64_t after = q.last_submitted.load(std::memory_order_acquire);
+            if (after > before && scope)
+            {
+                std::lock_guard lock(q.submit_mutex);
+                q.retire.emplace_back(after, [s = std::move(scope)] {});
+            }
+            return std::nullopt;
+        };
+        enqueueOrRunOnCommandQueue(queue, std::move(item));
+    }
+
+    void enqueueFenceWait(CommandQueueObj& queue, FenceObj& fence, uint64_t value)
+    {
+        objectAddRef(fence.refCount());
+        FenceObj* fence_ptr = &fence;
+        CommandQueueObj::ParkedItem item{};
+        item.run = [&queue, fence_ptr, value](
+                       std::optional<std::pair<VkSemaphore, uint64_t>>) -> std::optional<CommandQueueObj::ParkedItem> {
+            VkBackend& vk = *queue.dev->vk;
+            VkQueueState& q = *queue.queue;
+            const MemoryWait w{.va = reinterpret_cast<uint64_t>(fence_ptr->value_mirror),
+                               .bytes = 8,
+                               .func = 7, // >=
+                               .reference = value,
+                               .mask = ~uint64_t{0}};
+            const WaitResolution res = resolveMemoryWait(vk, q, w);
+            if (res.action == WaitResolution::Action::pass)
+            {
+                objRelease(fence_ptr);
+                return std::nullopt;
+            }
+            if (res.action == WaitResolution::Action::gpu_wait)
+            {
+                if (res.wait_semaphore != q.progress)
+                {
+                    std::lock_guard lock(q.submit_mutex);
+                    queue.waits.emplace_back(res.wait_semaphore, res.wait_value);
+                }
+                objRelease(fence_ptr);
+                return std::nullopt;
+            }
+            // Signal has not been submitted yet: park this D3D12 queue on its executor thread instead of submitting a
+            // wait-before-signal onto a potentially shared VkQueue (fixes RADV DIRECT/COPY deadlock, R1).
+            CommandQueueObj::ParkedItem cont{};
+            cont.has_gate = true;
+            cont.gate_va = w.va;
+            cont.gate_bytes = w.bytes;
+            cont.gate_func = w.func;
+            cont.gate_reference = w.reference;
+            cont.gate_mask = w.mask;
+            cont.gate_not_before = res.same_queue_not_before;
+            cont.run = [&queue, fence_ptr](std::optional<std::pair<VkSemaphore, uint64_t>> gw) {
+                if (gw && gw->first != queue.queue->progress)
+                {
+                    std::lock_guard lock(queue.queue->submit_mutex);
+                    queue.waits.push_back(*gw);
+                }
+                objRelease(fence_ptr);
+                return std::optional<CommandQueueObj::ParkedItem>{};
+            };
+            return cont;
+        };
+        enqueueOrRunOnCommandQueue(queue, std::move(item));
+    }
+
+    void executeCommandLists(CommandQueueObj& queue, uint32_t count, CommandListObj* const* lists)
+    {
+        auto batch = std::make_shared<PreparedBatch>();
+        batch->vq_scope = std::make_shared<VqScope>(queue.vq_mark);
+        batch->lists.reserve(count);
         for (uint32_t i = 0; i < count; ++i)
         {
-            if (!lists[i])
+            CommandListObj* l = lists[i];
+            if (!l)
             {
                 continue;
             }
-            tr.fullBarrier();
-            tr.run(*lists[i]);
-            objectAddRef(lists[i]->refCount());
-            kept.push_back(lists[i]);
-        }
-        // Make GPU writes visible to CPU reads of the guest pages once the fence/progress value is reached.
-        tr.fullBarrier(VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT);
-        vkEndCommandBuffer(tr.cb);
-        VkCommandBuffer cb = tr.cb;
-        auto arenas = std::move(tr.arenas);
-        auto completions = std::move(tr.completions);
-        const uint64_t value = vk.submit(q, std::span(&cb, 1), tr.waits, {}, [&vk, &q, cb, arenas, kept] {
-            vk.freeCommands(q, cb);
-            for (auto* a : arenas)
+            PreparedList pl{};
+            bool skip = false;
             {
-                vk.releaseArena(a);
+                std::lock_guard rl(l->record_mutex);
+                pl.is_open = l->open;
+                pl.minimal = l->minimal_state;
+                if (pl.is_open)
+                {
+                    // Execute-before-close (C5, P7): snapshot the current slice under record_mutex so concurrent
+                    // recording on another thread cannot reallocate vectors out from under translation.
+                    if (l->attached_queue != nullptr)
+                    {
+                        static std::atomic<bool> logged{false};
+                        logOnce(logged, "ExecuteCommandLists: open list %p is already attached to a queue",
+                                static_cast<void*>(l));
+                        skip = true;
+                    }
+                    else
+                    {
+                        l->attached_queue = &queue;
+                        const size_t start_cmd = l->submitted_commands;
+                        pl.is_start = start_cmd == 0;
+                        l->submitted_commands = l->commands.size();
+                        pl.open_cmds.assign(l->commands.begin() + static_cast<ptrdiff_t>(start_cmd), l->commands.end());
+                        pl.open_consts = l->constants;
+                        pl.open_data = l->data;
+                    }
+                }
             }
-            for (auto* l : kept)
+            if (skip)
             {
-                objRelease(l);
+                continue;
             }
-        });
-        publishCrumb(q, tr.mark_tag, value, tr.programs, tr.published_programs, tr.marks, tr.published_marks, !tr.published);
-        if (!completions.empty())
-        {
-            completionsWorker().add(vk, q, value, std::move(completions));
+            objectAddRef(l->refCount());
+            pl.list = l;
+            batch->lists.push_back(std::move(pl));
         }
-        if (passDumps().armed.load(std::memory_order_acquire))
+        if (batch->lists.empty())
         {
-            // The readback submits on the universal queue, which may be this one.
-            lock.unlock();
-            dumpSubmission(*queue.dev, q, value, tr.touched, tr.draw_readbacks);
+            return;
         }
+        CommandQueueObj::ParkedItem item{};
+        item.run = [&queue, batch = std::move(batch)](std::optional<std::pair<VkSemaphore, uint64_t>> gw) mutable {
+            return runPreparedBatch(queue, std::move(batch), 0, 0, {}, gw);
+        };
+        enqueueOrRunOnCommandQueue(queue, std::move(item));
+    }
+
+    void flushOpenCommandList(CommandQueueObj& queue, CommandListObj& list)
+    {
+        PreparedList pl{};
+        pl.is_open = true;
+        {
+            std::lock_guard rl(list.record_mutex);
+            if (list.submitted_commands >= list.commands.size())
+            {
+                return;
+            }
+            const size_t start_cmd = list.submitted_commands;
+            pl.is_start = start_cmd == 0;
+            pl.minimal = list.minimal_state;
+            list.submitted_commands = list.commands.size();
+            pl.open_cmds.assign(list.commands.begin() + static_cast<ptrdiff_t>(start_cmd), list.commands.end());
+            pl.open_consts = list.constants;
+            pl.open_data = list.data;
+        }
+        objectAddRef(list.refCount());
+        pl.list = &list;
+        auto batch = std::make_shared<PreparedBatch>();
+        batch->vq_scope = std::make_shared<VqScope>(queue.vq_mark);
+        batch->lists.push_back(std::move(pl));
+        CommandQueueObj::ParkedItem item{};
+        item.run = [&queue, batch = std::move(batch)](std::optional<std::pair<VkSemaphore, uint64_t>> gw) mutable {
+            return runPreparedBatch(queue, std::move(batch), 0, 0, {}, gw);
+        };
+        enqueueOrRunOnCommandQueue(queue, std::move(item));
     }
 } // namespace ame::xbox::d3d12

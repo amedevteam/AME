@@ -12,6 +12,8 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace ame::xbox::d3d12
@@ -53,6 +55,7 @@ namespace ame::xbox::d3d12
         uint64_t memory_address{0}; // device address of `memory` (VkBackend::recordsImageAddresses only)
         VkImageAspectFlags aspects{VK_IMAGE_ASPECT_COLOR_BIT};
         VkImageUsageFlags usage{0};
+        bool cube_compatible{false};
         ImageRole role{ImageRole::sampled};
         float memory_priority{memory_priority::kSampled};
         bool device_local{false};
@@ -65,6 +68,9 @@ namespace ame::xbox::d3d12
         // the first use in each ExecuteCommandLists, or where that is unavailable a fingerprint, checked on the first
         // use in each frame.
         uint64_t upload_bytes{0};
+        uint64_t guest_span{0};   // full guest byte footprint (tracks unmapped/partial virtual textures for remaps)
+        bool partial_upload{false};
+        bool mapping_dirty{false}; // xmem remapped pages in [desc.va, desc.va + guest_span): reload even if unwatched
         platform::WriteTracker::WatchId watch{0};
         bool watch_stale{false}; // the pages behind the range were remapped: upload and watch the new ones
         uint64_t fingerprint{0};
@@ -86,7 +92,7 @@ namespace ame::xbox::d3d12
     class VkImageCache
     {
       public:
-        explicit VkImageCache(VkBackend& vk) : vk_(vk) {}
+        explicit VkImageCache(VkBackend& vk);
         ~VkImageCache();
 
         VkImageCache(const VkImageCache&) = delete;
@@ -107,12 +113,28 @@ namespace ame::xbox::d3d12
         // a compute shader and push constants, so callers rebind theirs afterwards.
         void prepare(VkCommandBuffer cb, VkGuestImage& img, bool load,
                      std::vector<std::function<void()>>* after_submission = nullptr);
+        // Batched form of prepare(): batches layout transitions into one barrier and reuses a single bounded detile
+        // scratch buffer across waves so preparing thousands of textures does not multiply staging allocations.
+        void prepareBatch(VkCommandBuffer cb, std::span<const std::pair<VkGuestImage*, bool>> items,
+                          std::vector<std::function<void()>>* after_submission = nullptr);
         bool needsPrepare(VkGuestImage& img, bool load) noexcept;
         // PresentX: fingerprinted images are compared with guest memory again on their next use, and cold shadow
         // images / idle device-local staging buffers are demoted or trimmed under VRAM pressure.
         void nextFrame();
         // ExecuteCommandLists: watched images are checked again on their next use.
         void nextSubmission() noexcept { submission_.fetch_add(1, std::memory_order_relaxed); }
+        // Monotonic counter bumped whenever the image map inserts, replaces, or forgets entries.
+        uint64_t generation() const noexcept { return generation_.load(std::memory_order_relaxed); }
+        // Mapping coverage of a guest range (unmapped / partial / full). When installed, prepare() skips unmapped
+        // virtual textures and uploads only resident mip levels of partially-mapped (streamed) textures.
+        enum class RangeMapping : uint8_t
+        {
+            unmapped = 0,
+            partial = 1,
+            full = 2,
+        };
+        using MappingQuery = std::function<RangeMapping(uint64_t va, uint64_t size)>;
+        void setMappingQuery(MappingQuery query) { mapping_query_ = std::move(query); }
         // The other host addresses that show a guest range (xmem's physical page views), watched along with it.
         using AliasSource = std::function<void(uint64_t va, uint64_t size, std::vector<platform::WriteRange>& out)>;
         void setAliasSource(AliasSource source) { alias_source_ = std::move(source); }
@@ -135,8 +157,12 @@ namespace ame::xbox::d3d12
         // objects go once the work submitted so far completes.
         void forget(uint64_t va, uint64_t size);
 
-        // A sampler per distinct key (the S# words), created from `info` on first use.
-        VkSampler sampler(const std::array<uint32_t, 4>& key, const VkSamplerCreateInfo& info);
+        // A sampler per distinct key (4 S# words + 4 custom border color words), created from `info` on first use.
+        VkSampler sampler(const std::array<uint32_t, 8>& key, const VkSamplerCreateInfo& info);
+        VkSampler sampler(const std::array<uint32_t, 4>& key, const VkSamplerCreateInfo& info)
+        {
+            return sampler(std::array<uint32_t, 8>{key[0], key[1], key[2], key[3], 0u, 0u, 0u, 0u}, info);
+        }
 
         std::mutex& mutex() noexcept { return mutex_; }
         // Frame dumps read images without the lock; while pinned, retired images are not destroyed.
@@ -169,6 +195,9 @@ namespace ame::xbox::d3d12
         // Watches the pages of an uploaded range, or fingerprints it when they cannot be watched (`watchable` false:
         // the GPU's own use of the import would read as writes).
         void trackGuestWrites(VkGuestImage& img, bool watchable);
+        // Watches mapped sub-ranges of a partially-mapped virtual texture without fingerprinting unmapped pages.
+        void trackPartialGuestWrites(VkGuestImage& img, std::span<const platform::WriteRange> mapped_ranges,
+                                     bool watchable);
         void applyMappingChangesLocked();
         bool detileReady();
         std::optional<StagingBuffer> acquireStaging(VkDeviceSize size);
@@ -176,6 +205,8 @@ namespace ame::xbox::d3d12
         void destroyStaging(const StagingBuffer& s) noexcept;
 
         VkBackend& vk_;
+        float max_sampler_anisotropy_{16.0f};
+        float max_sampler_lod_bias_{15.0f};
         std::mutex mutex_{};
         std::multimap<uint64_t, std::unique_ptr<VkGuestImage>> images_{}; // by VA
         struct Retired
@@ -184,7 +215,7 @@ namespace ame::xbox::d3d12
             std::vector<uint64_t> marks{};
         };
         std::vector<Retired> retired_{};
-        std::map<std::array<uint32_t, 4>, VkSampler> samplers_{};
+        std::map<std::array<uint32_t, 8>, VkSampler> samplers_{};
 
         // The detile pass: one compute shader object, its push-constant layout, and a pool of device-local staging
         // buffers (each in use until the submission that filled it completes).
@@ -202,8 +233,10 @@ namespace ame::xbox::d3d12
         std::atomic<uint64_t> reuploads_{0};
         std::atomic<uint64_t> hashed_bytes_{0};
         std::atomic<uint64_t> watch_checks_{0};
+        std::atomic<uint64_t> generation_{1};
         AliasSource alias_source_{};
-        uint64_t max_upload_bytes_{0};
+        MappingQuery mapping_query_{};
+        uint64_t max_guest_span_{0};
         std::mutex changes_mutex_{};
         std::vector<platform::WriteRange> mapping_changes_{};
         std::atomic<bool> mapping_changes_pending_{false};

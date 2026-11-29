@@ -15,12 +15,15 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -289,9 +292,11 @@ namespace ame::xbox::d3d12
     struct HeapObj;
 
     // Guest memory owned by d3d12 objects (heaps, committed resources, descriptor heaps), allocated
-    // with XMemAlloc like the console runtime does. `low_4gb` must match between the two calls.
-    void* guestAlloc(uint64_t size, bool low_4gb = false) noexcept;
-    void guestFree(void* p, uint64_t size, bool low_4gb = false) noexcept;
+    // with XMemAlloc like the console runtime does. Arguments must match between guestAlloc and guestFree.
+    // xgs12_pc_xs.dll uses ObjectType 4 / MemoryType 1 for shader-visible heaps & resources, and 6 / 3 for CPU heaps.
+    void* guestAlloc(uint64_t size, bool low_4gb = false, uint32_t object_type = 4, uint32_t memory_type = 1) noexcept;
+    void guestFree(void* p, uint64_t size, bool low_4gb = false, uint32_t object_type = 4,
+                   uint32_t memory_type = 1) noexcept;
 
     struct TranslatedStage; // GraphicsPipeline.cpp
     struct TextureDescriptor;
@@ -305,10 +310,33 @@ namespace ame::xbox::d3d12
         void* null_cb{nullptr};
         std::mutex mutex{};
         std::vector<std::pair<uint64_t, uint64_t>> descriptor_heaps{}; // [base, size) of every live heap
+        // Live D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER heaps with border color tables (N3).
+        struct SamplerHeapInfo
+        {
+            uint64_t base{0};
+            uint32_t count{0};
+            uint64_t border_table{0};
+        };
+        std::vector<SamplerHeapInfo> sampler_heaps{};
+        bool lookupSamplerBorderColor(uint64_t descriptor_addr, uint32_t border_index, std::array<float, 4>& out);
+        void writeSamplerBorderColor(uint64_t descriptor_addr, const float color[4], uint32_t* dwords);
+        void copySamplerBorderColor(uint64_t dst_addr, uint64_t src_addr);
         // Fence value mirrors (GetGpuAddressX), 8 bytes each; slots are not reused.
         std::vector<uint64_t*> fence_pages{};
         uint32_t fence_slots_used{0};
         uint64_t* allocateFenceSlot();
+        // Per-submission GPU-visible spill chunks for compute root-parameter spill (CommitParameterSpill, P9).
+        // Returned to `spill_free` only when the submission retires so in-flight tables are never overwritten.
+        struct SpillChunk
+        {
+            uint8_t* base{nullptr};
+            uint64_t size{0};
+            uint64_t used{0};
+        };
+        std::mutex spill_mutex{};
+        std::vector<std::unique_ptr<SpillChunk>> spill_free{};
+        std::unique_ptr<SpillChunk> acquireSpillChunk(uint64_t min_bytes);
+        void releaseSpillChunks(std::vector<std::unique_ptr<SpillChunk>> chunks);
         std::unique_ptr<VkImageCache> images{}; // shadow images of textures / targets (vk_images.hpp)
         std::unique_ptr<BindlessHeapSystem> bindless{}; // whole-heap bindless descriptor pools & indirection tables
         std::map<uint64_t, ResourceDesc> textures{}; // live texture resources by VA (mutex), for T# decoding
@@ -327,6 +355,18 @@ namespace ame::xbox::d3d12
         uint64_t imported_backend_generation{~uint64_t{0}};
         // The shape of the image at `va` for a view: the texture resource there, else what the T# implies.
         VkImageDesc imageDescAt(uint64_t va, const TextureDescriptor* t);
+        // Builds a VkImageDesc directly from an explicit ResourceDesc without mutating `textures`.
+        VkImageDesc imageDescFromResource(uint64_t va, const ResourceDesc& r, const TextureDescriptor* t,
+                                          bool use_cached_layout_only = true);
+        // True when `va` is a registered live texture resource (CreatePlacedResource / CreateCommittedResource).
+        bool isKnownTexture(uint64_t va);
+        // True when [va, va + size) lies inside GPU-visible guest memory (XMem, live buffers, or descriptor heaps).
+        bool isGpuAddressMapped(uint64_t va, uint64_t size);
+        // Sorted, merged [start, end) byte ranges of live BUFFER resources overlapping [va, va + size), plus the
+        // current memory_generation snapshot under `mutex`.
+        uint64_t bufferSubrangesOverlapping(uint64_t va, uint64_t size,
+                                            std::vector<std::pair<uint64_t, uint64_t>>& out);
+        uint64_t memoryGeneration() noexcept;
         // Graphics shader caches (GraphicsPipeline.cpp): translations by bytecode, shader objects by link key.
         std::mutex shader_mutex{};
         std::unordered_map<uint64_t, std::shared_ptr<const TranslatedStage>> translations{};
@@ -359,6 +399,7 @@ namespace ame::xbox::d3d12
         uint32_t increment{0};
         uint8_t* base{nullptr};
         uint64_t bytes{0};
+        uint64_t border_table_offset{0}; // non-zero for D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER (N3)
         ~DescriptorHeapObj();
     };
 
@@ -534,10 +575,11 @@ namespace ame::xbox::d3d12
     struct FenceObj : Object<PlainFields>
     {
         using Iface = slots::ID3D12Fence1;
-        VkSemaphore semaphore{VK_NULL_HANDLE};
+        VkSemaphore semaphore{VK_NULL_HANDLE}; // strictly monotonic internal timeline semaphore (P10)
         uint32_t flags{0};
         std::mutex mutex{};
-        uint64_t last_signaled{0}; // timeline values must increase
+        uint64_t last_signaled{0};
+        std::atomic<bool> non_monotonic{false}; // true if Signal ever moved equal/backwards
         // GetGpuAddressX: guest memory mirroring the value. GPU signals write it before the semaphore signal,
         // CPU signals store it directly.
         uint64_t* value_mirror{nullptr};
@@ -569,6 +611,7 @@ namespace ame::xbox::d3d12
         using Iface = slots::ID3D12QueryHeap;
         QueryHeapDesc desc{};
         VkQueryPool pool{VK_NULL_HANDLE}; // occlusion / pipeline statistics (timestamps use the device pool)
+        std::vector<uint8_t> written{};   // non-zero once EndQuery has recorded a result for that slot (C7)
         ~QueryHeapObj();
     };
 
@@ -586,6 +629,7 @@ namespace ame::xbox::d3d12
     {
         enum class Kind : uint8_t
         {
+            clear_state,
             set_pipeline,
             set_root_signature,
             set_root_table,
@@ -607,6 +651,7 @@ namespace ame::xbox::d3d12
             set_render_targets, // count RTV target_view_descriptors, then the DSV one (magic 0 = none)
             clear_rtv,         // target view, 4 floats, count rects
             clear_dsv,         // target view, index = flags, depth/stencil in xyz, count rects
+            clear_uav,         // ClearUavPayload, count rects
             draw,              // DrawArguments
             draw_indexed,      // DrawIndexedArguments
             dispatch_mesh,     // xyz
@@ -630,6 +675,18 @@ namespace ame::xbox::d3d12
         uint32_t data_offset{0};      // into CommandListObj::data
     };
 
+    // ClearUnorderedAccessViewUint / ClearUnorderedAccessViewFloat payload (optional rects follow).
+    struct ClearUavPayload
+    {
+        uint32_t descriptor[8];
+        GpuVa resource_va;
+        uint64_t resource_size;
+        ResourceDesc resource_desc;
+        uint32_t values[4];
+        uint32_t is_float;
+        uint32_t pad;
+    };
+
     // CopyTextureRegion as recorded: both locations resolved to the resource's VA and description.
     struct TextureCopyPayload
     {
@@ -646,15 +703,22 @@ namespace ame::xbox::d3d12
         Box src_box;
     };
 
+    struct CommandQueueObj;
+
     struct CommandListObj : Object<CommandListFields>
     {
         using Iface = slots::ID3D12GraphicsCommandList8;
+        std::mutex record_mutex{}; // serializes concurrent recording and open-list flushing (P7)
         bool open{true};
+        bool minimal_state{false}; // ResetX(D3D12XBOX_COMMAND_LIST_RESET_FLAG_MINIMAL_STATE) (C12)
         CommandAllocatorObj* allocator{nullptr}; // from creation or the last Reset; the title keeps it alive
+        CommandQueueObj* attached_queue{nullptr}; // open list attached by execute-before-close (C5)
+        size_t submitted_commands{0};             // commands already flushed while open (C5)
         std::vector<RecordedCommand> commands{};
         std::vector<uint32_t> constants{};
         std::vector<uint8_t> data{}; // payloads of graphics commands
         std::vector<PipelineStateObj*> referenced_psos{}; // AddRef'd while recorded
+        std::vector<QueryHeapObj*> referenced_queries{};  // AddRef'd while recorded (safe across CPU parking)
         void clearRecording();
         ~CommandListObj();
     };
@@ -664,9 +728,38 @@ namespace ame::xbox::d3d12
         using Iface = slots::ID3D12CommandQueue;
         CommandQueueDesc desc{};
         VkQueueState* queue{nullptr};
+        std::shared_ptr<VkVirtualQueueMark> vq_mark{};
+        bool suspended{false}; // SuspendX / ResumeX (Q13)
+        // Persisted command-list ExecState across MINIMAL_STATE lists on this queue (C12).
+        std::shared_ptr<void> persisted_state{};
         // Fence waits (Wait) for this queue's next submission, under queue->submit_mutex: a semaphore wait only
         // orders the batch it is in, so a wait in a batch of its own would not hold back the work after it.
         std::vector<std::pair<VkSemaphore, uint64_t>> waits{};
+        // Per-D3D-queue CPU-parked submissions and dedicated executor thread (eliminates shared-VkQueue wait
+        // deadlocks W1/R1 and avoids blocking the global waiter thread behind PSO compiles).
+        struct ParkedItem
+        {
+            bool has_gate{false};
+            uint64_t gate_va{0};
+            uint32_t gate_bytes{8};
+            uint32_t gate_func{0};
+            uint64_t gate_reference{0};
+            uint64_t gate_mask{~uint64_t{0}};
+            uint64_t gate_not_before{0};
+            // Returns a continuation ParkedItem if execution paused again at another memory/fence wait.
+            std::function<std::optional<ParkedItem>(std::optional<std::pair<VkSemaphore, uint64_t>>)> run{};
+        };
+        std::mutex park_mutex{};
+        std::condition_variable park_cv{};
+        std::deque<ParkedItem> parked{};
+        bool park_active{false};
+        bool park_waiting{false};
+        bool park_ready{false};
+        std::optional<std::pair<VkSemaphore, uint64_t>> park_unpark_wait{};
+        bool executor_started{false};
+        bool executor_stop{false};
+        std::thread executor_thread{};
+        ~CommandQueueObj();
     };
 
     // Entry points shared between translation units.
@@ -683,6 +776,11 @@ namespace ame::xbox::d3d12
     const uint64_t* commandListTable() noexcept;
     const uint64_t* commandQueueTable() noexcept;
     void executeCommandLists(CommandQueueObj& queue, uint32_t count, CommandListObj* const* lists);
+    void flushOpenCommandList(CommandQueueObj& queue, CommandListObj& list);
+    // Runs `fn` immediately on `queue` or queues it in FIFO order behind any CPU-parked memory/fence waits on `queue`.
+    void submitOnCommandQueue(CommandQueueObj& queue, std::function<void()> fn);
+    // Orders `queue`'s subsequent work after `fence` reaches `value`, parking on CPU if the signal is not submitted yet.
+    void enqueueFenceWait(CommandQueueObj& queue, FenceObj& fence, uint64_t value);
     // After a device loss: the programs of each queue's first incomplete submissions.
     void reportLostSubmissions(VkBackend& vk);
     // command_execute.cpp: a global memory barrier, as between console command lists.
@@ -726,6 +824,9 @@ namespace ame::xbox::d3d12
         uint32_t format{0}; // GFX10 BUF_FMT
     };
     BufferDescriptor decodeBufferDescriptor(const uint32_t* dwords) noexcept;
+    // Validates RDNA2 V# invariants (TYPE==0, non-zero DST_SEL/FORMAT, sane VA/size) to avoid type confusion when
+    // scanning mixed/sparse descriptor heaps.
+    bool isPlausibleBufferDescriptor(const uint32_t* dwords, BufferDescriptor& out) noexcept;
     void encodeBufferDescriptor(uint32_t* dwords, uint64_t va, uint32_t num_records, uint32_t stride, uint32_t format,
                                   bool raw) noexcept;
     VkFormat vkFormatFromGfx10(uint32_t fmt) noexcept;
@@ -794,6 +895,11 @@ namespace ame::xbox::d3d12
     };
     void encodeTextureDescriptor(uint32_t* dwords, const TextureDescriptor& t) noexcept;
     TextureDescriptor decodeTextureDescriptor(const uint32_t* dwords) noexcept;
+    // Validates RDNA2 T# invariants (TYPE 8..15, valid format/swizzle/dimensions/mips/samples) to avoid type
+    // confusion with floats, pointers, or V#s in mixed/sparse descriptor heaps.
+    bool isPlausibleTextureDescriptor(const uint32_t* dwords, TextureDescriptor& out) noexcept;
+    bool isValidSwizzleMode(uint32_t sw_mode) noexcept;
+    uint32_t maxMipLevels(uint32_t width, uint32_t height, uint32_t depth = 1) noexcept;
     VkFormat textureViewFormat(const TextureDescriptor& t) noexcept;
     // The resource a T# describes for T#s over unregistered memory (GTA 6 builds its UI T#s this way).
     // DEPTH only counts for volumes and arrays; custom linear pitches on 1D/2D T#s are not supported.
@@ -802,8 +908,11 @@ namespace ame::xbox::d3d12
 
     void encodeSamplerDescriptor(uint32_t* dwords, const SamplerDesc& s) noexcept;
     void encodeXboxSamplerDescriptor(uint32_t* dwords, const XboxSamplerDesc& s) noexcept;
+    bool isPlausibleSamplerDescriptor(const uint32_t* dwords) noexcept;
     VkSamplerCreateInfo samplerInfoFromDescriptor(const uint32_t* dwords,
-                                                     VkSamplerReductionModeCreateInfo& reduction) noexcept;
+                                                  VkSamplerReductionModeCreateInfo& reduction,
+                                                  VkSamplerCustomBorderColorCreateInfoEXT* custom_border = nullptr,
+                                                  const std::array<float, 4>* border_color = nullptr) noexcept;
 
     // RTV/DSV descriptors. The console layout (CB/DB registers) is private to d3d12_xs and the title never parses it
     // (it only keeps a free-list index in the first dword of unused slots), so they hold the view in this form.

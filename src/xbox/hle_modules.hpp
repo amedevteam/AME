@@ -34,6 +34,19 @@ namespace ame::xbox
 
     // True when every 64 KiB page of [va, va + pages * 64 KiB) shows a physical page (XMemMapPhysicalPages).
     bool xmemPagesMapped(uint64_t va, size_t pages) noexcept;
+    // Mapping coverage of a guest byte range [va, va + size) in GPU-visible memory (physical pages, XMemAllocDefault
+    // blocks, or committed non-image guest allocations). Inside a MEM_64K_PAGES placeholder, `partial` indicates that
+    // at least one (but not every) 64 KiB page in the range currently backs a physical page (e.g. streamed mips).
+    enum class XmemMappingState : uint8_t
+    {
+        unmapped = 0,
+        partial = 1,
+        full = 2,
+    };
+    XmemMappingState xmemRangeMappingState(uint64_t va, uint64_t size) noexcept;
+    // True when every byte of [va, va + size) lies inside mapped console GPU-visible memory.
+    // Rejects unmapped, partially mapped, reserved-only, and PE-image ranges.
+    bool xmemRangeMapped(uint64_t va, uint64_t size) noexcept;
     // The physical page behind each mapped 64 KiB page of `va`, for GPU imports that cannot go through the
     // (possibly page-by-page) guest mapping itself. False if a page is not mapped.
     struct XmemPageView
@@ -71,6 +84,7 @@ namespace ame::xbox
     // Auto-assigned graphics addresses lie in [4 GiB, end) (graphics-memory-overview.md); D3D12ConfigureVirtualMemoryX
     // sets the end from the GPU page table size.
     void xmemSetGraphicsAddressEnd(uint64_t end) noexcept;
+    uint64_t xmemGraphicsAddressEnd() noexcept;
 
     // The title's first top-level window (CreateWindowExA), 0 before it exists. GameOS shows exactly one
     // window per title; it is the one presented to environment().window.

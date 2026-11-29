@@ -46,9 +46,11 @@ namespace ame::xbox::d3d12
         static_assert(offsetof(DetileParams, shape) == 56);
         static_assert(offsetof(DetileParams, offsets) == 60);
 
-        constexpr uint32_t kDetileGroup = 8;                     // detile.comp local_size_x/y
-        constexpr VkDeviceSize kStagingPoolBytes = 256ull << 20; // free staging kept for reuse
-        constexpr VkDeviceSize kStagingGranule = 1ull << 20;
+        constexpr uint32_t kDetileGroup = 8;                        // detile.comp local_size_x/y
+        constexpr VkDeviceSize kStagingPoolBytes = 64ull << 20;     // free staging kept for reuse
+        constexpr VkDeviceSize kStagingGranule = 256ull << 10;      // 256 KiB staging allocation granule
+        constexpr VkDeviceSize kBatchScratchTarget = 32ull << 20;   // bounded scratch buffer reused across waves
+        constexpr VkDeviceSize kMaxSingleImageBytes = 2ull << 30;   // console texture ceiling (R1)
         constexpr uint64_t kResidencyUpdateFrames = 30;
         constexpr uint64_t kColdImageFrames = 60;
 
@@ -106,6 +108,14 @@ namespace ame::xbox::d3d12
                             k.mip, k.mips, k.layer, k.layers);
         };
         return tie(*this) < tie(o);
+    }
+
+    VkImageCache::VkImageCache(VkBackend& vk) : vk_(vk)
+    {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(vk_.physicalDevice(), &props);
+        max_sampler_anisotropy_ = std::max(1.0f, props.limits.maxSamplerAnisotropy);
+        max_sampler_lod_bias_ = std::max(0.0f, props.limits.maxSamplerLodBias);
     }
 
     VkImageCache::~VkImageCache()
@@ -364,12 +374,28 @@ namespace ame::xbox::d3d12
 
     VkGuestImage* VkImageCache::acquire(const VkImageDesc& want, ImageRole role)
     {
-        if (want.va == 0 || want.format == VK_FORMAT_UNDEFINED)
+        if (want.va == 0 || want.format == VK_FORMAT_UNDEFINED || want.width == 0 || want.height == 0 ||
+            want.depth == 0 || want.layers == 0 || want.mips == 0)
         {
             return nullptr;
         }
+        if (want.type == VK_IMAGE_TYPE_1D && (want.height > 1u || want.block_compressed))
+        {
+            return nullptr;
+        }
+        if (want.samples != VK_SAMPLE_COUNT_1_BIT &&
+            (!std::has_single_bit(static_cast<uint32_t>(want.samples)) || want.type != VK_IMAGE_TYPE_2D ||
+             want.mips > 1u))
+        {
+            return nullptr;
+        }
+        VkImageDesc sanitized = want;
+        const uint32_t extent_d = sanitized.type == VK_IMAGE_TYPE_3D ? sanitized.depth : 1u;
+        const uint32_t max_mips =
+            32u - static_cast<uint32_t>(std::countl_zero(std::max({sanitized.width, sanitized.height, extent_d, 1u})));
+        sanitized.mips = sanitized.samples != VK_SAMPLE_COUNT_1_BIT ? 1u : std::min(sanitized.mips, max_mips);
         const uint64_t cur_frame = frame_.load(std::memory_order_relaxed);
-        const ImageRole effective_role = isDepth(want.format) ? ImageRole::target : role;
+        const ImageRole effective_role = isDepth(sanitized.format) ? ImageRole::target : role;
         auto touch = [&](VkGuestImage& img) {
             img.last_used_frame = cur_frame;
             if (static_cast<uint8_t>(effective_role) > static_cast<uint8_t>(img.role))
@@ -388,19 +414,20 @@ namespace ame::xbox::d3d12
                 vk_.setMemoryPriority(img.memory, memory_priority::kSampled);
             }
         };
-        auto [lo, hi] = images_.equal_range(want.va);
+        auto [lo, hi] = images_.equal_range(sanitized.va);
         for (auto it = lo; it != hi; ++it)
         {
             VkGuestImage& img = *it->second;
             const VkImageDesc& d = img.desc;
-            if (d.width != want.width || d.height != want.height || d.type != want.type)
+            if (d.width != sanitized.width || d.height != sanitized.height || d.type != sanitized.type)
             {
                 continue;
             }
-            const bool same_class = isDepth(d.format) == isDepth(want.format) && d.texel_bytes == want.texel_bytes &&
-                                    d.block_compressed == want.block_compressed;
-            if (same_class && d.mips >= want.mips && d.layers >= want.layers && d.depth >= want.depth &&
-                d.samples == want.samples)
+            const bool same_class = isDepth(d.format) == isDepth(sanitized.format) &&
+                                    d.texel_bytes == sanitized.texel_bytes &&
+                                    d.block_compressed == sanitized.block_compressed;
+            if (same_class && d.mips >= sanitized.mips && d.layers >= sanitized.layers && d.depth >= sanitized.depth &&
+                d.samples == sanitized.samples)
             {
                 touch(img);
                 return &img;
@@ -418,6 +445,7 @@ namespace ame::xbox::d3d12
                 r.marks = vk_.queueMarks();
                 r.images.push_back(std::move(it->second));
                 images_.erase(it);
+                generation_.fetch_add(1, std::memory_order_relaxed);
                 retired_.push_back(std::move(r));
                 break;
             }
@@ -425,43 +453,91 @@ namespace ame::xbox::d3d12
         reapLocked();
 
         auto img = std::make_unique<VkGuestImage>();
-        img->desc = want;
-        const bool depth = isDepth(want.format);
-        img->aspects = depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | (hasStencil(want.format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u))
+        img->desc = sanitized;
+        const bool depth = isDepth(sanitized.format);
+        img->aspects = depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | (hasStencil(sanitized.format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u))
                              : VK_IMAGE_ASPECT_COLOR_BIT;
         VkImageCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ci.imageType = want.type;
-        ci.format = want.format;
-        ci.extent = {want.width, want.height, want.type == VK_IMAGE_TYPE_3D ? want.depth : 1u};
-        ci.mipLevels = want.mips;
-        ci.arrayLayers = want.type == VK_IMAGE_TYPE_3D ? 1u : want.layers;
-        ci.samples = want.samples;
+        ci.imageType = sanitized.type;
+        ci.format = sanitized.format;
+        ci.extent = {sanitized.width, sanitized.height, extent_d};
+        ci.mipLevels = sanitized.mips;
+        ci.arrayLayers = sanitized.type == VK_IMAGE_TYPE_3D ? 1u : sanitized.layers;
+        ci.samples = sanitized.samples;
         ci.tiling = VK_IMAGE_TILING_OPTIMAL;
         ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         // GENERAL layout + memory barriers. Graphics and compute queues use the same images without ownership
         // transfers, which leaves an exclusive image's contents undefined on the other family (compression).
         vk_.setSharing(ci.sharingMode, ci.queueFamilyIndexCount, ci.pQueueFamilyIndices);
-        if (!depth && !want.block_compressed)
+        if (!depth && !sanitized.block_compressed)
         {
             ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
         }
-        if (want.type == VK_IMAGE_TYPE_2D && want.layers >= 6 && want.width == want.height &&
-            want.samples == VK_SAMPLE_COUNT_1_BIT)
+        if (sanitized.type == VK_IMAGE_TYPE_2D && sanitized.layers >= 6 && sanitized.width == sanitized.height &&
+            sanitized.samples == VK_SAMPLE_COUNT_1_BIT)
         {
             ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
         }
-        if (want.type == VK_IMAGE_TYPE_3D)
+        if (sanitized.type == VK_IMAGE_TYPE_3D && !sanitized.block_compressed)
         {
             ci.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
         }
-        // Drop the usages the format cannot have (storage on sRGB colour is reached through mutable views).
+        // Validate base parameters against the physical device before calling vkCreateImage; invalid combinations
+        // (unsupported sample counts, dimensions, or format flags) can crash or corrupt drivers.
         const VkImageUsageFlags base = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ci.usage = base;
+        auto probe = [&](VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties& out_ifp) {
+            if (vkGetPhysicalDeviceImageFormatProperties(vk_.physicalDevice(), ci.format, ci.imageType, ci.tiling,
+                                                         usage, flags, &out_ifp) != VK_SUCCESS)
+            {
+                return false;
+            }
+            return ci.extent.width <= out_ifp.maxExtent.width && ci.extent.height <= out_ifp.maxExtent.height &&
+                   ci.extent.depth <= out_ifp.maxExtent.depth && ci.mipLevels <= out_ifp.maxMipLevels &&
+                   ci.arrayLayers <= out_ifp.maxArrayLayers && (out_ifp.sampleCounts & ci.samples) != 0;
+        };
+        VkImageFormatProperties base_ifp{};
+        if (!probe(ci.usage, ci.flags, base_ifp))
+        {
+            if (ci.format == VK_FORMAT_D16_UNORM_S8_UINT || ci.format == VK_FORMAT_D24_UNORM_S8_UINT)
+            {
+                // NVIDIA lacks D16_UNORM_S8_UINT and RADV lacks D24_UNORM_S8_UINT; both support D32_SFLOAT_S8_UINT.
+                ci.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+                img->desc.format = ci.format;
+                sanitized.format = ci.format;
+            }
+            bool ok = probe(ci.usage, ci.flags, base_ifp);
+            const VkImageCreateFlags droppable[] = {
+                VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT,
+                VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+                VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            };
+            for (VkImageCreateFlags f : droppable)
+            {
+                if (ok || (ci.flags & f) == 0)
+                {
+                    continue;
+                }
+                ci.flags &= ~f;
+                if (probe(ci.usage, ci.flags, base_ifp))
+                {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok)
+            {
+                return nullptr;
+            }
+        }
+        img->cube_compatible = (ci.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
+        // Drop the usages the format cannot have (storage on sRGB colour is reached through mutable views).
         const VkImageUsageFlags optional[] = {
             depth ? VkImageUsageFlags(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) : VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
-            depth || want.block_compressed ? VkImageUsageFlags(0) : VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT)};
-        ci.usage = base;
+            depth || sanitized.block_compressed ? VkImageUsageFlags(0) : VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT)};
         for (VkImageUsageFlags u : optional)
         {
             if (!u)
@@ -469,13 +545,12 @@ namespace ame::xbox::d3d12
                 continue;
             }
             VkImageFormatProperties ifp{};
-            if (vkGetPhysicalDeviceImageFormatProperties(vk_.physicalDevice(), ci.format, ci.imageType, ci.tiling,
-                                                         ci.usage | u, ci.flags, &ifp) == VK_SUCCESS)
+            if (probe(ci.usage | u, ci.flags, ifp))
             {
                 ci.usage |= u;
             }
         }
-        if (want.block_compressed)
+        if (sanitized.block_compressed)
         {
             ci.usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
         }
@@ -490,6 +565,19 @@ namespace ame::xbox::d3d12
         }
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(dev, img->image, &req);
+        const VkDeviceSize size_limit =
+            base_ifp.maxResourceSize ? std::min<VkDeviceSize>(base_ifp.maxResourceSize, kMaxSingleImageBytes)
+                                     : kMaxSingleImageBytes;
+        if (req.size == 0 || req.size > size_limit)
+        {
+            AME_LOG_WARN("d3d12_xs",
+                         "image %ux%ux%u layers %u format %d at 0x%llX: required size %llu exceeds limit %llu",
+                         ci.extent.width, ci.extent.height, ci.extent.depth, ci.arrayLayers, ci.format,
+                         static_cast<unsigned long long>(want.va), static_cast<unsigned long long>(req.size),
+                         static_cast<unsigned long long>(size_limit));
+            destroy(*img);
+            return nullptr;
+        }
         if (effective_role == ImageRole::target && deviceBudgetTight(vk_, req.size))
         {
             trimDeviceLocalStaging();
@@ -536,8 +624,11 @@ namespace ame::xbox::d3d12
                              reinterpret_cast<uint64_t>(img->image), true);
         }
         mem_stats::add(mem_stats::Category::vk_images, static_cast<int64_t>(req.size));
+        img->guest_span = sanitized.layout ? sanitized.layout->size : req.size;
+        max_guest_span_ = std::max(max_guest_span_, img->guest_span);
         auto* out = img.get();
         images_.emplace(want.va, std::move(img));
+        generation_.fetch_add(1, std::memory_order_relaxed);
         return out;
     }
 
@@ -568,7 +659,23 @@ namespace ame::xbox::d3d12
         {
             aspects = img.aspects & ~VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT);
         }
-        if ((type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) && layers < 6)
+        if (img.desc.type == VK_IMAGE_TYPE_1D && type != VK_IMAGE_VIEW_TYPE_1D && type != VK_IMAGE_VIEW_TYPE_1D_ARRAY)
+        {
+            type = layers > 1u ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+        }
+        else if (img.desc.type == VK_IMAGE_TYPE_2D &&
+                 (type == VK_IMAGE_VIEW_TYPE_1D || type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ||
+                  type == VK_IMAGE_VIEW_TYPE_3D))
+        {
+            type = layers > 1u ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        }
+        else if (img.desc.type == VK_IMAGE_TYPE_3D && type != VK_IMAGE_VIEW_TYPE_3D &&
+                 type != VK_IMAGE_VIEW_TYPE_2D && type != VK_IMAGE_VIEW_TYPE_2D_ARRAY)
+        {
+            type = VK_IMAGE_VIEW_TYPE_3D;
+        }
+        if ((type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) &&
+            (!img.cube_compatible || layers < 6))
         {
             type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
         }
@@ -591,6 +698,10 @@ namespace ame::xbox::d3d12
         // A view format without storage/attachment support (e.g. sRGB) must not claim those usages.
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(vk_.physicalDevice(), format, &fp);
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+        {
+            usage.usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_SAMPLED_BIT);
+        }
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
         {
             usage.usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT);
@@ -598,6 +709,10 @@ namespace ame::xbox::d3d12
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
         {
             usage.usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        }
+        if (usage.usage == 0)
+        {
+            return VK_NULL_HANDLE;
         }
         VkImageViewCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -757,13 +872,18 @@ namespace ame::xbox::d3d12
         }
         for (const platform::WriteRange& c : changes)
         {
-            const uint64_t from = c.addr > max_upload_bytes_ ? c.addr - max_upload_bytes_ : 0;
+            const uint64_t from = c.addr > max_guest_span_ ? c.addr - max_guest_span_ : 0;
             for (auto it = images_.lower_bound(from); it != images_.end() && it->first < c.addr + c.size; ++it)
             {
                 VkGuestImage& img = *it->second;
-                if (img.watch && img.desc.va + img.upload_bytes > c.addr)
+                const uint64_t span = std::max(img.upload_bytes, img.guest_span);
+                if (span > 0 && img.desc.va + span > c.addr)
                 {
-                    img.watch_stale = true;
+                    img.mapping_dirty = true;
+                    if (img.watch)
+                    {
+                        img.watch_stale = true;
+                    }
                 }
             }
         }
@@ -771,7 +891,9 @@ namespace ame::xbox::d3d12
 
     void VkImageCache::trackGuestWrites(VkGuestImage& img, bool watchable)
     {
-        max_upload_bytes_ = std::max(max_upload_bytes_, img.upload_bytes);
+        img.partial_upload = false;
+        img.guest_span = std::max(img.guest_span, img.upload_bytes);
+        max_guest_span_ = std::max(max_guest_span_, img.guest_span);
         platform::WriteTracker& tracker = platform::WriteTracker::instance();
         if (img.watch && img.watch_stale)
         {
@@ -801,9 +923,50 @@ namespace ame::xbox::d3d12
         }
     }
 
+    void VkImageCache::trackPartialGuestWrites(VkGuestImage& img, std::span<const platform::WriteRange> mapped_ranges,
+                                               bool watchable)
+    {
+        img.partial_upload = true;
+        img.upload_bytes = 0;
+        max_guest_span_ = std::max(max_guest_span_, img.guest_span);
+        platform::WriteTracker& tracker = platform::WriteTracker::instance();
+        if (img.watch)
+        {
+            tracker.unwatch(img.watch);
+            img.watch = 0;
+        }
+        img.watch_stale = false;
+        if (!mapped_ranges.empty() && watchable && tracker.mode() != platform::WriteTracking::none)
+        {
+            std::vector<platform::WriteRange> ranges(mapped_ranges.begin(), mapped_ranges.end());
+            if (alias_source_)
+            {
+                for (const platform::WriteRange& r : mapped_ranges)
+                {
+                    alias_source_(r.addr, r.size, ranges);
+                }
+            }
+            img.watch = tracker.watch(ranges);
+        }
+        img.checked_submission = submission_.load(std::memory_order_relaxed);
+        img.checked_frame = frame_.load(std::memory_order_relaxed);
+    }
+
     void VkImageCache::checkGuestWrites(VkGuestImage& img) noexcept
     {
-        if (!img.loaded || img.gpu_written || !img.upload_bytes)
+        if (!img.loaded || img.gpu_written)
+        {
+            return;
+        }
+        applyMappingChangesLocked();
+        if (img.mapping_dirty)
+        {
+            img.mapping_dirty = false;
+            img.loaded = false;
+            reuploads_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (!img.upload_bytes && !img.watch)
         {
             return;
         }
@@ -816,11 +979,10 @@ namespace ame::xbox::d3d12
                 return;
             }
             img.checked_submission = submission;
-            applyMappingChangesLocked();
             watch_checks_.fetch_add(1, std::memory_order_relaxed);
             changed = img.watch_stale || platform::WriteTracker::instance().takeWritten(img.watch);
         }
-        else
+        else if (!img.partial_upload && img.upload_bytes)
         {
             const uint64_t frame = frame_.load(std::memory_order_relaxed);
             if (img.checked_frame == frame)
@@ -851,252 +1013,538 @@ namespace ame::xbox::d3d12
     }
 
     void VkImageCache::prepare(VkCommandBuffer cb, VkGuestImage& img, bool load,
-                                 std::vector<std::function<void()>>* after_submission)
+                               std::vector<std::function<void()>>* after_submission)
     {
-        const VkImageSubresourceRange all{img.aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
-        if (!img.layout_ready)
-        {
-            VkImageMemoryBarrier2 b{};
-            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            b.image = img.image;
-            b.subresourceRange = all;
-            VkDependencyInfo di{};
-            di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-            di.imageMemoryBarrierCount = 1;
-            di.pImageMemoryBarriers = &b;
-            vkCmdPipelineBarrier2(cb, &di);
-            img.layout_ready = true;
-            if (img.aspects != VK_IMAGE_ASPECT_COLOR_BIT)
-            {
-                // Depth buffers are never filled from guest memory (HTILE-compressed on the console).
-                img.loaded = true;
-            }
-        }
-        if (load)
-        {
-            checkGuestWrites(img);
-        }
-        if (!load || img.loaded)
+        const std::pair<VkGuestImage*, bool> one{&img, load};
+        prepareBatch(cb, std::span{&one, 1}, after_submission);
+    }
+
+    void VkImageCache::prepareBatch(VkCommandBuffer cb, std::span<const std::pair<VkGuestImage*, bool>> items,
+                                    std::vector<std::function<void()>>* after_submission)
+    {
+        if (items.empty())
         {
             return;
         }
-        img.loaded = true;
-        const VkImageDesc& d = img.desc;
-        if (d.samples != VK_SAMPLE_COUNT_1_BIT)
+
+        // Deduplicate items within the batch, combining load flags (load = load_a || load_b).
+        std::vector<std::pair<VkGuestImage*, bool>> unique_items;
+        unique_items.reserve(items.size());
+        if (items.size() == 1)
         {
-            return; // render targets only; buffer-to-image copies cannot fill multisampled images
-        }
-        std::vector<VkBufferImageCopy> regions; // straight from guest memory
-        struct DetileLevel
-        {
-            DetileParams params{};
-            uint64_t src_offset{0}; // from the resource base
-            VkDeviceSize dst_offset{0};
-            uint32_t groups[3]{};
-            VkBufferImageCopy copy{};
-        };
-        std::vector<DetileLevel> detiled;
-        VkDeviceSize staging_bytes = 0;
-        uint64_t offset = 0;
-        const uint32_t block = d.block_compressed ? 4u : 1u;
-        const bool volume = d.type == VK_IMAGE_TYPE_3D;
-        const uint32_t layers = volume ? 1u : d.layers;
-        if (const TextureLayout* l = d.layout; l && l->mips >= d.mips)
-        {
-            const bool can_detile = after_submission && l->bytes_per_element == d.texel_bytes &&
-                                    std::has_single_bit(d.texel_bytes) && d.texel_bytes <= 16;
-            for (uint32_t m = 0; m < d.mips; ++m)
+            if (items[0].first)
             {
-                const TextureLayout::Mip& lm = l->mip_levels[m];
-                const VkExtent3D extent{std::max(1u, d.width >> m), std::max(1u, d.height >> m),
-                                        volume ? std::max(1u, d.depth >> m) : 1u};
-                const uint32_t w_blocks = (extent.width + block - 1) / block;
-                const uint32_t h_blocks = (extent.height + block - 1) / block;
-                if (lm.swizzle_mode != xg::kSwizzleLinear)
-                {
-                    const SwizzlePattern* sp = lm.swizzle;
-                    // The block holding the far corner bounds every texel of the level.
-                    const uint64_t last = sp ? l->elementOffset(m, w_blocks - 1, h_blocks - 1,
-                                                                 volume ? extent.depth - 1 : layers - 1)
-                                             : 0;
-                    if (can_detile && sp && sp->s_bits == 0 &&
-                        alignUp(last + 1, uint64_t{1} << sp->block_bits) <= l->size)
-                    {
-                        DetileLevel t{};
-                        DetileParams& p = t.params;
-                        const uint32_t bpe_log2 = static_cast<uint32_t>(std::countr_zero(d.texel_bytes));
-                        p.src_slice_bytes = static_cast<uint32_t>(l->array_slice_bytes);
-                        p.dst_row_bytes = static_cast<uint32_t>(alignUp(uint64_t{w_blocks} * d.texel_bytes, 4));
-                        p.dst_depth_bytes = p.dst_row_bytes * h_blocks;
-                        p.dst_slice_bytes = p.dst_depth_bytes * extent.depth;
-                        p.width = w_blocks;
-                        p.height = h_blocks;
-                        p.depth = extent.depth;
-                        p.layers = layers;
-                        p.pitch_blocks = lm.pitch_elements >> sp->x_bits;
-                        p.origin = lm.tail_x | (lm.tail_y << 11) | (lm.tail_z << 22);
-                        p.shape = bpe_log2 | (sp->block_bits << 4) | (sp->x_bits << 9) | (sp->y_bits << 14) |
-                                  (sp->z_bits << 19);
-                        for (uint32_t b = 0; b < SwizzlePattern::kAxisBits; ++b)
-                        {
-                            const uint32_t shift = b % 2 * 16;
-                            p.offsets[b / 2] |= uint32_t{sp->x_offset[b]} << shift;
-                            p.offsets[8 + b / 2] |= uint32_t{sp->y_offset[b]} << shift;
-                            p.offsets[16 + b / 2] |= uint32_t{sp->z_offset[b]} << shift;
-                        }
-                        t.src_offset = l->blockBase(m);
-                        t.dst_offset = staging_bytes;
-                        const uint32_t row_words = bpe_log2 >= 2 ? w_blocks : (p.dst_row_bytes / 4);
-                        t.groups[0] = (row_words + kDetileGroup - 1) / kDetileGroup;
-                        t.groups[1] = (h_blocks + kDetileGroup - 1) / kDetileGroup;
-                        t.groups[2] = extent.depth * layers;
-                        t.copy.bufferRowLength = p.dst_row_bytes / d.texel_bytes * block;
-                        t.copy.bufferImageHeight = h_blocks * block;
-                        t.copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, layers};
-                        t.copy.imageExtent = extent;
-                        staging_bytes = alignUp(staging_bytes + uint64_t{p.dst_slice_bytes} * layers, 16);
-                        detiled.push_back(t);
-                        continue;
-                    }
-                    undetiled_levels_.fetch_add(1, std::memory_order_relaxed);
-                    static std::atomic<bool> logged{false};
-                    if (!logged.exchange(true))
-                    {
-                        AME_LOG_WARN("d3d12_xs",
-                                     "image at 0x%llX mip %u: swizzle mode %u is not detiled (%s); uploading rows",
-                                     static_cast<unsigned long long>(d.va), m, lm.swizzle_mode,
-                                     !sp ? "no pattern from xg_xs" : "no staging context or unsupported element");
-                    }
-                }
-                // Rows at the console's mip offsets, pitches and array slice stride (exact for LINEAR levels).
-                VkBufferImageCopy c{};
-                c.bufferRowLength = lm.pitch_elements * block;
-                c.bufferImageHeight = lm.pitch_bytes ? static_cast<uint32_t>(lm.slice_2d_bytes / lm.pitch_bytes) * block : 0;
-                c.imageExtent = extent;
-                if (c.bufferRowLength < c.imageExtent.width || c.bufferImageHeight < c.imageExtent.height)
-                {
-                    continue; // a mip-tail entry whose rows do not describe its own extent
-                }
-                const uint64_t span = ((c.imageExtent.depth - 1) * (c.bufferImageHeight / block) + h_blocks - 1) *
-                                          lm.pitch_bytes +
-                                      uint64_t{w_blocks} * d.texel_bytes;
-                for (uint32_t layer = 0; layer < layers; ++layer)
-                {
-                    c.bufferOffset = lm.offset + layer * l->array_slice_bytes;
-                    if (c.bufferOffset % d.texel_bytes != 0 || c.bufferOffset + span > l->size)
-                    {
-                        continue;
-                    }
-                    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, layer, 1};
-                    regions.push_back(c);
-                }
+                unique_items.push_back(items[0]);
             }
-            offset = l->size;
         }
         else
         {
-            // No layout: linear rows per mip, packed one after another.
-            for (uint32_t m = 0; m < d.mips; ++m)
+            std::map<VkGuestImage*, size_t> index_by_img;
+            for (const auto& [img, load] : items)
             {
-                const uint32_t w = std::max(1u, d.width >> m);
-                const uint32_t h = std::max(1u, d.height >> m);
-                const uint32_t z = volume ? std::max(1u, d.depth >> m) : 1u;
-                const uint64_t row = uint64_t((w + block - 1) / block) * d.texel_bytes;
-                const uint64_t bytes = row * ((h + block - 1) / block) * z * layers;
-                VkBufferImageCopy c{};
-                c.bufferOffset = offset;
-                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, layers};
-                c.imageExtent = {w, h, z};
-                regions.push_back(c);
-                offset += bytes;
+                if (!img)
+                {
+                    continue;
+                }
+                auto [it, inserted] = index_by_img.emplace(img, unique_items.size());
+                if (inserted)
+                {
+                    unique_items.emplace_back(img, load);
+                }
+                else if (load)
+                {
+                    unique_items[it->second].second = true;
+                }
             }
         }
-        logUpload(d, detiled.size(), regions.size());
-        auto range = vk_.resolve(d.va, offset);
-        if (!range)
+        if (unique_items.empty())
         {
             return;
         }
-        img.upload_bytes = offset;
-        trackGuestWrites(img, !range->gpu_use_writes_pages);
-        if (!regions.empty())
+
+        // Phase 1: Batch all one-time UNDEFINED -> GENERAL image transitions into a single pipeline barrier.
+        std::vector<VkImageMemoryBarrier2> layout_barriers;
+        for (const auto& [img, load] : unique_items)
         {
-            for (auto& c : regions)
+            if (!img->layout_ready)
             {
-                c.bufferOffset += range->offset;
+                VkImageMemoryBarrier2 b{};
+                b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+                b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = img->image;
+                b.subresourceRange = {img->aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+                layout_barriers.push_back(b);
+                img->layout_ready = true;
+                if (img->aspects != VK_IMAGE_ASPECT_COLOR_BIT)
+                {
+                    // Depth buffers are never filled from guest memory (HTILE-compressed on the console).
+                    img->loaded = true;
+                }
             }
-            vkCmdCopyBufferToImage(cb, range->buffer, img.image, VK_IMAGE_LAYOUT_GENERAL,
-                                   static_cast<uint32_t>(regions.size()), regions.data());
         }
-        if (detiled.empty())
+        if (!layout_barriers.empty())
+        {
+            VkDependencyInfo di{};
+            di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            di.imageMemoryBarrierCount = static_cast<uint32_t>(layout_barriers.size());
+            di.pImageMemoryBarriers = layout_barriers.data();
+            vkCmdPipelineBarrier2(cb, &di);
+        }
+
+        // Phase 2: Collect linear copies and detile tasks across all images needing upload.
+        struct DetileTask
+        {
+            VkImage image{VK_NULL_HANDLE};
+            DetileParams params{};
+            uint32_t groups[3]{};
+            VkBufferImageCopy copy{};
+            VkDeviceSize dst_bytes{0};
+        };
+        std::vector<DetileTask> detile_tasks;
+        VkDeviceSize total_detile_bytes = 0;
+        VkDeviceSize max_single_task_bytes = 0;
+
+        for (const auto& [img, load] : unique_items)
+        {
+            if (load)
+            {
+                checkGuestWrites(*img);
+            }
+            if (!load || img->loaded)
+            {
+                continue;
+            }
+            img->loaded = true;
+            const VkImageDesc& d = img->desc;
+            if (d.samples != VK_SAMPLE_COUNT_1_BIT || isDepth(d.format))
+            {
+                continue; // MSAA and depth/stencil targets are GPU-written, not uploaded from tiled guest memory
+            }
+
+            const uint32_t block = d.block_compressed ? 4u : 1u;
+            const bool volume = d.type == VK_IMAGE_TYPE_3D;
+            const uint32_t layers = volume ? 1u : d.layers;
+            const TextureLayout* l = (d.layout && d.layout->mips >= d.mips) ? d.layout : nullptr;
+
+            // Compute total guest footprint so unmapped/partial mapping queries and mappingChanged() cover every mip.
+            uint64_t total_guest_bytes = 0;
+            if (l)
+            {
+                total_guest_bytes = l->size;
+            }
+            else
+            {
+                for (uint32_t m = 0; m < d.mips; ++m)
+                {
+                    const uint32_t w = std::max(1u, d.width >> m);
+                    const uint32_t h = std::max(1u, d.height >> m);
+                    const uint32_t z = volume ? std::max(1u, d.depth >> m) : 1u;
+                    const uint64_t row = uint64_t((w + block - 1) / block) * d.texel_bytes;
+                    total_guest_bytes += row * ((h + block - 1) / block) * z * layers;
+                }
+            }
+            if (total_guest_bytes == 0)
+            {
+                continue;
+            }
+            img->guest_span = std::max(img->guest_span, total_guest_bytes);
+            max_guest_span_ = std::max(max_guest_span_, img->guest_span);
+
+            const RangeMapping map_state =
+                mapping_query_ ? mapping_query_(d.va, total_guest_bytes) : RangeMapping::full;
+            if (map_state == RangeMapping::unmapped)
+            {
+                // Unmapped virtual texture: skip resolving/uploading until pages are mapped (mappingChanged reloads).
+                if (img->watch)
+                {
+                    platform::WriteTracker::instance().unwatch(img->watch);
+                    img->watch = 0;
+                }
+                img->upload_bytes = 0;
+                img->partial_upload = true;
+                continue;
+            }
+
+            std::vector<VkBufferImageCopy> full_regions; // straight from guest memory when map_state == full
+            struct PlannedDetile
+            {
+                DetileTask task{};
+                uint64_t src_offset{0}; // from resource base (full path) or already resolved in task.params.src
+                uint64_t src_end{0};
+            };
+            std::vector<PlannedDetile> img_detiled;
+            std::vector<platform::WriteRange> partial_watch_ranges;
+            bool partial_any_gpu_writes = false;
+            size_t partial_row_copies = 0;
+
+            auto build_detile_task = [&](uint32_t m, const TextureLayout::Mip& lm, const SwizzlePattern& sp,
+                                         const VkExtent3D& extent, uint32_t w_blocks, uint32_t h_blocks,
+                                         uint64_t last) -> PlannedDetile {
+                PlannedDetile pd{};
+                pd.task.image = img->image;
+                DetileParams& p = pd.task.params;
+                const uint32_t bpe_log2 = static_cast<uint32_t>(std::countr_zero(d.texel_bytes));
+                p.src_slice_bytes = static_cast<uint32_t>(l->array_slice_bytes);
+                p.dst_row_bytes = static_cast<uint32_t>(alignUp(uint64_t{w_blocks} * d.texel_bytes, 4));
+                p.dst_depth_bytes = p.dst_row_bytes * h_blocks;
+                p.dst_slice_bytes = p.dst_depth_bytes * extent.depth;
+                p.width = w_blocks;
+                p.height = h_blocks;
+                p.depth = extent.depth;
+                p.layers = layers;
+                p.pitch_blocks = lm.pitch_elements >> sp.x_bits;
+                p.origin = lm.tail_x | (lm.tail_y << 11) | (lm.tail_z << 22);
+                p.shape = bpe_log2 | (sp.block_bits << 4) | (sp.x_bits << 9) | (sp.y_bits << 14) | (sp.z_bits << 19);
+                for (uint32_t b = 0; b < SwizzlePattern::kAxisBits; ++b)
+                {
+                    const uint32_t shift = b % 2 * 16;
+                    p.offsets[b / 2] |= uint32_t{sp.x_offset[b]} << shift;
+                    p.offsets[8 + b / 2] |= uint32_t{sp.y_offset[b]} << shift;
+                    p.offsets[16 + b / 2] |= uint32_t{sp.z_offset[b]} << shift;
+                }
+                pd.src_offset = l->blockBase(m);
+                pd.src_end = alignUp(last + 1, uint64_t{1} << sp.block_bits);
+                const uint32_t row_words = bpe_log2 >= 2 ? w_blocks : (p.dst_row_bytes / 4);
+                pd.task.groups[0] = (row_words + kDetileGroup - 1) / kDetileGroup;
+                pd.task.groups[1] = (h_blocks + kDetileGroup - 1) / kDetileGroup;
+                pd.task.groups[2] = extent.depth * layers;
+                pd.task.copy.bufferRowLength = p.dst_row_bytes / d.texel_bytes * block;
+                pd.task.copy.bufferImageHeight = h_blocks * block;
+                pd.task.copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, layers};
+                pd.task.copy.imageExtent = extent;
+                pd.task.dst_bytes = uint64_t{p.dst_slice_bytes} * layers;
+                return pd;
+            };
+
+            if (l)
+            {
+                const bool can_detile = after_submission && l->bytes_per_element == d.texel_bytes &&
+                                        std::has_single_bit(d.texel_bytes) && d.texel_bytes <= 16;
+                for (uint32_t m = 0; m < d.mips; ++m)
+                {
+                    const TextureLayout::Mip& lm = l->mip_levels[m];
+                    const VkExtent3D extent{std::max(1u, d.width >> m), std::max(1u, d.height >> m),
+                                            volume ? std::max(1u, d.depth >> m) : 1u};
+                    const uint32_t w_blocks = (extent.width + block - 1) / block;
+                    const uint32_t h_blocks = (extent.height + block - 1) / block;
+                    if (lm.swizzle_mode != xg::kSwizzleLinear)
+                    {
+                        const SwizzlePattern* sp = lm.swizzle;
+                        // The block holding the far corner bounds every texel of the level.
+                        const uint64_t last = sp ? l->elementOffset(m, w_blocks - 1, h_blocks - 1,
+                                                                     volume ? extent.depth - 1 : layers - 1)
+                                                 : 0;
+                        if (can_detile && sp && sp->s_bits == 0 &&
+                            alignUp(last + 1, uint64_t{1} << sp->block_bits) <= l->size)
+                        {
+                            PlannedDetile pd = build_detile_task(m, lm, *sp, extent, w_blocks, h_blocks, last);
+                            if (map_state == RangeMapping::partial)
+                            {
+                                const uint64_t mip_va = d.va + pd.src_offset;
+                                const uint64_t mip_bytes = pd.src_end - pd.src_offset;
+                                if (mip_bytes == 0 ||
+                                    mapping_query_(mip_va, mip_bytes) != RangeMapping::full)
+                                {
+                                    continue; // unmapped mip of a streamed virtual texture
+                                }
+                                auto mr = vk_.resolve(mip_va, mip_bytes);
+                                if (!mr)
+                                {
+                                    continue;
+                                }
+                                pd.task.params.src = mr->address;
+                                partial_any_gpu_writes = partial_any_gpu_writes || mr->gpu_use_writes_pages;
+                                partial_watch_ranges.push_back({mip_va, mip_bytes});
+                            }
+                            img_detiled.push_back(pd);
+                            continue;
+                        }
+                        undetiled_levels_.fetch_add(1, std::memory_order_relaxed);
+                        static std::atomic<bool> logged{false};
+                        if (!logged.exchange(true))
+                        {
+                            AME_LOG_WARN("d3d12_xs",
+                                         "image at 0x%llX mip %u: swizzle mode %u is not detiled (%s, bpe=%u/%u, "
+                                         "DXGI %u vk %d); uploading rows",
+                                         static_cast<unsigned long long>(d.va), m, lm.swizzle_mode,
+                                         !sp ? "no pattern from xg_xs" : "no staging context or unsupported element",
+                                         l->bytes_per_element, d.texel_bytes, d.resource_format,
+                                         static_cast<int>(d.format));
+                        }
+                    }
+                    // Rows at the console's mip offsets, pitches and array slice stride (exact for LINEAR levels).
+                    VkBufferImageCopy c{};
+                    c.bufferRowLength = lm.pitch_elements * block;
+                    c.bufferImageHeight =
+                        lm.pitch_bytes ? static_cast<uint32_t>(lm.slice_2d_bytes / lm.pitch_bytes) * block : 0;
+                    c.imageExtent = extent;
+                    if (c.bufferRowLength < c.imageExtent.width || c.bufferImageHeight < c.imageExtent.height)
+                    {
+                        continue; // a mip-tail entry whose rows do not describe its own extent
+                    }
+                    const uint64_t span = ((c.imageExtent.depth - 1) * (c.bufferImageHeight / block) + h_blocks - 1) *
+                                              lm.pitch_bytes +
+                                          uint64_t{w_blocks} * d.texel_bytes;
+                    for (uint32_t layer = 0; layer < layers; ++layer)
+                    {
+                        c.bufferOffset = lm.offset + layer * l->array_slice_bytes;
+                        if (c.bufferOffset % d.texel_bytes != 0 || c.bufferOffset + span > l->size)
+                        {
+                            continue;
+                        }
+                        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, layer, 1};
+                        if (map_state == RangeMapping::partial)
+                        {
+                            const uint64_t slice_va = d.va + c.bufferOffset;
+                            if (mapping_query_(slice_va, span) != RangeMapping::full)
+                            {
+                                continue;
+                            }
+                            if (auto mr = vk_.resolve(slice_va, span))
+                            {
+                                VkBufferImageCopy mc = c;
+                                mc.bufferOffset = mr->offset;
+                                vkCmdCopyBufferToImage(cb, mr->buffer, img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &mc);
+                                ++partial_row_copies;
+                                partial_any_gpu_writes = partial_any_gpu_writes || mr->gpu_use_writes_pages;
+                                partial_watch_ranges.push_back({slice_va, span});
+                            }
+                        }
+                        else
+                        {
+                            full_regions.push_back(c);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                // No layout: linear rows per mip, packed one after another.
+                uint64_t offset = 0;
+                for (uint32_t m = 0; m < d.mips; ++m)
+                {
+                    const uint32_t w = std::max(1u, d.width >> m);
+                    const uint32_t h = std::max(1u, d.height >> m);
+                    const uint32_t z = volume ? std::max(1u, d.depth >> m) : 1u;
+                    const uint64_t row = uint64_t((w + block - 1) / block) * d.texel_bytes;
+                    const uint64_t bytes = row * ((h + block - 1) / block) * z * layers;
+                    VkBufferImageCopy c{};
+                    c.bufferOffset = offset;
+                    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, layers};
+                    c.imageExtent = {w, h, z};
+                    if (map_state == RangeMapping::partial)
+                    {
+                        const uint64_t mip_va = d.va + offset;
+                        if (bytes > 0 && mapping_query_(mip_va, bytes) == RangeMapping::full)
+                        {
+                            if (auto mr = vk_.resolve(mip_va, bytes))
+                            {
+                                c.bufferOffset = mr->offset;
+                                vkCmdCopyBufferToImage(cb, mr->buffer, img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+                                ++partial_row_copies;
+                                partial_any_gpu_writes = partial_any_gpu_writes || mr->gpu_use_writes_pages;
+                                partial_watch_ranges.push_back({mip_va, bytes});
+                            }
+                        }
+                    }
+                    else
+                    {
+                        full_regions.push_back(c);
+                    }
+                    offset += bytes;
+                }
+            }
+
+            if (map_state == RangeMapping::partial)
+            {
+                logUpload(d, img_detiled.size(), partial_row_copies);
+                trackPartialGuestWrites(*img, partial_watch_ranges, !partial_any_gpu_writes);
+                for (const PlannedDetile& pd : img_detiled)
+                {
+                    const VkDeviceSize need = alignUp(pd.task.dst_bytes, 16);
+                    total_detile_bytes += need;
+                    max_single_task_bytes = std::max(max_single_task_bytes, need);
+                    detile_tasks.push_back(pd.task);
+                }
+            }
+            else
+            {
+                logUpload(d, img_detiled.size(), full_regions.size());
+                auto range = vk_.resolve(d.va, total_guest_bytes);
+                if (!range)
+                {
+                    continue;
+                }
+                img->upload_bytes = total_guest_bytes;
+                trackGuestWrites(*img, !range->gpu_use_writes_pages);
+                if (!full_regions.empty())
+                {
+                    for (auto& c : full_regions)
+                    {
+                        c.bufferOffset += range->offset;
+                    }
+                    vkCmdCopyBufferToImage(cb, range->buffer, img->image, VK_IMAGE_LAYOUT_GENERAL,
+                                           static_cast<uint32_t>(full_regions.size()), full_regions.data());
+                }
+                for (PlannedDetile& pd : img_detiled)
+                {
+                    pd.task.params.src = range->address + pd.src_offset;
+                    const VkDeviceSize need = alignUp(pd.task.dst_bytes, 16);
+                    total_detile_bytes += need;
+                    max_single_task_bytes = std::max(max_single_task_bytes, need);
+                    detile_tasks.push_back(pd.task);
+                }
+            }
+        }
+
+        // Phase 3: Detile all queued tiled mips through a single bounded reusable scratch buffer in waves.
+        if (detile_tasks.empty())
         {
             return;
         }
-        std::optional<StagingBuffer> staging = detileReady() ? acquireStaging(staging_bytes) : std::nullopt;
+        const VkDeviceSize scratch_target =
+            std::min(total_detile_bytes, std::max(kBatchScratchTarget, max_single_task_bytes));
+        std::optional<StagingBuffer> staging = detileReady() ? acquireStaging(scratch_target) : std::nullopt;
         if (!staging)
         {
-            undetiled_levels_.fetch_add(detiled.size(), std::memory_order_relaxed);
+            undetiled_levels_.fetch_add(detile_tasks.size(), std::memory_order_relaxed);
             return;
         }
         const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
         vk_.vkCmdBindShadersEXT(cb, 1, &stage, &detile_shader_);
-        std::vector<VkBufferImageCopy> copies;
-        for (DetileLevel& t : detiled)
+
+        struct QueuedCopy
         {
-            t.params.src = range->address + t.src_offset;
-            t.params.dst = staging->address + t.dst_offset;
+            VkImage image{VK_NULL_HANDLE};
+            VkBufferImageCopy copy{};
+        };
+        std::vector<QueuedCopy> wave_copies;
+        std::vector<VkBufferImageCopy> merged_copies;
+        VkDeviceSize cursor = 0;
+
+        auto flush_wave = [&](bool more_waves) {
+            if (wave_copies.empty())
+            {
+                return;
+            }
+            VkMemoryBarrier2 mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            VkDependencyInfo di{};
+            di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            di.memoryBarrierCount = 1;
+            di.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cb, &di);
+
+            size_t i = 0;
+            while (i < wave_copies.size())
+            {
+                const VkImage target = wave_copies[i].image;
+                merged_copies.clear();
+                while (i < wave_copies.size() && wave_copies[i].image == target)
+                {
+                    merged_copies.push_back(wave_copies[i].copy);
+                    ++i;
+                }
+                vkCmdCopyBufferToImage(cb, staging->buffer, target, VK_IMAGE_LAYOUT_GENERAL,
+                                       static_cast<uint32_t>(merged_copies.size()), merged_copies.data());
+            }
+            wave_copies.clear();
+            cursor = 0;
+
+            if (more_waves)
+            {
+                VkMemoryBarrier2 reuse{};
+                reuse.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                reuse.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                reuse.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                reuse.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                reuse.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                VkDependencyInfo rdi{};
+                rdi.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                rdi.memoryBarrierCount = 1;
+                rdi.pMemoryBarriers = &reuse;
+                vkCmdPipelineBarrier2(cb, &rdi);
+            }
+        };
+
+        for (DetileTask& t : detile_tasks)
+        {
+            const VkDeviceSize need = alignUp(t.dst_bytes, 16);
+            if (cursor > 0 && cursor + need > staging->size)
+            {
+                flush_wave(true);
+            }
+            t.params.dst = staging->address + cursor;
             vkCmdPushConstants(cb, detile_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DetileParams), &t.params);
             vkCmdDispatch(cb, t.groups[0], t.groups[1], t.groups[2]);
-            t.copy.bufferOffset = t.dst_offset;
-            copies.push_back(t.copy);
+            t.copy.bufferOffset = cursor;
+            wave_copies.push_back({t.image, t.copy});
+            cursor += need;
         }
-        VkMemoryBarrier2 mb{};
-        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-        mb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-        mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-        VkDependencyInfo di{};
-        di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        di.memoryBarrierCount = 1;
-        di.pMemoryBarriers = &mb;
-        vkCmdPipelineBarrier2(cb, &di);
-        vkCmdCopyBufferToImage(cb, staging->buffer, img.image, VK_IMAGE_LAYOUT_GENERAL,
-                               static_cast<uint32_t>(copies.size()), copies.data());
-        detiled_levels_.fetch_add(detiled.size(), std::memory_order_relaxed);
+        flush_wave(false);
+
+        detiled_levels_.fetch_add(detile_tasks.size(), std::memory_order_relaxed);
         after_submission->push_back([this, s = *staging] { releaseStaging(s); });
     }
 
     void VkImageCache::forget(uint64_t va, uint64_t size)
     {
-        Retired r{};
-        for (auto it = images_.lower_bound(va); it != images_.end() && it->first < va + size;)
+        if (size == 0)
         {
-            r.images.push_back(std::move(it->second));
-            it = images_.erase(it);
+            return;
+        }
+        const uint64_t end = va > UINT64_MAX - size ? UINT64_MAX : va + size;
+        const uint64_t from = va > max_guest_span_ ? va - max_guest_span_ : 0;
+        Retired r{};
+        for (auto it = images_.lower_bound(from); it != images_.end() && it->first < end;)
+        {
+            const VkGuestImage& img = *it->second;
+            // Use the guest footprint, not Vulkan's rounded-up allocation size `memory_bytes` (P2).
+            const uint64_t span = std::max<uint64_t>({img.upload_bytes, img.guest_span, 1u});
+            const uint64_t img_end = img.desc.va > UINT64_MAX - span ? UINT64_MAX : img.desc.va + span;
+            if (img_end > va)
+            {
+                r.images.push_back(std::move(it->second));
+                it = images_.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
         }
         if (!r.images.empty())
         {
+            generation_.fetch_add(1, std::memory_order_relaxed);
             r.marks = vk_.queueMarks();
             retired_.push_back(std::move(r));
         }
     }
 
-    VkSampler VkImageCache::sampler(const std::array<uint32_t, 4>& key, const VkSamplerCreateInfo& info)
+    VkSampler VkImageCache::sampler(const std::array<uint32_t, 8>& key, const VkSamplerCreateInfo& info)
     {
         if (auto it = samplers_.find(key); it != samplers_.end())
         {
             return it->second;
         }
+        VkSamplerCreateInfo ci = info;
+        ci.maxLod = std::max(ci.maxLod, ci.minLod);
+        ci.mipLodBias = std::clamp(ci.mipLodBias, -max_sampler_lod_bias_, max_sampler_lod_bias_);
+        if (ci.anisotropyEnable)
+        {
+            ci.maxAnisotropy = std::clamp(ci.maxAnisotropy, 1.0f, max_sampler_anisotropy_);
+        }
         VkSampler s = VK_NULL_HANDLE;
-        if (vkCreateSampler(vk_.device(), &info, nullptr, &s) != VK_SUCCESS)
+        if (vkCreateSampler(vk_.device(), &ci, nullptr, &s) != VK_SUCCESS)
         {
             return VK_NULL_HANDLE;
         }

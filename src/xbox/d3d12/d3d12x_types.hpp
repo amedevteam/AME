@@ -1096,6 +1096,7 @@ namespace ame::xbox::d3d12
         kSrvDimensionTexture3D = 8,
         kSrvDimensionTextureCube = 9,
         kSrvDimensionTextureCubeArray = 10,
+        kSrvDimensionRaytracingAccelerationStructure = 11,
     };
 
     enum : uint32_t // D3D12_UAV_DIMENSION
@@ -1166,6 +1167,8 @@ namespace ame::xbox::d3d12
         kQueryTypeTimestamp = 2,
         kQueryTypePipelineStatistics = 3,
     };
+
+    constexpr uint32_t kCommandListResetFlagMinimalState = 0x1; // D3D12XBOX_COMMAND_LIST_RESET_FLAG_MINIMAL_STATE
 
     enum : uint32_t // D3D12_INDIRECT_ARGUMENT_TYPE
     {

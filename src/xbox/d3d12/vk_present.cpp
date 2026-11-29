@@ -835,7 +835,12 @@ namespace ame::xbox::d3d12
                 vkCreateSemaphore(disp_.device, &sci, nullptr, &s.acquired);
             }
         }
-        return !disp_.owned || createRelay();
+        if (disp_.owned && !createRelay())
+        {
+            stale_ = true;
+            return false;
+        }
+        return true;
     }
 
     void VkPresenter::destroySwapchain(VkSwapchainKHR swapchain)
@@ -1388,6 +1393,11 @@ namespace ame::xbox::d3d12
         {
             return false;
         }
+        if (disp_.owned && relay_.composed.image == VK_NULL_HANDLE)
+        {
+            stale_ = true;
+            return false;
+        }
 
         const uint32_t slot_index = next_slot_;
         FrameSlot& slot = slots_[slot_index];
@@ -1522,6 +1532,11 @@ namespace ame::xbox::d3d12
                 const std::pair<VkSemaphore, uint64_t> signal{rendered_[index], 0};
                 slot.used_by = vk_.submit(q, std::span(&cb, 1), waits, std::span(&signal, 1),
                                           [&vk, &q, cb] { vk.freeCommands(q, cb); });
+                if (slot.used_by == 0)
+                {
+                    stale_ = true;
+                    return false;
+                }
                 VkPresentInfoKHR pi{};
                 pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
                 pi.waitSemaphoreCount = 1;
@@ -1553,6 +1568,11 @@ namespace ame::xbox::d3d12
             vkEndCommandBuffer(cb);
             composed = vk_.submit(q, std::span(&cb, 1), std::span(&after_done, 1), {},
                                   [&vk, &q, cb] { vk.freeCommands(q, cb); });
+            if (composed == 0)
+            {
+                stale_ = true;
+                return false;
+            }
         }
         // Two devices share no semaphores here, so the hand-off is a CPU wait.
         if (!vk_.waitValue(q, composed, kSecondNs))

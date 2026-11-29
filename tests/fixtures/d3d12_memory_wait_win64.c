@@ -26,7 +26,7 @@ typedef struct
     uint32_t dev_create_queue, dev_create_allocator, dev_create_list_x, dev_create_committed, dev_create_fence;
     uint32_t res_map, res_gpu_va;
     uint32_t list_close, list_copy_buffer, list_write32_bop, list_write64_bop, list_wait32, list_wait64;
-    uint32_t queue_execute, queue_signal;
+    uint32_t queue_execute, queue_signal, queue_wait;
     uint32_t fence_set_event, fence_get_completed;
     uint32_t failed_check; // out: which check failed
 } fixture_context;
@@ -265,8 +265,85 @@ uint64_t main_entry(const fixture_context* ctx, uint64_t unused1, uint64_t unuse
     CHECK(19, ((set_event_fn)FN(consumer_fence, ctx->fence_set_event))(consumer_fence, 3, 0) >= 0);
     CHECK(20, all(out.cpu, 0x50000000u));
 
-    void* objects[] = {c1, c2, c3, p1, p2, src.res, mid.res, flag.res, early.res, out.res, producer_fence,
-                       consumer_fence, producer_alloc, consumer_alloc, producer, consumer, dev};
+    // 4. Co-tenant Compute queues (5 total -> shares VkQueue on RADV's 4-queue compute family):
+    //    (a) CPU-gate park + Fence::Release while parked (W1 + W5): consumer parks on flag+48 >= 99 (CPU-written);
+    //        co-tenant queue #5 runs a copy + fence signal AND a temporary fence is Released while consumer is still
+    //        parked (completed < 4), then CPU writes 99 and consumer completes.
+    //    (b) Wait-before-Signal across co-tenants (R1): consumer calls Queue::Wait(cotenant_fence, 77) BEFORE
+    //        co-tenant queue #5 calls Queue::Signal(cotenant_fence, 77); must complete without deadlock.
+    //    (c) R6 per-piece CPU-fallback BOP completion: unimported stack word written before a mid-list wait is
+    //        visible before the wait resolves.
+    void* extra_q[4] = {0, 0, 0, 0};
+    for (int qi = 0; qi < 4; ++qi)
+    {
+        CHECK(21, ((create3_fn)FN(dev, ctx->dev_create_queue))(dev, &compute_desc, &ctx->iid_queue, &extra_q[qi]) >= 0);
+    }
+    void* cotenant = extra_q[3]; // 5th compute queue (co-tenant with `consumer` on RADV)
+    void* cotenant_alloc = 0;
+    void* cotenant_fence = 0;
+    void* temp_fence = 0;
+    CHECK(22, ((create_alloc_fn)FN(dev, ctx->dev_create_allocator))(dev, LIST_COMPUTE, &ctx->iid_allocator,
+                                                                    &cotenant_alloc) >= 0 &&
+                  ((create_fence_fn)FN(dev, ctx->dev_create_fence))(dev, 0, 0, &ctx->iid_fence, &cotenant_fence) >= 0 &&
+                  ((create_fence_fn)FN(dev, ctx->dev_create_fence))(dev, 0, 0, &ctx->iid_fence, &temp_fence) >= 0);
+
+    memset((void*)out.cpu, 0, BYTES);
+    memset((void*)early.cpu, 0, BYTES);
+    void* c4 = new_list(ctx, dev, LIST_COMPUTE, consumer_alloc);
+    void* co1 = new_list(ctx, dev, LIST_COMPUTE, cotenant_alloc);
+    CHECK(23, c4 != 0 && co1 != 0);
+    ((wait64_fn)FN(c4, ctx->list_wait64))(c4, flag.va + 48, CMP_GREATER_EQUAL, 99, 0);
+    ((copy_fn)FN(c4, ctx->list_copy_buffer))(c4, out.res, 0, src.res, 0, BYTES);
+    CHECK(24, submit(ctx, consumer, c4, consumer_fence, 4));
+    // Release temp_fence while `consumer` is parked (W5: must not deadlock on vkDeviceWaitIdle).
+    ((release_fn)FN(temp_fence, ctx->unknown_release))(temp_fence);
+    // Co-tenant queue runs freely while `consumer` is still parked (W1).
+    ((copy_fn)FN(co1, ctx->list_copy_buffer))(co1, early.res, 0, src.res, 0, BYTES);
+    CHECK(25, submit(ctx, cotenant, co1, cotenant_fence, 1));
+    CHECK(26, ((set_event_fn)FN(cotenant_fence, ctx->fence_set_event))(cotenant_fence, 1, 0) >= 0);
+    CHECK(27, all(early.cpu, 0x50000000u) && ((completed_fn)FN(consumer_fence, ctx->fence_get_completed))(consumer_fence) < 4);
+    // Open the CPU gate (plain CPU store, just like GTA 6's sub_14044B6B0).
+    *(volatile uint64_t*)(flag.cpu + 12) = 99ull;
+    CHECK(28, ((set_event_fn)FN(consumer_fence, ctx->fence_set_event))(consumer_fence, 4, 0) >= 0);
+    CHECK(29, all(out.cpu, 0x50000000u));
+
+    // (b) Wait-before-Signal on shared VkQueue (R1): consumer waits for cotenant_fence >= 77 BEFORE cotenant signals 77.
+    fill(mid.cpu, 0xDEAD0000u);
+    memset((void*)out.cpu, 0, BYTES);
+    void* c5 = new_list(ctx, dev, LIST_COMPUTE, consumer_alloc);
+    void* co2 = new_list(ctx, dev, LIST_COMPUTE, cotenant_alloc);
+    CHECK(30, c5 != 0 && co2 != 0);
+    ((copy_fn)FN(c5, ctx->list_copy_buffer))(c5, out.res, 0, mid.res, 0, BYTES);
+    ((void_hr_fn)FN(c5, ctx->list_close))(c5);
+    CHECK(32, ((signal_fn)FN(consumer, ctx->queue_wait))(consumer, cotenant_fence, 77) >= 0);
+    ((execute_fn)FN(consumer, ctx->queue_execute))(consumer, 1, &c5);
+    CHECK(33, ((signal_fn)FN(consumer, ctx->queue_signal))(consumer, consumer_fence, 5) >= 0);
+    delay();
+    CHECK(34, out.cpu[0] == 0 && ((completed_fn)FN(consumer_fence, ctx->fence_get_completed))(consumer_fence) < 5);
+    ((copy_fn)FN(co2, ctx->list_copy_buffer))(co2, mid.res, 0, src.res, 0, BYTES);
+    CHECK(35, submit(ctx, cotenant, co2, cotenant_fence, 77));
+    CHECK(36, ((set_event_fn)FN(consumer_fence, ctx->fence_set_event))(consumer_fence, 5, 0) >= 0);
+    CHECK(37, all(out.cpu, 0x50000000u));
+
+    // (c) R6 per-piece CPU-fallback BOP completion: stack words (unimported on RADV dma-buf) ping-pong mid-list
+    // without needing the timeout.
+    __attribute__((aligned(16))) volatile uint64_t stack_sync[2] = {0, 0};
+    void* r6a = new_list(ctx, dev, LIST_DIRECT, producer_alloc);
+    void* r6b = new_list(ctx, dev, LIST_COMPUTE, consumer_alloc);
+    CHECK(38, r6a != 0 && r6b != 0);
+    ((write64_fn)FN(r6a, ctx->list_write64_bop))(r6a, (uint64_t)&stack_sync[0], 11, 0, 0);
+    ((wait64_fn)FN(r6a, ctx->list_wait64))(r6a, (uint64_t)&stack_sync[1], CMP_GREATER_EQUAL, 22, 0);
+    ((wait64_fn)FN(r6b, ctx->list_wait64))(r6b, (uint64_t)&stack_sync[0], CMP_GREATER_EQUAL, 11, 0);
+    ((write64_fn)FN(r6b, ctx->list_write64_bop))(r6b, (uint64_t)&stack_sync[1], 22, 0, 0);
+    CHECK(39, submit(ctx, consumer, r6b, consumer_fence, 6) && submit(ctx, producer, r6a, producer_fence, 3));
+    CHECK(40, ((set_event_fn)FN(producer_fence, ctx->fence_set_event))(producer_fence, 3, 0) >= 0 &&
+                  ((set_event_fn)FN(consumer_fence, ctx->fence_set_event))(consumer_fence, 6, 0) >= 0);
+    CHECK(41, stack_sync[0] == 11ull && stack_sync[1] == 22ull);
+
+    void* objects[] = {c1,   c2,      c3,   c4,   c5,   r6a,  r6b,  co1,  co2,  p1,   p2,   src.res,
+                       mid.res, flag.res, early.res, out.res, cotenant_fence, cotenant_alloc,
+                       extra_q[0], extra_q[1], extra_q[2], extra_q[3],
+                       producer_fence, consumer_fence, producer_alloc, consumer_alloc, producer, consumer, dev};
     for (size_t i = 0; i < sizeof(objects) / sizeof(objects[0]); ++i)
     {
         ((release_fn)FN(objects[i], ctx->unknown_release))(objects[i]);

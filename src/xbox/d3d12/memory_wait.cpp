@@ -43,26 +43,30 @@ namespace ame::xbox::d3d12
             return platform::vmRead(w.va, &value, w.bytes == 4 ? 4 : 8);
         }
 
-        struct Hold
-        {
-            VkBackend* vk;
-            VkQueueState* queue;
-            uint64_t value; // of queue->hold
-            MemoryWait wait;
-            uint64_t not_before; // this queue's submission that writes the word (0 = none)
-            Clock::time_point since;
-        };
-
         struct PendingWrite
         {
             VkQueueState* queue;
             uint64_t submission;
+            uint64_t value;
+            uint32_t bytes;
+            bool gpu_write;
+        };
+
+        struct ParkedGate
+        {
+            VkBackend* vk;
+            void* d3d_queue_key;
+            VkQueueState* vk_queue;
+            MemoryWait wait;
+            uint64_t not_before; // same-queue pending submission that writes the word (0 = none)
+            Clock::time_point since;
+            UnparkFn unpark;
         };
 
         class Waiter
         {
           public:
-            uint64_t add(VkBackend& vk, VkQueueState& q, const MemoryWait& w)
+            WaitResolution resolve(VkBackend& vk, VkQueueState& q, const MemoryWait& w)
             {
                 std::lock_guard lock(mutex_);
                 noteWait(q, w);
@@ -71,39 +75,85 @@ namespace ame::xbox::d3d12
                     reported_at_ = now;
                     report();
                 }
-                uint64_t not_before = 0;
-                if (auto it = writes_.find(w.va); it != writes_.end() && it->second.queue == &q)
-                {
-                    uint64_t done = 0;
-                    vkGetSemaphoreCounterValue(vk.device(), q.progress, &done);
-                    not_before = it->second.submission > done ? it->second.submission : 0;
-                }
-                if (!enabled_ || (not_before == 0 && memoryWaitPassesNow(w)))
+                if (!enabled_)
                 {
                     ++passed_;
-                    return 0;
+                    return {WaitResolution::Action::pass};
                 }
+
+                // 1. Stream order on the same queue: if this queue has a pending write to w.va, evaluate against it
+                // rather than stale guest memory.
+                if (auto it = writes_.find(w.va); it != writes_.end())
+                {
+                    pruneCompletedLocked(vk, it->second);
+                    const PendingWrite* latest_same = nullptr;
+                    for (const PendingWrite& pw : it->second)
+                    {
+                        if (pw.queue == &q)
+                        {
+                            latest_same = &pw;
+                        }
+                    }
+                    if (latest_same)
+                    {
+                        if (latest_same->gpu_write && latest_same->bytes >= w.bytes &&
+                            memoryWaitPasses(w.func, latest_same->value, w.reference, w.mask))
+                        {
+                            ++passed_;
+                            return {WaitResolution::Action::pass};
+                        }
+                        return {WaitResolution::Action::park, VK_NULL_HANDLE, 0, latest_same->submission};
+                    }
+                }
+
+                // 2. If guest memory already satisfies the wait, pass immediately (avoids cross-queue ping-pong W2).
+                if (memoryWaitPassesNow(w))
+                {
+                    ++passed_;
+                    return {WaitResolution::Action::pass};
+                }
+
+                // 3. Turn a wait on an already-submitted GPU write from another queue into a pure GPU timeline wait.
+                if (auto gpu = findSatisfyingSubmittedGpuWriteLocked(vk, w))
+                {
+                    ++gpu_waits_;
+                    return {WaitResolution::Action::gpu_wait, gpu->first, gpu->second, 0};
+                }
+
+                // 4. Unknown producer (shader/CPU write, or producer not submitted yet): park this D3D queue on CPU.
+                return {WaitResolution::Action::park};
+            }
+
+            void park(VkBackend& vk, void* d3d_queue_key, VkQueueState& vk_queue, const MemoryWait& w,
+                      uint64_t not_before, UnparkFn unpark)
+            {
+                std::lock_guard lock(mutex_);
                 if (!started_)
                 {
                     std::thread([this] { run(); }).detach();
                     started_ = true;
                 }
-                const uint64_t value = ++q.holds;
-                holds_[&q].push_back({&vk, &q, value, w, not_before, Clock::now()});
+                parked_[d3d_queue_key].push_back({&vk, d3d_queue_key, &vk_queue, w, not_before, Clock::now(),
+                                                  std::move(unpark)});
                 ++held_;
                 cv_.notify_one();
-                return value;
             }
 
-            void noteWrite(VkQueueState& q, uint64_t va, uint64_t value)
+            void noteWrite(VkQueueState& q, uint64_t va, uint64_t value, uint32_t bytes, bool gpu_write)
             {
                 std::lock_guard lock(mutex_);
                 if (writes_.size() >= 4096 && !writes_.contains(va))
                 {
                     writes_.clear();
                 }
+                auto& list = writes_[va];
                 // submit_mutex is held from the translation to the submit, so the write lands in the next submission.
-                writes_[va] = {&q, q.last_submitted.load() + 1};
+                const uint64_t sub = q.last_submitted.load(std::memory_order_relaxed) + 1;
+                list.push_back({&q, sub, value, bytes, gpu_write});
+                while (list.size() > 16)
+                {
+                    list.pop_front();
+                }
                 if (references_.contains(va) && logged_writes_.size() < 32 && logged_writes_.emplace(va, q.index).second)
                 {
                     AME_LOG_INFO("d3d12_xs", "memory wait source: queue %u (family %u) writes %llu to 0x%llX", q.index,
@@ -111,17 +161,91 @@ namespace ame::xbox::d3d12
                 }
             }
 
+            void notify()
+            {
+                std::lock_guard lock(mutex_);
+                if (!parked_.empty())
+                {
+                    cv_.notify_one();
+                }
+            }
+
           private:
+            static void pruneCompletedLocked(VkBackend& vk, std::deque<PendingWrite>& list)
+            {
+                std::erase_if(list, [&](const PendingWrite& pw) {
+                    uint64_t done = 0;
+                    vkGetSemaphoreCounterValue(vk.device(), pw.queue->progress, &done);
+                    return done >= pw.submission;
+                });
+            }
+
+            std::optional<std::pair<VkSemaphore, uint64_t>> findSatisfyingSubmittedGpuWriteLocked(VkBackend& vk,
+                                                                                                  const MemoryWait& w)
+            {
+                auto it = writes_.find(w.va);
+                if (it == writes_.end())
+                {
+                    return std::nullopt;
+                }
+                pruneCompletedLocked(vk, it->second);
+                // Inspect each producer queue from latest submitted write backwards: require the latest submitted
+                // write on that queue to still satisfy `w` (never match a value already overwritten by a later
+                // submission on the same queue), and pick the earliest submission in its contiguous passing suffix.
+                for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit)
+                {
+                    const PendingWrite& latest = *rit;
+                    if (!latest.gpu_write || latest.bytes < w.bytes)
+                    {
+                        continue;
+                    }
+                    const uint64_t submitted = latest.queue->last_submitted.load(std::memory_order_acquire);
+                    if (latest.submission > submitted)
+                    {
+                        continue;
+                    }
+                    // Skip if an even newer submitted write on the same queue already superseded `latest`.
+                    bool superseded = false;
+                    for (auto newer = it->second.rbegin(); newer != rit; ++newer)
+                    {
+                        if (newer->queue == latest.queue && newer->submission <= submitted)
+                        {
+                            superseded = true;
+                            break;
+                        }
+                    }
+                    if (superseded || !memoryWaitPasses(w.func, latest.value, w.reference, w.mask))
+                    {
+                        continue;
+                    }
+                    uint64_t target_sub = latest.submission;
+                    for (auto prev = std::next(rit); prev != it->second.rend(); ++prev)
+                    {
+                        if (prev->queue != latest.queue)
+                        {
+                            continue;
+                        }
+                        if (!prev->gpu_write || prev->bytes < w.bytes ||
+                            !memoryWaitPasses(w.func, prev->value, w.reference, w.mask))
+                        {
+                            break;
+                        }
+                        target_sub = prev->submission;
+                    }
+                    return std::pair<VkSemaphore, uint64_t>{latest.queue->progress, target_sub};
+                }
+                return std::nullopt;
+            }
+
             void noteWait(VkQueueState& q, const MemoryWait& w)
             {
                 ++waits_;
-                // A reference that moves (a frame counter) rather than a constant flag.
                 if (auto [it, fresh] = references_.try_emplace(w.va, w.reference); !fresh && it->second != w.reference)
                 {
                     if (++logged_references_ <= 16)
                     {
-                        AME_LOG_INFO("d3d12_xs", "memory wait: queue %u now waits for [0x%llX] %s %llu (was %llu)", q.index,
-                                     static_cast<unsigned long long>(w.va), funcName(w.func),
+                        AME_LOG_INFO("d3d12_xs", "memory wait: queue %u now waits for [0x%llX] %s %llu (was %llu)",
+                                     q.index, static_cast<unsigned long long>(w.va), funcName(w.func),
                                      static_cast<unsigned long long>(w.reference),
                                      static_cast<unsigned long long>(it->second));
                     }
@@ -140,10 +264,10 @@ namespace ame::xbox::d3d12
                 }
             }
 
-            // Tests the oldest hold of each queue (a queue's values are signalled in order) until none can move.
             void run()
             {
                 const auto timeout = timeoutFromEnv();
+                const auto max_hold = std::max(timeout * 3, std::chrono::milliseconds(6000));
                 auto idle = std::chrono::microseconds(20);
                 uint64_t progress = 0;
                 Clock::time_point progress_at = Clock::now();
@@ -151,9 +275,9 @@ namespace ame::xbox::d3d12
                 std::unique_lock lock(mutex_);
                 for (;;)
                 {
-                    cv_.wait(lock, [&] { return !holds_.empty(); });
+                    cv_.wait(lock, [&] { return !parked_.empty(); });
                     const auto now = Clock::now();
-                    VkBackend* any_vk = holds_.begin()->second.front().vk;
+                    VkBackend* any_vk = parked_.begin()->second.front().vk;
                     if (now - checked_at > std::chrono::milliseconds(10))
                     {
                         checked_at = now;
@@ -163,18 +287,24 @@ namespace ame::xbox::d3d12
                             progress_at = now;
                         }
                     }
-                    std::vector<Hold> released;
-                    for (auto it = holds_.begin(); it != holds_.end();)
+                    struct Ready
+                    {
+                        UnparkFn unpark;
+                        std::optional<std::pair<VkSemaphore, uint64_t>> gpu_wait;
+                    };
+                    std::vector<Ready> released;
+                    for (auto it = parked_.begin(); it != parked_.end();)
                     {
                         auto& fifo = it->second;
                         while (!fifo.empty())
                         {
-                            Hold& h = fifo.front();
+                            ParkedGate& h = fifo.front();
                             bool pass = h.vk->deviceLost();
+                            std::optional<std::pair<VkSemaphore, uint64_t>> gpu_wait;
                             if (!pass && h.not_before != 0)
                             {
                                 uint64_t done = 0;
-                                vkGetSemaphoreCounterValue(h.vk->device(), h.queue->progress, &done);
+                                vkGetSemaphoreCounterValue(h.vk->device(), h.vk_queue->progress, &done);
                                 if (done >= h.not_before)
                                 {
                                     h.not_before = 0;
@@ -182,10 +312,18 @@ namespace ame::xbox::d3d12
                             }
                             if (!pass && h.not_before == 0)
                             {
-                                pass = memoryWaitPassesNow(h.wait);
+                                if (memoryWaitPassesNow(h.wait))
+                                {
+                                    pass = true;
+                                }
+                                else if (auto gw = findSatisfyingSubmittedGpuWriteLocked(*h.vk, h.wait))
+                                {
+                                    gpu_wait = gw;
+                                    pass = true;
+                                    ++gpu_waits_;
+                                }
                             }
-                            // Nothing submitted or completed for `timeout` while held: nothing will write the word.
-                            if (!pass && now - std::max(h.since, progress_at) > timeout)
+                            if (!pass && (now - std::max(h.since, progress_at) > timeout || now - h.since > max_hold))
                             {
                                 timedOut(h);
                                 pass = true;
@@ -195,44 +333,43 @@ namespace ame::xbox::d3d12
                                 break;
                             }
                             held_time_ += now - h.since;
-                            released.push_back(h);
+                            released.push_back({std::move(h.unpark), gpu_wait});
                             fifo.pop_front();
                         }
-                        it = fifo.empty() ? holds_.erase(it) : std::next(it);
+                        it = fifo.empty() ? parked_.erase(it) : std::next(it);
                     }
                     lock.unlock();
-                    for (const Hold& h : released)
+                    for (auto& r : released)
                     {
-                        VkSemaphoreSignalInfo si{};
-                        si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
-                        si.semaphore = h.queue->hold;
-                        si.value = h.value;
-                        vkSignalSemaphore(h.vk->device(), &si);
+                        if (r.unpark)
+                        {
+                            r.unpark(r.gpu_wait);
+                        }
                     }
+                    lock.lock();
                     if (released.empty())
                     {
-                        // Back off while the GPU works towards the value; a release resets it.
-                        std::this_thread::sleep_for(idle);
+                        // Wake early if a producer submits a write via notify().
+                        cv_.wait_for(lock, idle);
                         idle = std::min(idle * 2, std::chrono::microseconds(500));
                     }
                     else
                     {
                         idle = std::chrono::microseconds(20);
                     }
-                    lock.lock();
                 }
             }
 
-            void timedOut(const Hold& h)
+            void timedOut(const ParkedGate& h)
             {
                 if (++timeouts_ <= 8)
                 {
                     uint64_t now = 0;
                     const bool readable = readWord(h.wait, now);
                     AME_LOG_WARN("d3d12_xs",
-                                 "memory wait timed out: queue %u waited %.1f s for [0x%llX] %s %llu with no GPU work; "
+                                 "memory wait timed out: queue %u waited %.1f s for [0x%llX] %s %llu; "
                                  "the word is %s%llu. Releasing it",
-                                 h.queue->index, std::chrono::duration<double>(Clock::now() - h.since).count(),
+                                 h.vk_queue->index, std::chrono::duration<double>(Clock::now() - h.since).count(),
                                  static_cast<unsigned long long>(h.wait.va), funcName(h.wait.func),
                                  static_cast<unsigned long long>(h.wait.reference), readable ? "" : "(unreadable) ",
                                  static_cast<unsigned long long>(now));
@@ -248,9 +385,11 @@ namespace ame::xbox::d3d12
                 reported_waits_ = waits_;
                 const double held_ms = std::chrono::duration<double, std::milli>(held_time_).count();
                 AME_LOG_INFO("d3d12_xs",
-                             "memory waits: %llu (%llu passed when recorded, %llu held, %.2f ms average, %llu timed out)",
+                             "memory waits: %llu (%llu passed when recorded, %llu gpu-chained, %llu parked, %.2f ms "
+                             "average, %llu timed out)",
                              static_cast<unsigned long long>(waits_), static_cast<unsigned long long>(passed_),
-                             static_cast<unsigned long long>(held_), held_ ? held_ms / static_cast<double>(held_) : 0.0,
+                             static_cast<unsigned long long>(gpu_waits_), static_cast<unsigned long long>(held_),
+                             held_ ? held_ms / static_cast<double>(held_) : 0.0,
                              static_cast<unsigned long long>(timeouts_));
             }
 
@@ -260,25 +399,25 @@ namespace ame::xbox::d3d12
             }()};
             std::mutex mutex_{};
             std::condition_variable cv_{};
-            bool started_{false};
-            std::map<VkQueueState*, std::deque<Hold>> holds_{};
-            std::map<uint64_t, PendingWrite> writes_{};
-            std::map<uint64_t, uint64_t> references_{}; // the last reference waited for at each address
-            uint32_t logged_references_{0};
+            std::map<void*, std::deque<ParkedGate>> parked_{};
+            std::map<uint64_t, std::deque<PendingWrite>> writes_{};
+            std::map<uint64_t, uint64_t> references_{};
             std::set<std::tuple<uint64_t, uint32_t, uint32_t>> logged_waits_{};
             std::set<std::pair<uint64_t, uint32_t>> logged_writes_{};
             uint64_t waits_{0};
             uint64_t passed_{0};
+            uint64_t gpu_waits_{0};
             uint64_t held_{0};
             uint64_t timeouts_{0};
             uint64_t reported_waits_{0};
+            uint32_t logged_references_{0};
             Clock::duration held_time_{};
             Clock::time_point reported_at_{Clock::now()};
+            bool started_{false};
         };
 
-        Waiter& waiters()
+        Waiter& waiter()
         {
-            // Never destroyed: its detached thread waits on the condition variable (see completionsWorker).
             static Waiter* w = new Waiter();
             return *w;
         }
@@ -286,16 +425,17 @@ namespace ame::xbox::d3d12
 
     bool memoryWaitPasses(uint32_t func, uint64_t value, uint64_t reference, uint64_t mask) noexcept
     {
-        value &= mask;
+        const uint64_t v = value & mask;
+        const uint64_t r = reference & mask;
         switch (func)
         {
         case 1: return false;
-        case 2: return value < reference;
-        case 3: return value == reference;
-        case 4: return value <= reference;
-        case 5: return value > reference;
-        case 6: return value != reference;
-        case 7: return value >= reference;
+        case 2: return v < r;
+        case 3: return v == r;
+        case 4: return v <= r;
+        case 5: return v > r;
+        case 6: return v != r;
+        case 7: return v >= r;
         default: return true;
         }
     }
@@ -306,13 +446,24 @@ namespace ame::xbox::d3d12
         return readWord(w, value) && memoryWaitPasses(w.func, value, w.reference, w.mask);
     }
 
-    uint64_t holdQueue(VkBackend& vk, VkQueueState& queue, const MemoryWait& w)
+    WaitResolution resolveMemoryWait(VkBackend& vk, VkQueueState& queue, const MemoryWait& w)
     {
-        return waiters().add(vk, queue, w);
+        return waiter().resolve(vk, queue, w);
     }
 
-    void noteValueWrite(VkQueueState& queue, uint64_t va, uint64_t value)
+    void parkMemoryWait(VkBackend& vk, void* d3d_queue_key, VkQueueState& vk_queue, const MemoryWait& w,
+                        uint64_t same_queue_not_before, UnparkFn unpark)
     {
-        waiters().noteWrite(queue, va, value);
+        waiter().park(vk, d3d_queue_key, vk_queue, w, same_queue_not_before, std::move(unpark));
+    }
+
+    void noteValueWrite(VkQueueState& queue, uint64_t va, uint64_t value, uint32_t bytes, bool gpu_write)
+    {
+        waiter().noteWrite(queue, va, value, bytes, gpu_write);
+    }
+
+    void notifyMemoryWaiters()
+    {
+        waiter().notify();
     }
 } // namespace ame::xbox::d3d12
