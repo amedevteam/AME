@@ -185,6 +185,24 @@ namespace
                        {0.25f, 0.5f, 1.0f}, 1e-5f));
         CHECK(near(d3d::encodeSdrColor(d3d::PresentTarget::hdr10, {1, 1, 1}, kWhite)[0], pq_white, 1e-4f));
         CHECK(near(d3d::encodeSdrColor(d3d::PresentTarget::scrgb, {1, 1, 1}, kWhite)[2], 1.0f, 1e-5f));
+
+        // Dual-plane premultiplied-alpha compositing.
+        const auto sdr_to_sdr = d3d::makeColorConversion(sdr, sdr, kWhite, kWhite);
+        CHECK(nearRgb(d3d::compositeColor(sdr_to_sdr, {0.0f, 0.0f, 0.0f}, 0.0f, {0.2f, 0.6f, 0.9f}),
+                      {0.2f, 0.6f, 0.9f}, 1e-5f));
+        CHECK(nearRgb(d3d::compositeColor(sdr_to_sdr, {0.8f, 0.3f, 0.1f}, 1.0f, {0.2f, 0.6f, 0.9f}),
+                      {0.8f, 0.3f, 0.1f}, 1e-5f));
+        // Premultiplied 50% white over black vs over white.
+        const float half_srgb = d3d::linearToSrgb(0.5f);
+        CHECK(nearRgb(d3d::compositeColor(sdr_to_sdr, {half_srgb, half_srgb, half_srgb}, 0.5f, {0.0f, 0.0f, 0.0f}),
+                      {half_srgb, half_srgb, half_srgb}, 1e-4f));
+        CHECK(nearRgb(d3d::compositeColor(sdr_to_sdr, {half_srgb, half_srgb, half_srgb}, 0.5f, {1.0f, 1.0f, 1.0f}),
+                      {1.0f, 1.0f, 1.0f}, 1e-4f));
+        // SDR UI over HDR10 background: opaque SDR white -> 203 nits PQ; transparent -> HDR highlight untouched.
+        CHECK(nearRgb(d3d::compositeColor(sdr_to_hdr, {1.0f, 1.0f, 1.0f}, 1.0f, {pq400, pq400, pq400}),
+                      {pq_white, pq_white, pq_white}, 1e-4f));
+        CHECK(nearRgb(d3d::compositeColor(sdr_to_hdr, {0.0f, 0.0f, 0.0f}, 0.0f, {pq400, pq400, pq400}),
+                      {pq400, pq400, pq400}, 1e-4f));
     }
 
     void testSurfaceChoice()
@@ -596,6 +614,113 @@ namespace
             }
         }
 
+        // Dual-plane compositing on GPU: pass 0 writes background, pass 1 blends a premultiplied-alpha overlay.
+        GpuImage ov = deviceImage(vk, VK_FORMAT_R32G32B32A32_SFLOAT, kW, kH,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        GpuBuffer ov_upload = hostBuffer(vk, kW * kH * 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        auto* ov_in = static_cast<float*>(ov_upload.mapped);
+        auto ovTexel = [&](uint32_t x, uint32_t y) -> std::array<float, 4> {
+            const float a = (x < kW / 4) ? 0.0f : (x >= 3 * kW / 4 ? 1.0f : 0.5f);
+            const float r = a > 0.0f ? d3d::linearToSrgb(0.8f * a) : 0.0f;
+            const float g = a > 0.0f ? d3d::linearToSrgb((y / float(kH)) * a) : 0.0f;
+            const float b = a > 0.0f ? d3d::linearToSrgb(0.25f * a) : 0.0f;
+            return {r, g, b, a};
+        };
+        for (uint32_t y = 0; y < kH; ++y)
+        {
+            for (uint32_t x = 0; x < kW; ++x)
+            {
+                const auto c = ovTexel(x, y);
+                float* t = ov_in + (y * kW + x) * 4;
+                for (int k = 0; k < 4; ++k)
+                {
+                    t[k] = c[k];
+                }
+            }
+        }
+        runCommands(vk, [&](VkCommandBuffer cb) {
+            toGeneral(cb, ov.image);
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {kW, kH, 1};
+            vkCmdCopyBufferToImage(cb, ov_upload.buffer, ov.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+        });
+        VkDescriptorPool ov_pool = VK_NULL_HANDLE;
+        CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &ov_pool) == VK_SUCCESS);
+        VkDescriptorSet ov_set = VK_NULL_HANDLE;
+        VkDescriptorSetAllocateInfo ov_ai = ai;
+        ov_ai.descriptorPool = ov_pool;
+        CHECK(vkAllocateDescriptorSets(dev, &ov_ai, &ov_set) == VK_SUCCESS);
+        const VkDescriptorImageInfo ov_src_info{VK_NULL_HANDLE, ov.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet ov_writes[2] = {writes[0], writes[1]};
+        ov_writes[0].dstSet = ov_writes[1].dstSet = ov_set;
+        ov_writes[0].pImageInfo = &ov_src_info;
+        vkUpdateDescriptorSets(dev, 2, ov_writes, 0, nullptr);
+
+        struct CompositeCase
+        {
+            const char* name;
+            d3d::ColorEncoding bg;
+            d3d::ColorEncoding fg;
+            d3d::ColorEncoding to;
+            float peak;
+        };
+        const CompositeCase comp_cases[] = {
+            {"SDR overlay over SDR -> SDR", sdr, sdr, sdr, kWhite},
+            {"SDR overlay over HDR10 -> HDR10", hdr10, sdr, hdr10, 1000.0f},
+            {"SDR overlay over HDR10 -> SDR", hdr10, sdr, sdr, 609.0f},
+        };
+        for (const CompositeCase& t : comp_cases)
+        {
+            d3d::ColorConversion bg_pc = d3d::makeColorConversion(t.bg, t.to, kWhite, t.peak);
+            bg_pc.width = kW;
+            bg_pc.height = kH;
+            d3d::ColorConversion fg_pc = d3d::makeColorConversion(t.fg, t.to, kWhite, t.peak);
+            fg_pc.width = kW;
+            fg_pc.height = kH;
+            fg_pc.blend_mode = 1;
+            runCommands(vk, [&](VkCommandBuffer cb) {
+                toGeneral(cb, dst.image);
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+                vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bg_pc), &bg_pc);
+                vkCmdDispatch(cb, (kW + 7) / 8, (kH + 7) / 8, 1);
+                memoryBarrier(cb);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &ov_set, 0, nullptr);
+                vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fg_pc), &fg_pc);
+                vkCmdDispatch(cb, (kW + 7) / 8, (kH + 7) / 8, 1);
+                memoryBarrier(cb);
+                VkBufferImageCopy copy{};
+                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.imageExtent = {kW, kH, 1};
+                vkCmdCopyImageToBuffer(cb, dst.image, VK_IMAGE_LAYOUT_GENERAL, readback.buffer, 1, &copy);
+            });
+            const auto* out = static_cast<const uint16_t*>(readback.mapped);
+            float worst = 0.0f;
+            for (uint32_t y = 0; y < kH; ++y)
+            {
+                for (uint32_t x = 0; x < kW; ++x)
+                {
+                    const Rgb bg_enc = d3d::convertColor(bg_pc, inputTexel(x, y));
+                    const auto fg = ovTexel(x, y);
+                    const Rgb want = d3d::compositeColor(fg_pc, {fg[0], fg[1], fg[2]}, fg[3], bg_enc);
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        const float got = halfToFloat(out[(y * kW + x) * 4 + c]);
+                        worst = std::max(worst, std::fabs(got - want[c]) / std::max(1.0f, std::fabs(want[c])));
+                    }
+                }
+            }
+            if (worst > 3e-3f)
+            {
+                std::fprintf(stderr, "[FAIL] %s: GPU differs from the CPU reference by %g\n", t.name, worst);
+                ++g_failures;
+            }
+        }
+        vkDestroyDescriptorPool(dev, ov_pool, nullptr);
+        destroy(vk, ov_upload);
+        destroy(vk, ov);
+
         vkDestroyDescriptorPool(dev, pool, nullptr);
         vkDestroyPipeline(dev, pipeline, nullptr);
         vkDestroyPipelineLayout(dev, layout, nullptr);
@@ -638,21 +763,29 @@ namespace
             return false;
         }
         constexpr uint32_t kSize = 64;
+        constexpr uint32_t kOverlaySize = 96;
         GpuImage frame = deviceImage(*vk, VK_FORMAT_A2B10G10R10_UNORM_PACK32, kSize, kSize,
                                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                            VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        GpuImage ui_overlay = deviceImage(*vk, VK_FORMAT_R8G8B8A8_UNORM, kOverlaySize, kOverlaySize,
+                                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                              VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         runCommands(*vk, [&](VkCommandBuffer cb) {
             toGeneral(cb, frame.image);
+            toGeneral(cb, ui_overlay.image);
             const float pq = d3d::linearToPq(400.0f / 10000.0f);
             const VkClearColorValue c{{pq, pq * 0.8f, pq * 0.5f, 1.0f}};
+            const VkClearColorValue ui_c{{0.5f, 0.25f, 0.1f, 0.5f}};
             const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             vkCmdClearColorImage(cb, frame.image, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &range);
+            vkCmdClearColorImage(cb, ui_overlay.image, VK_IMAGE_LAYOUT_GENERAL, &ui_c, 1, &range);
         });
         const xbox::HdrLuminance lum{0.01f, 609.0f, 609.0f};
         auto presenter = d3d::VkPresenter::create(*vk, [] { return VkExtent2D{160, 90}; }, lum);
         CHECK(presenter != nullptr);
         if (!presenter)
         {
+            destroy(*vk, ui_overlay);
             destroy(*vk, frame);
             return true;
         }
@@ -661,20 +794,26 @@ namespace
         s.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
         s.width = s.height = s.row_texels = kSize;
         s.color_space = d3d::kDxgiColorSpaceRgbFullG2084P2020;
+        d3d::PresentSource ov{};
+        ov.image = ui_overlay.image;
+        ov.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ov.width = ov.height = ov.row_texels = kOverlaySize;
+        ov.color_space = d3d::kDxgiColorSpaceRgbFullG22P709;
         d3d::VkQueueState& q = vk->universalQueue();
         for (uint64_t f = 1; f <= 4; ++f)
         {
-            CHECK(presenter->present(&s, q, {.bottom_left = f == 2 ? "overlay text" : ""}));
+            CHECK(presenter->present(&s, q, {.bottom_left = f == 2 ? "overlay text" : ""}, f >= 3 ? &ov : nullptr));
         }
         presenter->setHdr(std::nullopt);
         for (uint64_t f = 5; f <= 8; ++f)
         {
             s.color_space = f >= 7 ? d3d::kDxgiColorSpaceRgbFullG22P709 : d3d::kDxgiColorSpaceRgbFullG2084P2020;
-            CHECK(presenter->present(&s, q, {.bottom_left = "overlay text"}));
+            CHECK(presenter->present(&s, q, {.bottom_left = "overlay text"}, f >= 6 ? &ov : nullptr));
         }
         CHECK(presenter->target() == d3d::PresentTarget::sdr);
         std::printf("presenter: headless swapchain %s\n", d3d::presentTargetName(presenter->target()));
         presenter.reset();
+        destroy(*vk, ui_overlay);
         destroy(*vk, frame);
         return true;
     }

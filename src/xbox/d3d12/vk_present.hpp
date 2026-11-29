@@ -70,9 +70,11 @@ namespace ame::xbox::d3d12
         VkPresenter(const VkPresenter&) = delete;
         VkPresenter& operator=(const VkPresenter&) = delete;
 
-        // Shows `source` letterboxed in the window once everything submitted to `after` so far has completed; without
-        // a source the frame is black. Non-empty fields of `overlays` are drawn on top of the frame.
-        bool present(const PresentSource* source, VkQueueState& after, const PresentOverlays& overlays = {});
+        // Shows `source` (with optional premultiplied-alpha `overlay` composited on top) letterboxed in the window
+        // once everything submitted to `after` so far has completed; without a source the frame is black. Non-empty
+        // fields of `overlays` are drawn on top of the frame.
+        bool present(const PresentSource* source, VkQueueState& after, const PresentOverlays& overlays = {},
+                     const PresentSource* overlay = nullptr);
 
         // HDR output for a title that enabled HDR, mastered for `hdr->max_tone_map_luminance`; nullopt = SDR. The
         // swapchain is recreated before the next present when this changes what it should be.
@@ -111,7 +113,7 @@ namespace ame::xbox::d3d12
             PFN_vkSetHdrMetadataEXT set_hdr_metadata{nullptr}; // null without VK_EXT_hdr_metadata
         };
 
-        // The colour conversion pass on the render device (present_color.comp).
+        // The colour conversion and dual-plane compositing pass on the render device (present_color.comp).
         struct ConvertPass
         {
             VkDescriptorSetLayout set_layout{VK_NULL_HANDLE};
@@ -119,8 +121,8 @@ namespace ame::xbox::d3d12
             VkPipeline pipeline{VK_NULL_HANDLE};
             VkSampler sampler{VK_NULL_HANDLE};
             VkDescriptorPool pool{VK_NULL_HANDLE};
-            VkDescriptorSet sets[2]{}; // per frame slot
-            VkImageView source_views[2]{};
+            VkDescriptorSet sets[2][2]{}; // [frame slot][plane: 0 background, 1 overlay]
+            VkImageView source_views[2][2]{};
             VkImageView output_view{VK_NULL_HANDLE};
             bool failed{false};
         };
@@ -159,14 +161,17 @@ namespace ame::xbox::d3d12
         VkExtent2D wantedExtent() const;
         void waitSlot(const FrameSlot& slot);
         void waitDisplayIdle();
+        std::optional<VkGpuRange> prepareStaging(const PresentSource* source, Image& staging);
         void compose(VkCommandBuffer cb, VkImage target, const PresentSource* source,
-                     const std::optional<VkGpuRange>& range, uint32_t slot);
+                     const std::optional<VkGpuRange>& range, const PresentSource* overlay,
+                     const std::optional<VkGpuRange>& overlay_range, uint32_t slot);
         bool createConvertPass();
         void destroyConvertPass();
         // Converts `src` (of `src_format`, in `src_layout`) inside `rect` from `encoding` to the swapchain's into
-        // converted_; false when the pass is unavailable, and the caller blits the source unconverted.
-        bool recordConvert(VkCommandBuffer cb, uint32_t slot, VkImage src, VkFormat src_format,
-                            VkImageLayout src_layout, const VkRect2D& rect, const ColorEncoding& encoding);
+        // converted_ (or composites over converted_ when `blend` is true); false when the pass is unavailable.
+        bool recordConvert(VkCommandBuffer cb, uint32_t slot, uint32_t plane, VkImage src, VkFormat src_format,
+                           VkImageLayout src_layout, const VkRect2D& rect, const ColorEncoding& encoding, bool blend,
+                           bool final_pass);
         SurfaceChoice chooseFormat() const;
         bool usableFormat(VkFormat format) const;
         // An SDR colour (sRGB, 0..1) as the swapchain encodes it.
@@ -189,8 +194,9 @@ namespace ame::xbox::d3d12
         std::vector<VkSemaphore> rendered_{}; // per swapchain image
         FrameSlot slots_[2]{};
         uint32_t next_slot_{0};
-        Image staging_{};   // the source copied out of guest memory
-        Image converted_{}; // RGBA16F output of the conversion pass
+        Image staging_{};         // the background source copied out of guest memory
+        Image staging_overlay_{}; // the overlay plane copied out of guest memory
+        Image converted_{};       // RGBA16F output of the conversion / compositing pass
         ConvertPass convert_{};
         uint32_t unconvertible_logged_{0}; // DXGI colour space + 1 of the last plane that could not be converted
         std::unique_ptr<VkTextOverlay> overlay_{};

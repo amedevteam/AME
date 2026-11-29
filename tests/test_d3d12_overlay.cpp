@@ -160,7 +160,7 @@ namespace
         dbg.xmem_mib = 1024;
         const std::string dbg_none = d3d::formatDebugOverlay(dbg);
         CHECK(dbg_none.find("ame DEV (Series S)") != std::string::npos);
-        CHECK(dbg_none.find("FPS: 60.0 (16.7 ms)  Frame: 42") != std::string::npos);
+        CHECK(dbg_none.find("FPS: 60.0 (16.7 ms)") != std::string::npos);
         CHECK(dbg_none.find("GPU: Test GPU") != std::string::npos);
         CHECK(dbg_none.find("Display: 3840x2160 -> 1920x1080 SDR (direct, fifo)") != std::string::npos);
         CHECK(dbg_none.find("PSOs: 60750/60753 (12345 gfx, 2 failed)") != std::string::npos);
@@ -275,7 +275,7 @@ namespace
         const std::string text = "First run may take a couple of minutes...\nCompiling shaders... 123/456 (7 failed)";
         const std::string debug_text =
             "ame DEV (Series S)\n"
-            "FPS: 60.0 (16.7 ms)  Frame: 1234\n"
+            "FPS: 60.0 (16.7 ms)\n"
             "GPU: Test Graphics Device\n"
             "Display: 3840x2160 -> 1920x1080 SDR (direct, fifo)\n"
             "PSOs: 60753/60753 (12345 gfx)\n"

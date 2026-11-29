@@ -82,16 +82,23 @@ namespace ame::xbox::d3d12
         int32_t src_y;
         uint32_t width;
         uint32_t height;
+        uint32_t src_width;     // source rectangle extent; 0 = matches (width, height) and uses exact texelFetch
+        uint32_t src_height;
+        uint32_t blend_mode;    // 0 = overwrite dst, 1 = premultiplied-alpha composite over dst
+        uint32_t pad0;
     };
-    static_assert(sizeof(ColorConversion) == 88);
+    static_assert(sizeof(ColorConversion) == 104);
 
     // `peak_nits` is the brightest level the source is mastered for (the title's XDisplayHdrModeInfo maximum);
     // HDR shown on an SDR target is tone-mapped so that it reaches SDR white.
     ColorConversion makeColorConversion(const ColorEncoding& src, const ColorEncoding& dst,
                                            float reference_white_nits, float peak_nits) noexcept;
 
-    // The shader's per-texel function.
+    // The shader's per-texel functions.
     Rgb convertColor(const ColorConversion& c, Rgb v) noexcept;
+    // Premultiplied-alpha composite of `fg` (alpha `fg_alpha`, source encoding) over `bg_encoded` (destination
+    // encoding), matching present_color.comp with blend_mode = 1.
+    Rgb compositeColor(const ColorConversion& c, Rgb fg, float fg_alpha, Rgb bg_encoded) noexcept;
     // The tone curve on a level relative to SDR white: identity below a knee, reaching 1 at `peak`.
     float toneMap(float x, float peak) noexcept;
 

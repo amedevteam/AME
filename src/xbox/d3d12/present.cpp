@@ -359,12 +359,128 @@ namespace ame::xbox::d3d12
             return sdr;
         }
 
+        // Bilinearly samples `img` at output texel (x, y) on a (dst_w, dst_h) canvas.
+        std::array<float, 4> sampleRgba8(const Rgba8Image& img, uint32_t x, uint32_t y, uint32_t dst_w,
+                                         uint32_t dst_h) noexcept
+        {
+            if (img.width == dst_w && img.height == dst_h)
+            {
+                const size_t i = (size_t{y} * img.width + x) * 4;
+                return {img.pixels[i] / 255.0f, img.pixels[i + 1] / 255.0f, img.pixels[i + 2] / 255.0f,
+                        img.pixels[i + 3] / 255.0f};
+            }
+            const float fx = (x + 0.5f) * (static_cast<float>(img.width) / static_cast<float>(dst_w)) - 0.5f;
+            const float fy = (y + 0.5f) * (static_cast<float>(img.height) / static_cast<float>(dst_h)) - 0.5f;
+            const int32_t x0 = std::clamp(static_cast<int32_t>(std::floor(fx)), 0, static_cast<int32_t>(img.width) - 1);
+            const int32_t y0 =
+                std::clamp(static_cast<int32_t>(std::floor(fy)), 0, static_cast<int32_t>(img.height) - 1);
+            const int32_t x1 = std::min(x0 + 1, static_cast<int32_t>(img.width) - 1);
+            const int32_t y1 = std::min(y0 + 1, static_cast<int32_t>(img.height) - 1);
+            const float tx = std::clamp(fx - x0, 0.0f, 1.0f);
+            const float ty = std::clamp(fy - y0, 0.0f, 1.0f);
+            auto at = [&](int32_t sx, int32_t sy, int c) {
+                return img.pixels[(size_t(sy) * img.width + size_t(sx)) * 4 + c] / 255.0f;
+            };
+            std::array<float, 4> out{};
+            for (int c = 0; c < 4; ++c)
+            {
+                const float top = at(x0, y0, c) * (1.0f - tx) + at(x1, y0, c) * tx;
+                const float bot = at(x0, y1, c) * (1.0f - tx) + at(x1, y1, c) * tx;
+                out[c] = top * (1.0f - ty) + bot * ty;
+            }
+            return out;
+        }
+
+        // Premultiplied-alpha composite of `fg` (colour space `fg_cs`) over `bg_sdr` (already in SDR sRGB).
+        Rgba8Image compositeOverSdr(const Rgba8Image& bg_sdr, const Rgba8Image& fg, uint32_t fg_cs)
+        {
+            const uint32_t w = std::max(bg_sdr.width, fg.width);
+            const uint32_t h = std::max(bg_sdr.height, fg.height);
+            const ColorEncoding fg_enc =
+                encodingOfDxgiColorSpace(fg_cs).value_or(encodingOfTarget(PresentTarget::sdr));
+            const HdrLuminance l = wantedHdr().value_or(kDefaultHdrLuminance);
+            const ColorConversion conv =
+                makeColorConversion(fg_enc, encodingOfTarget(PresentTarget::sdr), kHdrReferenceWhiteNits,
+                                    l.max_tone_map_luminance);
+            Rgba8Image out{};
+            out.width = w;
+            out.height = h;
+            out.pixels.resize(size_t{w} * h * 4);
+            for (uint32_t y = 0; y < h; ++y)
+            {
+                for (uint32_t x = 0; x < w; ++x)
+                {
+                    const auto bg = sampleRgba8(bg_sdr, x, y, w, h);
+                    const auto f = sampleRgba8(fg, x, y, w, h);
+                    const Rgb c = compositeColor(conv, {f[0], f[1], f[2]}, f[3], {bg[0], bg[1], bg[2]});
+                    const size_t i = (size_t{y} * w + x) * 4;
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        out.pixels[i + k] = static_cast<uint8_t>(std::lround(std::clamp(c[k], 0.0f, 1.0f) * 255.0f));
+                    }
+                    out.pixels[i + 3] = 255;
+                }
+            }
+            return out;
+        }
+
+        std::optional<PresentSource> extractPlane(const Device& dev, const PresentPlaneParameters& plane,
+                                                  const ResourceObj** out_res)
+        {
+            const ResourceObj* res = plane.resource_count && plane.resources && plane.resources[0]
+                                         ? guestCast<ResourceObj>(plane.resources[0])
+                                         : nullptr;
+            if (out_res)
+            {
+                *out_res = res;
+            }
+            if (!res || !res->va)
+            {
+                return std::nullopt;
+            }
+            PresentSource s{};
+            s.va = res->va;
+            s.size = res->size;
+            s.width = static_cast<uint32_t>(res->desc.width);
+            s.height = res->desc.height;
+            s.row_texels = s.width;
+            s.format = presentFormatFromDxgi(res->desc.format);
+            s.color_space = plane.color_space;
+            // Targets d3d12_xs rendered live in shadow images (vk_images.hpp); the guest memory is only read for
+            // targets the GPU never touched (it would be the console's 64KB_R_X tiling, shown as linear).
+            if (dev.images)
+            {
+                std::lock_guard il(dev.images->mutex());
+                if (VkGuestImage* img = dev.images->find(s.va, s.width, s.height); img && img->gpu_written)
+                {
+                    s.image = img->image;
+                    s.format = img->desc.format;
+                }
+            }
+            if (plane.src_view_rects)
+            {
+                const Rect& r = plane.src_view_rects[0];
+                s.src = VkRect2D{{r.left, r.top},
+                                 {static_cast<uint32_t>(std::max(0, r.right - r.left)),
+                                  static_cast<uint32_t>(std::max(0, r.bottom - r.top))}};
+            }
+            if (s.format == VK_FORMAT_UNDEFINED)
+            {
+                return std::nullopt;
+            }
+            return s;
+        }
+
         // Saves one F10 screenshot of the presented image to AME_SCREENSHOT_DIR (default ./ame-screenshots) and posts
         // a toast notification. Requires presentation::mutex.
         void saveScreenshot(Device& dev, VkQueueState& after, uint64_t frame,
-                            const std::optional<PresentSource>& source, bool notify)
+                            const std::optional<PresentSource>& source, const std::optional<PresentSource>& overlay,
+                            bool notify)
         {
-            if (!source || source->image == VK_NULL_HANDLE)
+            const PresentSource* primary = (source && source->image != VK_NULL_HANDLE)
+                                               ? &*source
+                                               : ((overlay && overlay->image != VK_NULL_HANDLE) ? &*overlay : nullptr);
+            if (!primary)
             {
                 AME_LOG_WARN("d3d12_xs", "screenshot: frame %llu has no GPU-written image",
                              static_cast<unsigned long long>(frame));
@@ -389,20 +505,28 @@ namespace ame::xbox::d3d12
                     }
                 }
             } unpin{dev};
-            auto img = readImageRgba8(*dev.vk, source->image, source->format, source->width, source->height, after);
+            auto img = readImageRgba8(*dev.vk, primary->image, primary->format, primary->width, primary->height, after);
             if (!img)
             {
                 AME_LOG_WARN("d3d12_xs", "screenshot: could not read frame %llu (format %d)",
-                             static_cast<unsigned long long>(frame), source->format);
+                             static_cast<unsigned long long>(frame), primary->format);
                 if (notify)
                 {
                     overlayNotify("Screenshot failed");
                 }
                 return;
             }
-            if (auto sdr = toneMapToSdr(*img, source->color_space))
+            if (auto sdr = toneMapToSdr(*img, primary->color_space))
             {
                 img = std::move(*sdr);
+            }
+            if (source && source->image != VK_NULL_HANDLE && overlay && overlay->image != VK_NULL_HANDLE)
+            {
+                if (auto ov = readImageRgba8(*dev.vk, overlay->image, overlay->format, overlay->width, overlay->height,
+                                             after))
+                {
+                    img = compositeOverSdr(*img, *ov, overlay->color_space);
+                }
             }
             const char* env_dir = std::getenv("AME_SCREENSHOT_DIR");
             const std::filesystem::path dir = (env_dir && *env_dir) ? std::filesystem::path(env_dir)
@@ -442,7 +566,7 @@ namespace ame::xbox::d3d12
 
         // Requires presentation::mutex.
         void dumpFrame(FrameDumpConfig& c, Device& dev, VkQueueState& after, uint64_t frame,
-                        const std::optional<PresentSource>& source)
+                        const std::optional<PresentSource>& source, const std::optional<PresentSource>& overlay)
         {
             PassDump& passes = passDumps();
             bool traced = false;
@@ -491,22 +615,43 @@ namespace ame::xbox::d3d12
                 }
             } unpin{dev};
             char name[96];
-            if (source && source->image != VK_NULL_HANDLE)
+            const PresentSource* primary = (source && source->image != VK_NULL_HANDLE)
+                                               ? &*source
+                                               : ((overlay && overlay->image != VK_NULL_HANDLE) ? &*overlay : nullptr);
+            if (primary)
             {
                 std::snprintf(name, sizeof(name), "frame%06llu.png", static_cast<unsigned long long>(frame));
-                const auto img = readImageRgba8(*dev.vk, source->image, source->format, source->width,
-                                                  source->height, after);
+                auto img = readImageRgba8(*dev.vk, primary->image, primary->format, primary->width, primary->height,
+                                          after);
                 if (!img)
                 {
-                    AME_LOG_WARN("d3d12_xs", "frame dump: could not read %s (format %d)", name, source->format);
+                    AME_LOG_WARN("d3d12_xs", "frame dump: could not read %s (format %d)", name, primary->format);
                     return;
                 }
-                writeDump(c.dir / name, *img, "presented");
-                // An HDR frame's raw PNG shows signal values (washed out for PQ); also write it as SDR shows it.
-                if (const auto sdr = toneMapToSdr(*img, source->color_space))
+                std::optional<Rgba8Image> ov_img;
+                if (source && source->image != VK_NULL_HANDLE && overlay && overlay->image != VK_NULL_HANDLE)
                 {
+                    ov_img = readImageRgba8(*dev.vk, overlay->image, overlay->format, overlay->width, overlay->height,
+                                            after);
+                }
+                if (auto sdr = toneMapToSdr(*img, primary->color_space))
+                {
+                    writeDump(c.dir / name, *img, "presented");
+                    if (ov_img)
+                    {
+                        sdr = compositeOverSdr(*sdr, *ov_img, overlay->color_space);
+                    }
                     std::snprintf(name, sizeof(name), "frame%06llu_sdr.png", static_cast<unsigned long long>(frame));
-                    writeDump(c.dir / name, *sdr, "presented, tone-mapped to SDR");
+                    writeDump(c.dir / name, *sdr,
+                              ov_img ? "presented + overlay, tone-mapped to SDR" : "presented, tone-mapped to SDR");
+                }
+                else
+                {
+                    if (ov_img)
+                    {
+                        img = compositeOverSdr(*img, *ov_img, overlay->color_space);
+                    }
+                    writeDump(c.dir / name, *img, ov_img ? "presented + overlay" : "presented");
                 }
             }
             else
@@ -570,7 +715,7 @@ namespace ame::xbox::d3d12
             uint64_t input_generation{~uint64_t{0}};
             std::unordered_map<uint32_t, std::string> connected_gamepads{};
             FrameDumpConfig dump{};
-            uint32_t logged_color_space{0}; // plane 0's colour space + 1 when it was last logged
+            uint64_t logged_plane_sig{0}; // plane count + colour spaces when last logged
         };
 
         Presentation& presenting()
@@ -792,51 +937,66 @@ namespace ame::xbox::d3d12
         std::lock_guard lock(p.mutex);
         ++p.frames;
 
-        // Plane 0 is the title's image; a second plane (HUD overlay) would need alpha blending, which a blit
-        // cannot do.
-        const PresentPlaneParameters& plane = planes[0];
+        // GDK hardware-overlays.md plane order:
+        //   - SDR + SDR: plane 0 = background scene, plane 1 = premultiplied-alpha UI overlay.
+        //   - HDR on plane 1 (SDR or HDR on plane 0): plane 1 = background HDR scene, plane 0 = UI overlay.
+        //   - HDR on plane 0 + SDR on plane 1: plane 1 is the GameDVR SDR mirror, not an overlay.
+        const ResourceObj* res0 = nullptr;
+        const ResourceObj* res1 = nullptr;
+        std::optional<PresentSource> p0 = extractPlane(*self->dev, planes[0], &res0);
+        std::optional<PresentSource> p1 =
+            plane_count > 1 ? extractPlane(*self->dev, planes[1], &res1) : std::nullopt;
+        const std::optional<ColorEncoding> e0 = encodingOfDxgiColorSpace(planes[0].color_space);
+        const std::optional<ColorEncoding> e1 =
+            plane_count > 1 ? encodingOfDxgiColorSpace(planes[1].color_space) : std::nullopt;
+        const bool p0_hdr = e0 && e0->hdr();
+        const bool p1_hdr = e1 && e1->hdr();
+
         std::optional<PresentSource> source;
-        const ResourceObj* res = plane.resource_count && plane.resources && plane.resources[0]
-                                      ? guestCast<ResourceObj>(plane.resources[0])
-                                      : nullptr;
-        if (res && res->va)
+        std::optional<PresentSource> overlay;
+        const ResourceObj* bg_res = res0;
+        const ResourceObj* ov_res = nullptr;
+        if (plane_count > 1)
         {
-            PresentSource s{};
-            s.va = res->va;
-            s.size = res->size;
-            s.width = static_cast<uint32_t>(res->desc.width);
-            s.height = res->desc.height;
-            s.row_texels = s.width;
-            s.format = presentFormatFromDxgi(res->desc.format);
-            s.color_space = plane.color_space;
-            // Targets d3d12_xs rendered live in shadow images (vk_images.hpp); the guest memory is only read for
-            // targets the GPU never touched (it would be the console's 64KB_R_X tiling, shown as linear).
-            if (self->dev->images)
+            if (p1_hdr)
             {
-                std::lock_guard il(self->dev->images->mutex());
-                if (VkGuestImage* img = self->dev->images->find(s.va, s.width, s.height); img && img->gpu_written)
-                {
-                    s.image = img->image;
-                    s.format = img->desc.format;
-                }
+                source = std::move(p1);
+                overlay = std::move(p0);
+                bg_res = res1;
+                ov_res = res0;
             }
-            if (plane.src_view_rects)
+            else if (!p0_hdr)
             {
-                const Rect& r = plane.src_view_rects[0];
-                s.src = VkRect2D{{r.left, r.top},
-                                 {static_cast<uint32_t>(std::max(0, r.right - r.left)),
-                                  static_cast<uint32_t>(std::max(0, r.bottom - r.top))}};
+                source = std::move(p0);
+                overlay = std::move(p1);
+                bg_res = res0;
+                ov_res = res1;
             }
-            if (s.format != VK_FORMAT_UNDEFINED)
+            else
             {
-                source = s;
+                source = std::move(p0);
+                bg_res = res0;
             }
         }
+        else
+        {
+            source = std::move(p0);
+        }
+        if (!source && overlay)
+        {
+            source = std::move(overlay);
+            overlay.reset();
+            bg_res = ov_res;
+            ov_res = nullptr;
+        }
+
+        const FramePipelineToken token =
+            planes[0].token ? planes[0].token : (plane_count > 1 ? planes[1].token : FramePipelineToken{0});
         {
             auto& c = frames();
             std::unique_lock fl(c.mutex);
             auto it = std::find_if(c.origins.begin(), c.origins.end(),
-                                   [&](const auto& o) { return o.first == plane.token; });
+                                   [&](const auto& o) { return o.first == token; });
             if (it != c.origins.end())
             {
                 const auto origin = std::min(it->second, Clock::now() + 4 * c.interval);
@@ -844,18 +1004,26 @@ namespace ame::xbox::d3d12
                 std::this_thread::sleep_until(origin);
                 fl.lock();
             }
-            c.presented_token = std::max(c.presented_token, plane.token);
+            c.presented_token = std::max(c.presented_token, token);
             c.cv.notify_all();
         }
 
-        if (p.logged_color_space != plane.color_space + 1)
+        const uint64_t plane_sig = (uint64_t{plane_count} << 48) |
+                                   (uint64_t{planes[0].color_space & 0xFFFFu} << 24) |
+                                   (plane_count > 1 ? uint64_t{planes[1].color_space & 0xFFFFu} : 0u) | 1ull;
+        if (p.logged_plane_sig != plane_sig)
         {
-            p.logged_color_space = plane.color_space + 1;
-            const std::optional<ColorEncoding> e = encodingOfDxgiColorSpace(plane.color_space);
-            AME_LOG_INFO("d3d12_xs", "PresentX: plane 0 colour space %u (%s), DXGI format %u%s%s; swapchain %s",
-                         plane.color_space, !e ? "unsupported" : e->hdr() ? "HDR" : "SDR", res ? res->desc.format : 0,
-                         plane_count > 1 ? ", plane 1 colour space " : "",
-                         plane_count > 1 ? std::to_string(planes[1].color_space).c_str() : "",
+            p.logged_plane_sig = plane_sig;
+            std::string plane1_desc;
+            if (plane_count > 1)
+            {
+                plane1_desc = ", plane 1 colour space " + std::to_string(planes[1].color_space) + " (" +
+                              (!e1 ? "unsupported" : e1->hdr() ? "HDR" : "SDR") + "), DXGI format " +
+                              std::to_string(res1 ? res1->desc.format : 0);
+            }
+            AME_LOG_INFO("d3d12_xs", "PresentX: plane 0 colour space %u (%s), DXGI format %u%s; swapchain %s",
+                         planes[0].color_space, !e0 ? "unsupported" : e0->hdr() ? "HDR" : "SDR",
+                         res0 ? res0->desc.format : 0, plane1_desc.c_str(),
                          p.presenter ? presentTargetName(p.presenter->target()) : "none (headless)");
         }
         const auto now = Clock::now();
@@ -909,25 +1077,33 @@ namespace ame::xbox::d3d12
                                  {.bottom_left = p.overlay_shown,
                                   .logo_version = logo,
                                   .debug_info = debug_text,
-                                  .notifications = notifications});
+                                  .notifications = notifications},
+                                 overlay ? &*overlay : nullptr);
         }
 
         if (self->dev->images)
         {
             self->dev->images->nextFrame();
         }
-        dumpFrame(p.dump, *self->dev, *self->queue, p.frames, source);
+        dumpFrame(p.dump, *self->dev, *self->queue, p.frames, source, overlay);
         if (platform::HostWindow* win = environment().window; win && win->takeScreenshotRequest())
         {
-            saveScreenshot(*self->dev, *self->queue, p.frames, source, p.overlay_on);
+            saveScreenshot(*self->dev, *self->queue, p.frames, source, overlay, p.overlay_on);
         }
         renderdocFrameBoundary(self->dev->vk->instance(), p.frames);
         if (p.frames == 1)
         {
             // The rate windows start here: before the first present the title is still loading and compiling PSOs.
-            AME_LOG_INFO("d3d12_xs", "PresentX: first frame %ux%u fmt %u -> %s, %llu PSOs (%llu untranslated)",
-                         res ? static_cast<uint32_t>(res->desc.width) : 0, res ? res->desc.height : 0,
-                         res ? res->desc.format : 0, p.presenter ? p.presenter->route().c_str() : "headless",
+            std::string ov_desc;
+            if (overlay && ov_res)
+            {
+                ov_desc = " + overlay " + std::to_string(static_cast<uint32_t>(ov_res->desc.width)) + "x" +
+                          std::to_string(ov_res->desc.height) + " fmt " + std::to_string(ov_res->desc.format);
+            }
+            AME_LOG_INFO("d3d12_xs", "PresentX: first frame %ux%u fmt %u%s -> %s, %llu PSOs (%llu untranslated)",
+                         bg_res ? static_cast<uint32_t>(bg_res->desc.width) : 0, bg_res ? bg_res->desc.height : 0,
+                         bg_res ? bg_res->desc.format : 0, ov_desc.c_str(),
+                         p.presenter ? p.presenter->route().c_str() : "headless",
                          static_cast<unsigned long long>(self->dev->graphics_psos.load()),
                          static_cast<unsigned long long>(self->dev->graphics_psos_untranslated.load()));
             return kHrOk;
@@ -947,8 +1123,8 @@ namespace ame::xbox::d3d12
             log::write(level, "d3d12_xs",
                        "PresentX: %.1f fps, %ux%u fmt %u, flags %X, %llu draws, %llu skipped, %llu clears, %llu "
                        "re-uploads (%llu watch checks, %.1f MiB hashed)",
-                       p.presents_in_window / secs, res ? static_cast<uint32_t>(res->desc.width) : 0,
-                       res ? res->desc.height : 0, res ? res->desc.format : 0, params ? params->flags : 0,
+                       p.presents_in_window / secs, bg_res ? static_cast<uint32_t>(bg_res->desc.width) : 0,
+                       bg_res ? bg_res->desc.height : 0, bg_res ? bg_res->desc.format : 0, params ? params->flags : 0,
                        static_cast<unsigned long long>(draws_window), static_cast<unsigned long long>(skipped_window),
                        static_cast<unsigned long long>(clears_window),
                        static_cast<unsigned long long>(ws.reuploads), static_cast<unsigned long long>(ws.watch_checks),

@@ -347,8 +347,7 @@ namespace ame::xbox::d3d12
                       static_cast<int>(info.console.size()), info.console.data());
         out += buf;
 
-        std::snprintf(buf, sizeof(buf), "FPS: %.1f (%.1f ms)  Frame: %llu\n", info.fps, info.frame_ms,
-                      static_cast<unsigned long long>(info.frame));
+        std::snprintf(buf, sizeof(buf), "FPS: %.1f (%.1f ms)\n", info.fps, info.frame_ms);
         out += buf;
 
         if (!info.gpu.empty())

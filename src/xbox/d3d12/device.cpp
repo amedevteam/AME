@@ -1620,6 +1620,22 @@ namespace ame::xbox::d3d12
             return returnObject(r, riid, out);
         }
 
+        Hresult AME_WINABI dev_create_committed_resource1(Device* self, const HeapProperties* props, uint32_t heap_flags,
+                                                          const ResourceDesc* desc, uint32_t state, const void* clear,
+                                                          const void* /*session*/, const Guid* riid, void** out)
+        {
+            return dev_create_committed_resource(self, props, heap_flags, desc, state, clear, riid, out);
+        }
+
+        Hresult AME_WINABI dev_create_committed_resource2(Device* self, const HeapProperties* props, uint32_t heap_flags,
+                                                          const ResourceDesc1* desc, uint32_t state, const void* clear,
+                                                          const void* /*session*/, const Guid* riid, void** out)
+        {
+            const ResourceDesc base = desc ? desc->base() : ResourceDesc{};
+            return dev_create_committed_resource(self, props, heap_flags, desc ? &base : nullptr, state, clear, riid,
+                                                 out);
+        }
+
         Hresult AME_WINABI dev_create_committed_resource3(Device* self, const HeapProperties* props, uint32_t heap_flags,
                                                           const ResourceDesc1* desc, uint32_t /*layout*/,
                                                           const void* clear, const void* /*session*/,
@@ -2111,6 +2127,10 @@ namespace ame::xbox::d3d12
                 t.impl<slots::ID3D12Device4::GetResourceAllocationInfo1, &dev_get_resource_allocation_info1>();
                 t.impl<slots::ID3D12Device::GetCustomHeapProperties, &dev_get_custom_heap_properties>();
                 t.impl<slots::ID3D12Device::CreateCommittedResource, &dev_create_committed_resource>();
+                // D3D12XBOX_RESOURCE_DESC starts with D3D12_RESOURCE_DESC followed by D3D12XBOX_DCC_OPTIONS.
+                t.impl<slots::ID3D12Device::CreateCommittedResourceX, &dev_create_committed_resource>();
+                t.impl<slots::ID3D12Device4::CreateCommittedResource1, &dev_create_committed_resource1>();
+                t.impl<slots::ID3D12Device8::CreateCommittedResource2, &dev_create_committed_resource2>();
                 t.impl<slots::ID3D12Device::CreateHeap, &dev_create_heap>();
                 t.impl<slots::ID3D12Device::CreatePlacedResource, &dev_create_placed_resource>();
                 t.stub<slots::ID3D12Device::MakeResident, &dev_make_resident>();

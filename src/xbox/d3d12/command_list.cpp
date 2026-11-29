@@ -585,6 +585,12 @@ namespace ame::xbox::d3d12
             // OMSetSampleMaskX: a per-quad 16-sample mask; the PSO sample mask still applies.
         }
 
+        void AME_WINABI list_set_shader_scratch_space_x(CommandListObj* /*self*/, GpuVa /*addr*/, uint64_t /*size*/,
+                                                        uint32_t /*flags*/, uint32_t /*count*/)
+        {
+            // SetShaderScratchSpaceX: Vulkan manages shader spill/scratch memory internally.
+        }
+
         void AME_WINABI list_set_shading_rate(CommandListObj* /*self*/, uint32_t /*rate*/, const uint32_t* /*combiners*/)
         {
             // Variable-rate shading is an optimisation; full rate is always correct.
@@ -658,6 +664,7 @@ namespace ame::xbox::d3d12
                 t.impl<slots::ID3D12GraphicsCommandList::ResolveQueryData, &list_resolve_query_data>();
                 t.stub<slots::ID3D12GraphicsCommandList5::RSSetShadingRate, &list_set_shading_rate>();
                 t.impl<slots::ID3D12GraphicsCommandList6::DispatchMesh, &list_dispatch_mesh>();
+                t.stub<slots::ID3D12GraphicsCommandList6::SetShaderScratchSpaceX, &list_set_shader_scratch_space_x>();
                 t.stub<slots::ID3D12GraphicsCommandList6::OMSetSampleMaskX, &list_set_sample_mask_x>();
                 t.impl<slots::ID3D12GraphicsCommandList7::Barrier, &list_barrier>();
                 static_assert(L::Dispatch == 14);

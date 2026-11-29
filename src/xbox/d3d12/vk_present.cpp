@@ -142,6 +142,31 @@ namespace ame::xbox::d3d12
                             {w, h}};
         }
 
+        VkRect2D sourceRect(const PresentSource& s) noexcept
+        {
+            VkRect2D r = s.src;
+            if (r.extent.width == 0 || r.extent.height == 0)
+            {
+                r = {{0, 0}, {s.width, s.height}};
+            }
+            return r;
+        }
+
+        void copyGuestToStaging(VkCommandBuffer cb, const PresentSource& s, const VkGpuRange& range, VkImage staging)
+        {
+            const uint32_t bpp = texelBytes(s.format);
+            const uint32_t row_texels = std::max(s.row_texels, s.width);
+            const auto rows = static_cast<uint32_t>(
+                std::min<uint64_t>(s.height, s.size / (uint64_t{row_texels} * bpp)));
+            toTransferDst(cb, staging, VK_IMAGE_LAYOUT_UNDEFINED);
+            VkBufferImageCopy copy{};
+            copy.bufferOffset = range.offset;
+            copy.bufferRowLength = row_texels;
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {s.width, rows, 1};
+            vkCmdCopyBufferToImage(cb, range.buffer, staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        }
+
         VkPresentModeKHR wantedPresentMode()
         {
             const char* v = std::getenv("AME_PRESENT_MODE");
@@ -664,6 +689,7 @@ namespace ame::xbox::d3d12
             vkDestroySemaphore(disp_.device, s.acquired, nullptr);
         }
         destroyImage(staging_);
+        destroyImage(staging_overlay_);
         destroyConvertPass();
         destroyImage(converted_);
         overlay_.reset();
@@ -996,8 +1022,8 @@ namespace ame::xbox::d3d12
         const VkDevice dev = vk_.device();
         VkSamplerCreateInfo sci{};
         sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-        sci.magFilter = VK_FILTER_NEAREST;
-        sci.minFilter = VK_FILTER_NEAREST;
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
         sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         if (vkCreateSampler(dev, &sci, nullptr, &convert_.sampler) != VK_SUCCESS)
         {
@@ -1056,24 +1082,25 @@ namespace ame::xbox::d3d12
             convert_.pipeline = VK_NULL_HANDLE;
             return false;
         }
-        const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
-                                              {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2}};
+        const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4},
+                                              {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4}};
         VkDescriptorPoolCreateInfo dpci{};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dpci.maxSets = 2;
+        dpci.maxSets = 4;
         dpci.poolSizeCount = 2;
         dpci.pPoolSizes = sizes;
         if (vkCreateDescriptorPool(dev, &dpci, nullptr, &convert_.pool) != VK_SUCCESS)
         {
             return false;
         }
-        const VkDescriptorSetLayout layouts[2] = {convert_.set_layout, convert_.set_layout};
+        const VkDescriptorSetLayout layouts[4] = {convert_.set_layout, convert_.set_layout, convert_.set_layout,
+                                                  convert_.set_layout};
         VkDescriptorSetAllocateInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         ai.descriptorPool = convert_.pool;
-        ai.descriptorSetCount = 2;
+        ai.descriptorSetCount = 4;
         ai.pSetLayouts = layouts;
-        if (vkAllocateDescriptorSets(dev, &ai, convert_.sets) != VK_SUCCESS)
+        if (vkAllocateDescriptorSets(dev, &ai, &convert_.sets[0][0]) != VK_SUCCESS)
         {
             return false;
         }
@@ -1084,9 +1111,12 @@ namespace ame::xbox::d3d12
     void VkPresenter::destroyConvertPass()
     {
         const VkDevice dev = vk_.device();
-        for (VkImageView v : convert_.source_views)
+        for (auto& slot_views : convert_.source_views)
         {
-            vkDestroyImageView(dev, v, nullptr);
+            for (VkImageView v : slot_views)
+            {
+                vkDestroyImageView(dev, v, nullptr);
+            }
         }
         vkDestroyImageView(dev, convert_.output_view, nullptr);
         vkDestroyDescriptorPool(dev, convert_.pool, nullptr);
@@ -1097,20 +1127,21 @@ namespace ame::xbox::d3d12
         convert_ = {};
     }
 
-    bool VkPresenter::recordConvert(VkCommandBuffer cb, uint32_t slot, VkImage src, VkFormat src_format,
-                                      VkImageLayout src_layout, const VkRect2D& rect, const ColorEncoding& encoding)
+    bool VkPresenter::recordConvert(VkCommandBuffer cb, uint32_t slot, uint32_t plane, VkImage src,
+                                    VkFormat src_format, VkImageLayout src_layout, const VkRect2D& rect,
+                                    const ColorEncoding& encoding, bool blend, bool final_pass)
     {
         const VkFormat view_format = unormViewFormat(src_format);
-        if (!floatSampledFormat(view_format) || converted_.image == VK_NULL_HANDLE ||
-            converted_.width != rect.extent.width || converted_.height != rect.extent.height ||
+        if (!floatSampledFormat(view_format) || converted_.image == VK_NULL_HANDLE || converted_.width == 0 ||
+            converted_.height == 0 || rect.extent.width == 0 || rect.extent.height == 0 ||
             convert_.output_view == VK_NULL_HANDLE || !createConvertPass())
         {
             return false;
         }
         const VkDevice dev = vk_.device();
-        // The slot's previous frame has completed (waitSlot), so its view and set are free.
-        vkDestroyImageView(dev, convert_.source_views[slot], nullptr);
-        convert_.source_views[slot] = VK_NULL_HANDLE;
+        // The slot's previous frame has completed (waitSlot), so its views and sets are free.
+        vkDestroyImageView(dev, convert_.source_views[slot][plane], nullptr);
+        convert_.source_views[slot][plane] = VK_NULL_HANDLE;
         VkImageViewUsageCreateInfo usage{};
         usage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
         usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -1121,18 +1152,18 @@ namespace ame::xbox::d3d12
         vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
         vci.format = view_format;
         vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(dev, &vci, nullptr, &convert_.source_views[slot]) != VK_SUCCESS)
+        if (vkCreateImageView(dev, &vci, nullptr, &convert_.source_views[slot][plane]) != VK_SUCCESS)
         {
-            convert_.source_views[slot] = VK_NULL_HANDLE;
+            convert_.source_views[slot][plane] = VK_NULL_HANDLE;
             return false;
         }
-        const VkDescriptorImageInfo src_info{VK_NULL_HANDLE, convert_.source_views[slot], src_layout};
+        const VkDescriptorImageInfo src_info{VK_NULL_HANDLE, convert_.source_views[slot][plane], src_layout};
         const VkDescriptorImageInfo dst_info{VK_NULL_HANDLE, convert_.output_view, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet writes[2]{};
         for (uint32_t i = 0; i < 2; ++i)
         {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[i].dstSet = convert_.sets[slot];
+            writes[i].dstSet = convert_.sets[slot][plane];
             writes[i].dstBinding = i;
             writes[i].descriptorCount = 1;
         }
@@ -1142,17 +1173,24 @@ namespace ame::xbox::d3d12
         writes[1].pImageInfo = &dst_info;
         vkUpdateDescriptorSets(dev, 2, writes, 0, nullptr);
 
-        // The source was written by the title's queues or a copy just recorded; the output was last read by an
-        // earlier frame's blit.
+        // The source was written by the title's queues or a copy just recorded; for pass 0 the output was last read
+        // by an earlier frame's blit, and for pass 1 (blend) it holds pass 0's output.
         VkMemoryBarrier2 mb{};
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
         mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
         mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-        const VkImageMemoryBarrier2 out = imageBarrier(converted_.image, VK_IMAGE_LAYOUT_UNDEFINED,
-                                                        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                                                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        VkImageMemoryBarrier2 out = imageBarrier(
+            converted_.image, blend ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            blend ? (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
+                  : VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        if (blend)
+        {
+            out.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            out.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        }
         VkDependencyInfo di{};
         di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
         di.memoryBarrierCount = 1;
@@ -1166,28 +1204,69 @@ namespace ame::xbox::d3d12
             makeColorConversion(encoding, encodingOfTarget(target_), kHdrReferenceWhiteNits, peak);
         pc.src_x = rect.offset.x;
         pc.src_y = rect.offset.y;
-        pc.width = rect.extent.width;
-        pc.height = rect.extent.height;
+        pc.width = converted_.width;
+        pc.height = converted_.height;
+        pc.src_width = rect.extent.width;
+        pc.src_height = rect.extent.height;
+        pc.blend_mode = blend ? 1u : 0u;
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, convert_.pipeline);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, convert_.layout, 0, 1, &convert_.sets[slot], 0,
-                                nullptr);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, convert_.layout, 0, 1,
+                                &convert_.sets[slot][plane], 0, nullptr);
         vkCmdPushConstants(cb, convert_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cb, (pc.width + 7) / 8, (pc.height + 7) / 8, 1);
 
-        VkImageMemoryBarrier2 to_src = imageBarrier(converted_.image, VK_IMAGE_LAYOUT_GENERAL,
-                                                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        to_src.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        to_src.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-        barrier(cb, to_src);
+        if (final_pass)
+        {
+            VkImageMemoryBarrier2 to_src = imageBarrier(
+                converted_.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            to_src.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            to_src.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            barrier(cb, to_src);
+        }
         return true;
     }
 
+    std::optional<VkGpuRange> VkPresenter::prepareStaging(const PresentSource* source, Image& staging)
+    {
+        if (!source || !source->width || !source->height || source->image != VK_NULL_HANDLE)
+        {
+            return std::nullopt;
+        }
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(vk_.physicalDevice(), source->format, &fp);
+        const uint32_t bpp = texelBytes(source->format);
+        std::optional<VkGpuRange> range;
+        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)
+        {
+            range = vk_.resolve(source->va, source->size);
+        }
+        if (range && (range->offset % bpp != 0 || source->size < uint64_t{source->width} * bpp))
+        {
+            range.reset();
+        }
+        if (range && (staging.format != source->format || staging.width != source->width ||
+                      staging.height != source->height))
+        {
+            vk_.waitSubmitted(vk_.universalQueue(), kSecondNs);
+            destroyImage(staging);
+            if (!makeImage(staging, source->format, source->width, source->height,
+                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                               VK_IMAGE_USAGE_SAMPLED_BIT))
+            {
+                range.reset();
+            }
+        }
+        return range;
+    }
+
     void VkPresenter::compose(VkCommandBuffer cb, VkImage target, const PresentSource* source,
-                               const std::optional<VkGpuRange>& range, uint32_t slot)
+                              const std::optional<VkGpuRange>& range, const PresentSource* overlay,
+                              const std::optional<VkGpuRange>& overlay_range, uint32_t slot)
     {
         toTransferDst(cb, target, VK_IMAGE_LAYOUT_UNDEFINED);
         const bool shadow = source && source->image != VK_NULL_HANDLE;
+        const bool has_overlay = overlay && (overlay->image != VK_NULL_HANDLE || overlay_range);
         if (shadow || range)
         {
             VkFormatProperties fp{};
@@ -1195,28 +1274,13 @@ namespace ame::xbox::d3d12
             const VkFilter filter =
                 (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? VK_FILTER_LINEAR
                                                                                                : VK_FILTER_NEAREST;
-            VkRect2D src = source->src;
-            if (src.extent.width == 0 || src.extent.height == 0)
-            {
-                src = {{0, 0}, {source->width, source->height}};
-            }
+            const VkRect2D src = sourceRect(*source);
             VkImage src_image = source->image;
             // Shadow images d3d12_xs rendered stay in GENERAL; the staging copy of guest memory is made here.
             VkImageLayout src_layout = VK_IMAGE_LAYOUT_GENERAL;
             if (!shadow)
             {
-                const uint32_t bpp = texelBytes(source->format);
-                const uint32_t row_texels = std::max(source->row_texels, source->width);
-                const auto rows = static_cast<uint32_t>(
-                    std::min<uint64_t>(source->height, source->size / (uint64_t{row_texels} * bpp)));
-                toTransferDst(cb, staging_.image, VK_IMAGE_LAYOUT_UNDEFINED);
-                VkBufferImageCopy copy{};
-                copy.bufferOffset = range->offset;
-                copy.bufferRowLength = row_texels;
-                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                copy.imageExtent = {source->width, rows, 1};
-                vkCmdCopyBufferToImage(cb, range->buffer, staging_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-                                       &copy);
+                copyGuestToStaging(cb, *source, *range, staging_.image);
                 src_image = staging_.image;
                 src_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             }
@@ -1227,23 +1291,51 @@ namespace ame::xbox::d3d12
                 AME_LOG_WARN("d3d12_xs", "present: DXGI colour space %u is not supported; shown as sRGB",
                              source->color_space);
             }
+            const ColorEncoding src_enc = plane.value_or(encodingOfTarget(PresentTarget::sdr));
+            const bool will_blend = has_overlay && floatSampledFormat(unormViewFormat(overlay->format));
             bool converted = false;
-            if (plane.value_or(encodingOfTarget(PresentTarget::sdr)) != encodingOfTarget(target_))
+            if (will_blend || src_enc != encodingOfTarget(target_))
             {
                 if (!shadow)
                 {
                     barrier(cb, imageBarrier(staging_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                              VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                                              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT));
+                                             VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT));
                     src_layout = VK_IMAGE_LAYOUT_GENERAL;
                 }
-                converted = recordConvert(cb, slot, src_image, source->format, src_layout, src,
-                                           plane.value_or(encodingOfTarget(PresentTarget::sdr)));
+                converted = recordConvert(cb, slot, 0, src_image, source->format, src_layout, src, src_enc, false,
+                                          !will_blend);
+                if (converted && will_blend)
+                {
+                    const bool ov_shadow = overlay->image != VK_NULL_HANDLE;
+                    VkImage ov_image = overlay->image;
+                    VkImageLayout ov_layout = VK_IMAGE_LAYOUT_GENERAL;
+                    if (!ov_shadow)
+                    {
+                        copyGuestToStaging(cb, *overlay, *overlay_range, staging_overlay_.image);
+                        barrier(cb, imageBarrier(staging_overlay_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                 VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT));
+                        ov_image = staging_overlay_.image;
+                    }
+                    const ColorEncoding ov_enc =
+                        encodingOfDxgiColorSpace(overlay->color_space).value_or(encodingOfTarget(PresentTarget::sdr));
+                    if (!recordConvert(cb, slot, 1, ov_image, overlay->format, ov_layout, sourceRect(*overlay),
+                                       ov_enc, true, true))
+                    {
+                        VkImageMemoryBarrier2 to_src = imageBarrier(
+                            converted_.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                        to_src.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        to_src.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                        barrier(cb, to_src);
+                    }
+                }
             }
             if (!shadow && !converted)
             {
                 barrier(cb, imageBarrier(staging_.image, src_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT));
+                                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT));
                 src_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             }
             clear(cb, target, 0.0f, 0.0f, 0.0f);
@@ -1265,7 +1357,8 @@ namespace ame::xbox::d3d12
             }
             if (converted)
             {
-                blit(cb, converted_.image, {{0, 0}, src.extent}, target, letterbox(src.extent, extent_),
+                const VkExtent2D out_extent{converted_.width, converted_.height};
+                blit(cb, converted_.image, {{0, 0}, out_extent}, target, letterbox(out_extent, extent_),
                      VK_FILTER_LINEAR);
             }
             else
@@ -1277,8 +1370,14 @@ namespace ame::xbox::d3d12
         clear(cb, target, 0.0f, 0.0f, 0.0f);
     }
 
-    bool VkPresenter::present(const PresentSource* source, VkQueueState& after, const PresentOverlays& overlays)
+    bool VkPresenter::present(const PresentSource* source, VkQueueState& after, const PresentOverlays& overlays,
+                              const PresentSource* overlay)
     {
+        if ((!source || !source->width || !source->height) && overlay && overlay->width && overlay->height)
+        {
+            source = overlay;
+            overlay = nullptr;
+        }
         if (++frames_since_size_check_ >= kSizeCheckInterval)
         {
             frames_since_size_check_ = 0;
@@ -1313,43 +1412,25 @@ namespace ame::xbox::d3d12
         }
         stale_ = acquired == VK_SUBOPTIMAL_KHR;
 
-        std::optional<VkGpuRange> range;
-        if (source && source->width && source->height && source->image == VK_NULL_HANDLE)
+        const std::optional<VkGpuRange> range = prepareStaging(source, staging_);
+        const std::optional<VkGpuRange> overlay_range = prepareStaging(overlay, staging_overlay_);
+        const bool has_source = source && (source->image != VK_NULL_HANDLE || range);
+        const bool has_overlay = overlay && (overlay->image != VK_NULL_HANDLE || overlay_range);
+        const bool need_convert =
+            has_source &&
+            ((has_overlay && floatSampledFormat(unormViewFormat(overlay->format))) ||
+             encodingOfDxgiColorSpace(source->color_space).value_or(encodingOfTarget(PresentTarget::sdr)) !=
+                 encodingOfTarget(target_));
+        // The conversion/compositing pass writes into converted_, sized here because a resize waits for the queue
+        // (compose runs under its submit lock).
+        if (need_convert)
         {
-            VkFormatProperties fp{};
-            vkGetPhysicalDeviceFormatProperties(vk_.physicalDevice(), source->format, &fp);
-            const uint32_t bpp = texelBytes(source->format);
-            if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)
+            VkExtent2D e = sourceRect(*source).extent;
+            if (has_overlay)
             {
-                range = vk_.resolve(source->va, source->size);
-            }
-            if (range && (range->offset % bpp != 0 || source->size < uint64_t{source->width} * bpp))
-            {
-                range.reset();
-            }
-            if (range && (staging_.format != source->format || staging_.width != source->width ||
-                          staging_.height != source->height))
-            {
-                vk_.waitSubmitted(vk_.universalQueue(), kSecondNs);
-                destroyImage(staging_);
-                if (!makeImage(staging_, source->format, source->width, source->height,
-                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                                    VK_IMAGE_USAGE_SAMPLED_BIT))
-                {
-                    range.reset();
-                }
-            }
-        }
-        // The conversion pass writes the source rectangle into converted_, sized here because a resize waits for
-        // the queue (compose runs under its submit lock).
-        if (source && (source->image != VK_NULL_HANDLE || range) &&
-            encodingOfDxgiColorSpace(source->color_space).value_or(encodingOfTarget(PresentTarget::sdr)) !=
-                encodingOfTarget(target_))
-        {
-            VkExtent2D e = source->src.extent;
-            if (e.width == 0 || e.height == 0)
-            {
-                e = {source->width, source->height};
+                const VkExtent2D oe = sourceRect(*overlay).extent;
+                e.width = std::max(e.width, oe.width);
+                e.height = std::max(e.height, oe.height);
             }
             if (converted_.width != e.width || converted_.height != e.height)
             {
@@ -1387,7 +1468,7 @@ namespace ame::xbox::d3d12
                 return false;
             }
             const VkImage target = disp_.owned ? relay_.composed.image : images_[index];
-            compose(cb, target, source, range, slot_index);
+            compose(cb, target, source, range, overlay, overlay_range, slot_index);
             // Drawn on the render device in both routes, so relay mode ships them with the frame.
             const bool has_text =
                 !overlays.bottom_left.empty() || !overlays.debug_info.empty() || !overlays.notifications.empty();

@@ -135,6 +135,39 @@ namespace ame::xbox::d3d12
             }
             return e.linear_white_nits > 0.0f ? e.linear_white_nits : reference_white_nits;
         }
+        Rgb toDestinationLinear(const ColorConversion& c, Rgb v) noexcept
+        {
+            const auto src = static_cast<ColorTransfer>(c.src_transfer);
+            Rgb nits{};
+            for (int i = 0; i < 3; ++i)
+            {
+                nits[i] = decode(src, v[i]) * c.src_scale;
+            }
+            Rgb out{};
+            for (int i = 0; i < 3; ++i)
+            {
+                out[i] =
+                    std::max(c.matrix[i][0] * nits[0] + c.matrix[i][1] * nits[1] + c.matrix[i][2] * nits[2], 0.0f);
+            }
+            if (c.peak > 0.0f)
+            {
+                // On the largest channel, so hues survive and nothing clips.
+                const float m = std::max({out[0], out[1], out[2]}) / c.reference_white;
+                if (m > 0.0f)
+                {
+                    const float s = toneMap(m, c.peak) / m;
+                    for (float& x : out)
+                    {
+                        x *= s;
+                    }
+                }
+            }
+            for (float& x : out)
+            {
+                x *= c.dst_scale;
+            }
+            return out;
+        }
     } // namespace
 
     bool ColorEncoding::hdr() const noexcept
@@ -259,34 +292,25 @@ namespace ame::xbox::d3d12
 
     Rgb convertColor(const ColorConversion& c, Rgb v) noexcept
     {
-        const auto src = static_cast<ColorTransfer>(c.src_transfer);
         const auto dst = static_cast<ColorTransfer>(c.dst_transfer);
-        Rgb nits{};
+        Rgb out = toDestinationLinear(c, v);
         for (int i = 0; i < 3; ++i)
         {
-            nits[i] = decode(src, v[i]) * c.src_scale;
+            out[i] = encode(dst, out[i]);
         }
+        return out;
+    }
+
+    Rgb compositeColor(const ColorConversion& c, Rgb fg, float fg_alpha, Rgb bg_encoded) noexcept
+    {
+        const auto dst = static_cast<ColorTransfer>(c.dst_transfer);
+        Rgb out_lin = toDestinationLinear(c, fg);
+        const float a = std::clamp(fg_alpha, 0.0f, 1.0f);
         Rgb out{};
         for (int i = 0; i < 3; ++i)
         {
-            out[i] = std::max(c.matrix[i][0] * nits[0] + c.matrix[i][1] * nits[1] + c.matrix[i][2] * nits[2], 0.0f);
-        }
-        if (c.peak > 0.0f)
-        {
-            // On the largest channel, so hues survive and nothing clips.
-            const float m = std::max({out[0], out[1], out[2]}) / c.reference_white;
-            if (m > 0.0f)
-            {
-                const float s = toneMap(m, c.peak) / m;
-                for (float& x : out)
-                {
-                    x *= s;
-                }
-            }
-        }
-        for (int i = 0; i < 3; ++i)
-        {
-            out[i] = encode(dst, out[i] * c.dst_scale);
+            const float bg_lin = decode(dst, bg_encoded[i]);
+            out[i] = encode(dst, out_lin[i] + bg_lin * (1.0f - a));
         }
         return out;
     }
