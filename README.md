@@ -10,6 +10,10 @@ AME targets Linux first. It is built and tested on Linux, with Windows support i
 
 The GPU translation is validated by running each program on an actual RDNA2 GPU and on the Vulkan path, then comparing the results bit for bit. XMA2 audio and BCPack textures are clean-room reimplementations, with no vendor code coming along with AME. AME itself is released under the Unlicense, so no copyleft conditions apply to it or to what you run with it.
 
+## Status
+
+Loads in-game with major visual glitches. Very experimental.
+
 ## Getting started
 
 Minimum requirements:
