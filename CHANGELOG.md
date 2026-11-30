@@ -2,6 +2,46 @@
 
 This contains LLM generated summaries of changes made in recent revisions. Might be inaccurate.
 
+## 11/29/2026-E
+
+### Platform / memory imports
+
+- Prefer udmabuf physical-range imports over amdgpu userptr on RADV, and avoid userptr when sparse udmabuf chunking can cover the range. This removes the Linux 6.x HMM `hmm_range_fault`/`UFFDIO_WRITEPROTECT` ping-pong that produced multi-second UMA frame stalls.
+- Add `WriteTracker::watchesOverlapping`/`excludeBridgedRange` and the `setHostImportHook` path so a genuine userptr import detaches overlapping uffd watches (including page-pool aliases) and excludes the range from bridged spans. Bindless descriptor heaps do the same through `onHostPointerImported`.
+- Retire GPU imports before returning freed physical pages to the free list, notify mapping changes before `UFFDIO_REGISTER`, populate import pages on host-pointer fallbacks, and drain cross-queue waits in `CopyPageMappingsX`. Add `xmemAllocDefault`/`xmemFreeDefault` for host executor threads.
+- Scale UMA image slabs on integrated GPUs (8/32/64 MiB, slabbed images up to 16 MiB, versus 4/8/16 MiB and 4 MiB on dGPU) to cut BO counts and kernel compaction stalls, and prefer low-4 GiB allocations for compute spill chunks.
+
+### Uploads / write tracking
+
+- Unify CPU upload waves so linear copies and detile tasks share one staging wave and command buffer instead of forcing a split, and reuse pooled CPU staging buffers sized to the batch scratch target across waves.
+- Size the CPU staging pool by host RAM (512/1024 MiB above 32 GiB, otherwise 256/512 MiB) and add a soft ~20 ms `prepareBatch` wait budget plus a hard 100 ms wait only past 2x the in-flight cap.
+- Add `WriteTracker::watchBatch` to register many watches under one lock and coalesce adjacent uffd arm ioctls across the batch, with deferred per-image registration and per-item fallback when a range cannot be armed.
+
+### Shaders
+
+- Handle compute parameter spill tables: track inline versus spilled user-data dwords (16 for CS, 32 for graphics), seed `s[user_sgpr_base+0..1]` as the spill pointer, resolve spilled root descriptors to root SSBOs while lowering spill-table `s_load` through `translate_guest_address`, and taint inline user data used by raw addresses so it loads from `PushConstants`.
+- Lower untyped runtime-V# MUBUF load/store/subdword/atomic through `translate_guest_address` and `PhysicalStorageBuffer64` (48-bit base, stride, `num_records`, `OOB_SELECT` decoded from the V# SGPRs) instead of dead zero bindings. This removes the `XboxBvhBuilder.dll` compute hang.
+- Route 32-bit wave64 scalar writes through `writeSgprU32` so `exec_lo`/`exec_hi`/`vcc_lo`/`vcc_hi` merge cleanly, lift `s_waitcnt_vscnt` null/0 to device memory barriers, emit `Coherent` with acquire/release for glc/device atomics, mask initial compute EXEC against DispatchX thread limits, and fix raw MUBUF/SMEM alignment and offset edges.
+- Flatten deep CFG cascades: strip dead far-jump trampolines, thread empty jump blocks into their predecessors, drop unreachable blocks, and re-run the structurizer with flat RPO sibling sequences when cascades or depth exceed the thresholds, avoiding deep `OpSwitch` nesting and O(k^2) ladders. Emit a plain `OpSelectionMerge` for hoisted ifs and cut `s_mask_` maintenance down to EXEC/VCC-mask SGPRs with profitability filtering.
+- Run lane-independent compute programs one thread per invocation: `laneBlockers()` finds programs whose lanes cannot observe each other or the wave (no shuffles, quads or mask arithmetic; uniform EXEC masks, uniform `readfirstlane` and run-while-any-lane-live loops are recognized) and emits them as a wave of one lane with per-thread branches and no subgroup operations. 712 of 2,689 compute programs qualify, their SPIR-V shrinks 41%, and `CS_ScreenProbes_ActivateProbes` drops from 3.29M to 1.31M words. `AME_SHADER_PER_THREAD=0` disables it.
+
+### D3D12 runtime
+
+- Honor DispatchX `USE_THREAD_DIMENSIONS` by converting thread counts into ceiling workgroup counts and carrying the thread limits in 20-dword compute push constants (dwords 16..18).
+- Allocate and free compute spill chunks through the XMem defaults with zeroing on recycle, add transfer/host barriers to `Translation::writeValue`, and record per-piece and open-query metadata in submission crumbs.
+- Deduplicate shader builds with single-flight caches keyed by bytecode, canonical program hash and SPIR-V hash, so concurrent PSO workers share one translation and one `vkCreateShadersEXT` result. Share the device-wide bindless descriptor set layouts and bind sets 3/4 only when used.
+- Hash the extracted program canonically for the on-disk `.xlat` key so identical shaders in different DXBC containers share one entry. Lower the translation-cache minimum to 1024 bytes, cache RADV shader objects with at least 4 KiB SPIR-V (RADV has no internal shader-object disk cache), and report unique translations/shaders plus xlat and binary hit rates in the HUD.
+
+### NT
+
+- Serialize unhandled-exception crash logs with a mutex and log the faulting TID, VM mapping description, GPRs, and safe 64-byte register memory dumps via `vmRead`; use `vmRead` when scanning stack slots.
+
+### Tests
+
+- Cover the canonical `hashProgram` digest (and that every translation-relevant field changes it) in the translation-cache tests.
+- Add `watchBatch` coverage for adjacent and multi-range items, write and `markWritten` detection, unwatch, span coalescing and per-item fallback in one coalesced span.
+- Extend the shader tests with compute spill/raw MUBUF, wave64 half-mask/glc/vscnt/thread-limit cases, flat-in-loop CFG depth and pending clears, plus RDNA2 oracle regressions.
+
 ## 11/29/2026-D
 
 ### Write tracking / userfaultfd
