@@ -5,11 +5,15 @@
 #include "common/log.hpp"
 #include "common/types.hpp"
 #include "nt/guest_info.hpp"
+#include "platform/host_vm.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -613,64 +617,128 @@ Ntstatus sysNtRaiseException(WindowsRuntime& rt, platform::SyscallFrame& f)
         }
     }
 
+    static std::mutex crash_log_mutex;
+    static std::atomic<uint32_t> fatal_crash_threads{0};
+
     const uint32_t code = exc_rec ? exc_rec->exception_code : 0;
     const uint64_t addr = exc_rec ? exc_rec->exception_address : 0;
-    AME_LOG_ERROR("nt", "Unhandled NtRaiseException code=0x%08X address=0x%llX first_chance=%u", code,
-                  static_cast<unsigned long long>(addr), first_chance);
-    if (win_ctx)
+    const Teb64* teb = currentGuestTeb(rt);
+    const uint64_t tid = teb ? teb->unique_thread : 0;
+
     {
-        AME_LOG_ERROR("nt", "  rip=%s rsp=0x%llX", rt.describeGuestAddress(win_ctx->rip).c_str(),
-                      static_cast<unsigned long long>(win_ctx->rsp));
-        uint64_t regs[16];
-        static_assert(offsetof(Context64, r15) - offsetof(Context64, rax) == 15 * sizeof(uint64_t));
-        std::memcpy(regs, &win_ctx->rax, sizeof(regs));
-        const Teb64* teb = currentGuestTeb(rt);
-        AME_LOG_ERROR("nt", "  unwound:%s",
-                      thread_watch::unwindGuestStack(rt, win_ctx->rip, regs, teb ? teb->stack_base : 0).c_str());
-        // Also list stack slots that point into loaded modules, in case the unwind stopped early.
-        MemoryBasicInformation mbi{};
-        uint64_t stack_end = 0;
-        if (rt.memory().query(win_ctx->rsp, mbi) == kStatusSuccess && mbi.state == kMemCommit)
+        std::lock_guard lock(crash_log_mutex);
+        AME_LOG_ERROR("nt", "Unhandled NtRaiseException tid=%llu code=0x%08X address=0x%llX first_chance=%u",
+                      static_cast<unsigned long long>(tid), code, static_cast<unsigned long long>(addr),
+                      first_chance);
+
+        if (exc_rec && static_cast<Ntstatus>(exc_rec->exception_code) == kStatusAccessViolation &&
+            exc_rec->number_parameters >= 2)
         {
-            stack_end = mbi.base_address + mbi.region_size;
+            const uint64_t access = exc_rec->exception_information[0];
+            const uint64_t target = exc_rec->exception_information[1];
+            const std::string map_desc = platform::vmDescribeMapping(target);
+            AME_LOG_ERROR("nt", "  access=%llu target=0x%llX (%s)", static_cast<unsigned long long>(access),
+                          static_cast<unsigned long long>(target), map_desc.c_str());
         }
-        else if (const Teb64* teb = currentGuestTeb(rt);
-                 teb && win_ctx->rsp >= teb->stack_limit && win_ctx->rsp < teb->stack_base)
+
+        if (win_ctx)
         {
-            // Host-allocated thread stacks are not in the VAD; the TEB still bounds them.
-            stack_end = teb->stack_base;
-        }
-        if (stack_end != 0)
-        {
-            const uint64_t end = std::min(stack_end, win_ctx->rsp + 0x400);
-            for (uint64_t slot = win_ctx->rsp & ~7ull; slot + 8 <= end; slot += 8)
-            {
-                uint64_t value = 0;
-                std::memcpy(&value, reinterpret_cast<const void*>(slot), sizeof(value));
-                const std::string where = rt.describeGuestAddress(value);
-                if (where.find('+') != std::string::npos)
+            AME_LOG_ERROR("nt", "  rip=%s rsp=0x%llX", rt.describeGuestAddress(win_ctx->rip).c_str(),
+                          static_cast<unsigned long long>(win_ctx->rsp));
+            AME_LOG_ERROR("nt", "  rax=0x%llX rcx=0x%llX rdx=0x%llX rbx=0x%llX",
+                          static_cast<unsigned long long>(win_ctx->rax), static_cast<unsigned long long>(win_ctx->rcx),
+                          static_cast<unsigned long long>(win_ctx->rdx), static_cast<unsigned long long>(win_ctx->rbx));
+            AME_LOG_ERROR("nt", "  rbp=0x%llX rsi=0x%llX rdi=0x%llX r8 =0x%llX",
+                          static_cast<unsigned long long>(win_ctx->rbp), static_cast<unsigned long long>(win_ctx->rsi),
+                          static_cast<unsigned long long>(win_ctx->rdi), static_cast<unsigned long long>(win_ctx->r8));
+            AME_LOG_ERROR("nt", "  r9 =0x%llX r10=0x%llX r11=0x%llX r12=0x%llX",
+                          static_cast<unsigned long long>(win_ctx->r9), static_cast<unsigned long long>(win_ctx->r10),
+                          static_cast<unsigned long long>(win_ctx->r11), static_cast<unsigned long long>(win_ctx->r12));
+            AME_LOG_ERROR("nt", "  r13=0x%llX r14=0x%llX r15=0x%llX",
+                          static_cast<unsigned long long>(win_ctx->r13), static_cast<unsigned long long>(win_ctx->r14),
+                          static_cast<unsigned long long>(win_ctx->r15));
+
+            auto dump_reg_mem = [](const char* name, uint64_t ptr) {
+                if (ptr < 0x10000 || (ptr >> 48) != 0)
                 {
-                    AME_LOG_ERROR("nt", "  [rsp+0x%03llX] %s", static_cast<unsigned long long>(slot - win_ctx->rsp),
-                                  where.c_str());
+                    return;
+                }
+                uint64_t q[8]{};
+                if (!platform::vmRead(ptr, q, sizeof(q)))
+                {
+                    return;
+                }
+                AME_LOG_ERROR("nt", "  [%s=0x%llX] %016llX %016llX %016llX %016llX | %016llX %016llX %016llX %016llX",
+                              name, static_cast<unsigned long long>(ptr), static_cast<unsigned long long>(q[0]),
+                              static_cast<unsigned long long>(q[1]), static_cast<unsigned long long>(q[2]),
+                              static_cast<unsigned long long>(q[3]), static_cast<unsigned long long>(q[4]),
+                              static_cast<unsigned long long>(q[5]), static_cast<unsigned long long>(q[6]),
+                              static_cast<unsigned long long>(q[7]));
+            };
+            dump_reg_mem("rax", win_ctx->rax);
+            dump_reg_mem("rcx", win_ctx->rcx);
+            dump_reg_mem("rdx", win_ctx->rdx);
+            dump_reg_mem("rbx", win_ctx->rbx);
+            dump_reg_mem("rsi", win_ctx->rsi);
+            dump_reg_mem("rdi", win_ctx->rdi);
+            dump_reg_mem("r14", win_ctx->r14);
+            dump_reg_mem("r15", win_ctx->r15);
+
+            uint64_t regs[16];
+            static_assert(offsetof(Context64, r15) - offsetof(Context64, rax) == 15 * sizeof(uint64_t));
+            std::memcpy(regs, &win_ctx->rax, sizeof(regs));
+            AME_LOG_ERROR("nt", "  unwound:%s",
+                          thread_watch::unwindGuestStack(rt, win_ctx->rip, regs, teb ? teb->stack_base : 0).c_str());
+
+            // Also list stack slots that point into loaded modules, in case the unwind stopped early.
+            MemoryBasicInformation mbi{};
+            uint64_t stack_end = 0;
+            if (rt.memory().query(win_ctx->rsp, mbi) == kStatusSuccess && mbi.state == kMemCommit)
+            {
+                stack_end = mbi.base_address + mbi.region_size;
+            }
+            else if (teb && win_ctx->rsp >= teb->stack_limit && win_ctx->rsp < teb->stack_base)
+            {
+                // Host-allocated thread stacks are not in the VAD; the TEB still bounds them.
+                stack_end = teb->stack_base;
+            }
+            if (stack_end != 0)
+            {
+                const uint64_t end = std::min(stack_end, win_ctx->rsp + 0x400);
+                for (uint64_t slot = win_ctx->rsp & ~7ull; slot + 8 <= end; slot += 8)
+                {
+                    uint64_t value = 0;
+                    if (!platform::vmRead(slot, &value, sizeof(value)))
+                    {
+                        break;
+                    }
+                    const std::string where = rt.describeGuestAddress(value);
+                    if (where.find('+') != std::string::npos)
+                    {
+                        AME_LOG_ERROR("nt", "  [rsp+0x%03llX] %s",
+                                      static_cast<unsigned long long>(slot - win_ctx->rsp), where.c_str());
+                    }
                 }
             }
         }
+
+        if (exc_rec && exc_rec->exception_code == kMsvcCxxExceptionCode && exc_rec->number_parameters >= 4)
+        {
+            logCxxException(rt, exc_rec->exception_information[1], exc_rec->exception_information[2],
+                            exc_rec->exception_information[3]);
+        }
     }
-    if (exc_rec && static_cast<Ntstatus>(exc_rec->exception_code) == kStatusAccessViolation &&
-        exc_rec->number_parameters >= 2)
-    {
-        AME_LOG_ERROR("nt", "  access=%llu target=0x%llX",
-                      static_cast<unsigned long long>(exc_rec->exception_information[0]),
-                      static_cast<unsigned long long>(exc_rec->exception_information[1]));
-    }
-    if (exc_rec && exc_rec->exception_code == kMsvcCxxExceptionCode && exc_rec->number_parameters >= 4)
-    {
-        logCxxException(rt, exc_rec->exception_information[1], exc_rec->exception_information[2],
-                          exc_rec->exception_information[3]);
-    }
+
     if (first_chance == 0)
     {
-        rt.markTerminated(static_cast<Ntstatus>(code));
+        if (fatal_crash_threads.fetch_add(1) == 0)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::lock_guard lock(crash_log_mutex);
+            rt.markTerminated(static_cast<Ntstatus>(code));
+            std::_Exit(1);
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(5));
         std::_Exit(1);
     }
     return kStatusNotImplemented;

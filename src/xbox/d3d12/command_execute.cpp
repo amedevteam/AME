@@ -16,6 +16,8 @@ namespace ame::xbox::d3d12
             return;
         }
         GpuMark m{c.op, static_cast<uint32_t>(programs.size()), std::exchange(mark_args, {})};
+        m.piece_index = piece_index;
+        m.open_queries = open_queries;
         if (c.op == Cmd::Kind::execute_indirect)
         {
             m.indirect_args = c.b;
@@ -30,10 +32,21 @@ namespace ame::xbox::d3d12
 
     void Translation::maybeSplit()
     {
-        if (split_queue && split_draws != 0 && ++draws_since_split >= split_draws && open_queries == 0)
+        if (!split_queue || split_draws == 0)
         {
-            cut();
+            return;
         }
+        if (++draws_since_split < split_draws)
+        {
+            return;
+        }
+        if (open_queries != 0)
+        {
+            static std::atomic<bool> logged{false};
+            logOnce(logged, "command list splitting deferred while %u query/queries are open", open_queries);
+            return;
+        }
+        cut();
     }
 
     uint64_t Translation::submitPiece(VkQueueState& q)
@@ -99,6 +112,7 @@ namespace ame::xbox::d3d12
         }
         draws_since_split = 0;
         piece_work = 0;
+        ++piece_index;
         submitPiece(*split_queue);
         // submit() subtracted only `piece` from recording, so `next` stayed counted throughout.
         cb = next;
@@ -183,6 +197,10 @@ namespace ame::xbox::d3d12
             logOnce(logged, "Dispatch skipped: pipeline %p has no translated shader", static_cast<void*>(pso));
             return;
         }
+        if (c.op == Cmd::Kind::dispatch && (c.xyz[0] == 0u || c.xyz[1] == 0u || c.xyz[2] == 0u))
+        {
+            return;
+        }
         endRendering();
         const uint32_t max_dword = maxUserDataDword(pso->program);
         const bool has_spill = max_dword > kUserDataDwords;
@@ -241,8 +259,36 @@ namespace ame::xbox::d3d12
             vk.vkCmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pso->pipeline_layout, 0, 1,
                                                   &buffer_index, &offset);
         }
+
+        std::array<uint32_t, kComputePushDwords> push_data{};
+        std::copy_n(full_user.data(), kUserDataDwords, push_data.data());
+        uint32_t gx = 0;
+        uint32_t gy = 0;
+        uint32_t gz = 0;
+        if (c.op == Cmd::Kind::dispatch && (c.index & kDispatchFlagUseThreadDimensions) != 0u)
+        {
+            const uint32_t lx = std::max<uint32_t>(1u, pso->program.threadgroup_size[0]);
+            const uint32_t ly = std::max<uint32_t>(1u, pso->program.threadgroup_size[1]);
+            const uint32_t lz = std::max<uint32_t>(1u, pso->program.threadgroup_size[2]);
+            gx = 1u + (c.xyz[0] - 1u) / lx;
+            gy = 1u + (c.xyz[1] - 1u) / ly;
+            gz = 1u + (c.xyz[2] - 1u) / lz;
+            push_data[shader::kComputeDispatchLimitOffsetDwords + 0u] = c.xyz[0];
+            push_data[shader::kComputeDispatchLimitOffsetDwords + 1u] = c.xyz[1];
+            push_data[shader::kComputeDispatchLimitOffsetDwords + 2u] = c.xyz[2];
+        }
+        else
+        {
+            gx = c.xyz[0];
+            gy = c.xyz[1];
+            gz = c.xyz[2];
+            push_data[shader::kComputeDispatchLimitOffsetDwords + 0u] = 0xFFFFFFFFu;
+            push_data[shader::kComputeDispatchLimitOffsetDwords + 1u] = 0xFFFFFFFFu;
+            push_data[shader::kComputeDispatchLimitOffsetDwords + 2u] = 0xFFFFFFFFu;
+        }
+
         vkCmdPushConstants(cb, pso->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                           kUserDataDwords * sizeof(uint32_t), full_user.data());
+                           kComputePushDwords * sizeof(uint32_t), push_data.data());
         const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
         vk.vkCmdBindShadersEXT(cb, 1, &stage, &pso->shader);
         if (c.op == Cmd::Kind::execute_indirect)
@@ -253,14 +299,14 @@ namespace ame::xbox::d3d12
             }
             return;
         }
-        mark_args = {c.xyz[0], c.xyz[1], c.xyz[2]};
-        vkCmdDispatch(cb, c.xyz[0], c.xyz[1], c.xyz[2]);
+        mark_args = {gx, gy, gz};
+        vkCmdDispatch(cb, gx, gy, gz);
     }
 
     void Translation::writeValue(const Cmd& c)
     {
         auto dst = vk.resolve(c.a, c.count);
-        fullBarrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT);
+        fullBarrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         const bool timestamp = (c.index & (kWriteValueGpuTimestamp | kWriteValueSystemTimestamp)) != 0;
         uint64_t entry_id = 0;
         if (!timestamp)
@@ -314,9 +360,8 @@ namespace ame::xbox::d3d12
         {
             vkCmdCopyQueryPoolResults(cb, pool, q, 1, dst->buffer, dst->offset, c.count,
                                       (c.count == 8 ? VK_QUERY_RESULT_64_BIT : 0) | VK_QUERY_RESULT_WAIT_BIT);
-            return;
         }
-        if (c.count == 4)
+        else if (c.count == 4)
         {
             vkCmdFillBuffer(cb, dst->buffer, dst->offset, 4, static_cast<uint32_t>(c.b));
         }
@@ -324,6 +369,8 @@ namespace ame::xbox::d3d12
         {
             vkCmdUpdateBuffer(cb, dst->buffer, dst->offset, 8, &c.b);
         }
+        recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_HOST_BIT,
+                            VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT);
     }
 
     void Translation::query(const Cmd& c)

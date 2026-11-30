@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,15 @@ namespace ame::shader
         constexpr uint32_t kMemSemAcquireReleaseWorkgroup =
             static_cast<uint32_t>(spv::MemorySemanticsAcquireReleaseMask) |
             static_cast<uint32_t>(spv::MemorySemanticsWorkgroupMemoryMask);
+        constexpr uint32_t kMemSemAcquireDevice =
+            static_cast<uint32_t>(spv::MemorySemanticsAcquireMask) |
+            static_cast<uint32_t>(spv::MemorySemanticsUniformMemoryMask);
+        constexpr uint32_t kMemSemReleaseDevice =
+            static_cast<uint32_t>(spv::MemorySemanticsReleaseMask) |
+            static_cast<uint32_t>(spv::MemorySemanticsUniformMemoryMask);
+        constexpr uint32_t kMemSemAcquireReleaseDevice =
+            static_cast<uint32_t>(spv::MemorySemanticsAcquireReleaseMask) |
+            static_cast<uint32_t>(spv::MemorySemanticsUniformMemoryMask);
 
         void pushString(std::vector<uint32_t>& out, std::string_view s)
         {
@@ -109,24 +119,43 @@ namespace ame::shader
                 {
                     return failMsg(error, "LDS access in a vertex/pixel shader has no Vulkan equivalent");
                 }
+                findWaveReductions();
+                thread_blockers_ = laneBlockers(true);
+                // What a lane alone in its wave cannot reproduce; the rest of the blockers are wave operations that
+                // have a value for such a lane (per_thread_wave_ops).
+                constexpr uint32_t kShuffles = lane_blocker::dpp | lane_blocker::lane_shuffle | lane_blocker::late_wqm;
+                const uint32_t blocking = opts_.features.per_thread_wave_ops ? (thread_blockers_ & kShuffles)
+                                                                             : thread_blockers_;
+                if (opts_.stage == ShaderStage::compute && opts_.features.per_thread && blocking == 0u &&
+                    !perThreadDisabled())
+                {
+                    thread_ = true;
+                    dual_ = false;
+                    findExecTrue();
+                }
                 if (dual_ && opts_.stage == ShaderStage::compute && opts_.features.half_waves && wave64LaneLocal())
                 {
                     dual_ = false;
                     half_wave_ = true;
                 }
+                findMaskReadSgprs();
                 if (dual_)
                 {
                     findLaneVaryingSgprs();
-                    findMaskReadSgprs();
                 }
                 if (prog_.has_branches && opts_.structured_cfg && !cfg::dispatchLoopForced())
                 {
                     structured_ = cfg::structurize(prog_, &cfg_fallback_);
                 }
+                findCoherentBindings();
                 initModule();
                 if (!emitBody(error))
                 {
                     return false;
+                }
+                if (thread_)
+                {
+                    foldTrueSelections();
                 }
                 if (uses_bda_)
                 {
@@ -158,6 +187,8 @@ namespace ame::shader
             bool structured() const noexcept { return structured_.has_value(); }
             bool dualBank() const noexcept { return dual_; }
             bool halfWave() const noexcept { return half_wave_; }
+            bool perThread() const noexcept { return thread_; }
+            uint32_t threadBlockers() const noexcept { return thread_blockers_; }
             uint32_t subgroupSize() const noexcept { return (opts_.wave32 || !opts_.features.subgroup64) ? 32u : 64u; }
             std::array<uint32_t, 3> localSize() const noexcept
             {
@@ -314,6 +345,75 @@ namespace ame::shader
                 return (t == SampledType::u32) ? ty_uvec4_ : ((t == SampledType::i32) ? ty_ivec4_ : ty_vec4_f32_);
             }
 
+            bool hasComputeDispatchLimits() const noexcept
+            {
+                return !isGraphics() && !plan_.oracle_abi && opts_.compute_dispatch_thread_limits;
+            }
+
+            void findCoherentBindings()
+            {
+                using Op = ir::OpKind;
+                for (const auto& bb : prog_.blocks)
+                {
+                    for (const auto& ins : bb.insts)
+                    {
+                        const bool is_device_atomic =
+                            ins.op == Op::buffer_atomic || ins.op == Op::global_atomic ||
+                            (ins.op >= Op::buffer_atomic_add && ins.op <= Op::buffer_atomic_dec);
+                        const bool is_glc_mem =
+                            ins.glc &&
+                            (ins.op == Op::buffer_load || ins.op == Op::buffer_store ||
+                             ins.op == Op::buffer_load_sub || ins.op == Op::buffer_store_sub ||
+                             ins.op == Op::buffer_load_format || ins.op == Op::buffer_store_format ||
+                             ins.op == Op::global_load || ins.op == Op::global_store ||
+                             ins.op == Op::global_load_sub || ins.op == Op::global_store_sub ||
+                             ins.op == Op::s_load || ins.op == Op::s_buffer_load);
+                        if (!is_device_atomic && !is_glc_mem)
+                        {
+                            continue;
+                        }
+                        has_device_coherence_ = true;
+                        const auto* info = plan_.findInst(ins.source_offset);
+                        if (info != nullptr)
+                        {
+                            if (info->resolved)
+                            {
+                                coherent_bindings_.insert(info->binding);
+                            }
+                        }
+                        else if (plan_.oracle_abi)
+                        {
+                            const bool is_load =
+                                ins.op == Op::buffer_load || ins.op == Op::buffer_load_sub ||
+                                ins.op == Op::buffer_load_format || ins.op == Op::s_load ||
+                                ins.op == Op::s_buffer_load ||
+                                ((ins.op == Op::global_load || ins.op == Op::global_load_sub) && ins.saddr != 2u);
+                            coherent_bindings_.insert(is_load ? 0u : 1u);
+                        }
+                    }
+                }
+            }
+
+            uint32_t coherentSsboStruct(bool read_only)
+            {
+                uint32_t& ty = read_only ? ty_coherent_in_struct_ : ty_coherent_out_struct_;
+                if (ty == 0u)
+                {
+                    ty = allocId();
+                    pushInst(types_consts_, spv::OpTypeStruct, {ty, ty_rt_arr_u32_});
+                    pushInst(annotations_, spv::OpMemberDecorate, {ty, 0u, spv::DecorationOffset, 0u});
+                    if (read_only)
+                    {
+                        pushInst(annotations_, spv::OpMemberDecorate, {ty, 0u, spv::DecorationNonWritable});
+                    }
+                    pushInst(annotations_, spv::OpMemberDecorate, {ty, 0u, spv::DecorationCoherent});
+                    pushInst(annotations_, spv::OpDecorate, {ty, spv::DecorationBlock});
+                    emitName(ty, read_only ? "CoherentInBuffer" : "CoherentOutBuffer");
+                    emitMemberName(ty, 0u, "data");
+                }
+                return ty;
+            }
+
             // Declares the per-binding descriptor type (OpTypeImage / OpTypeSampler / SSBO block, optionally as a
             // bindless runtime array) and its module-scope variable.
             void emitDescriptorVariables()
@@ -327,16 +427,17 @@ namespace ame::shader
                     di.stype = b.stype;
                     di.shape = shapeOf(b.dim);
                     uint32_t storage = spv::StorageClassUniformConstant;
+                    const bool coherent = coherent_bindings_.contains(b.binding);
 
                     switch (b.kind)
                     {
                     case ResourceKind::ssbo_ro:
-                        di.elem_type = ty_in_struct_;
+                        di.elem_type = coherent ? coherentSsboStruct(true) : ty_in_struct_;
                         storage = spv::StorageClassStorageBuffer;
                         break;
                     case ResourceKind::ssbo_rw:
                     case ResourceKind::unknown:
-                        di.elem_type = ty_out_struct_;
+                        di.elem_type = coherent ? coherentSsboStruct(false) : ty_out_struct_;
                         storage = spv::StorageClassStorageBuffer;
                         break;
                     case ResourceKind::sampler:
@@ -459,7 +560,8 @@ namespace ame::shader
                     out_buf_var_ = binding_vars_.count(1u) ? binding_vars_[1u] : allocId();
                     push_const_var_ = allocId();
                 }
-                else if (!plan_.user_data.empty() || plan_.hasBindlessResources() || plan_.hasBindlessSamplers())
+                else if (!plan_.user_data.empty() || plan_.hasBindlessResources() || plan_.hasBindlessSamplers() ||
+                         hasComputeDispatchLimits())
                 {
                     user_data_var_ = allocId();
                 }
@@ -742,6 +844,8 @@ namespace ame::shader
                 // Function-scoped OpVariables (MUST all appear before any non-OpVariable instruction)
                 const uint32_t c0 = constU32(0u);
                 v_regs_.resize(num_vgprs_);
+                pending_vgpr_orig_.assign(num_vgprs_, 0u);
+                pending_vgpr_list_.clear();
                 for (uint32_t i = 0; i < num_vgprs_; ++i)
                 {
                     v_regs_[i] = allocId();
@@ -749,13 +853,17 @@ namespace ame::shader
                 }
 
                 s_regs_.resize(num_sgprs_);
-                s_mask_.resize(num_sgprs_);
+                s_mask_.assign(num_sgprs_, 0u);
                 for (uint32_t i = 0; i < num_sgprs_; ++i)
                 {
                     s_regs_[i] = allocId();
                     pushInst(func_vars_, spv::OpVariable, {ty_ptr_fn_u32_, s_regs_[i], spv::StorageClassFunction, c0});
-                    s_mask_[i] = allocId();
-                    pushInst(func_vars_, spv::OpVariable, {ty_ptr_fn_bool_, s_mask_[i], spv::StorageClassFunction, const_false_});
+                    if (needsSgprMask(i))
+                    {
+                        s_mask_[i] = allocId();
+                        pushInst(func_vars_, spv::OpVariable,
+                                 {ty_ptr_fn_bool_, s_mask_[i], spv::StorageClassFunction, const_false_});
+                    }
                 }
 
                 vcc_var_ = allocId();
@@ -795,6 +903,10 @@ namespace ame::shader
 
             uint32_t emitLoad(uint32_t ty, uint32_t ptr)
             {
+                if (exec_known_ && ptr == exec_var_)
+                {
+                    return const_true_;
+                }
                 const uint32_t id = allocId();
                 pushInst(body_, spv::OpLoad, {ty, id, ptr});
                 return id;
@@ -802,6 +914,11 @@ namespace ame::shader
 
             void emitStore(uint32_t ptr, uint32_t val)
             {
+                if (ptr == exec_var_)
+                {
+                    exec_known_ = false;
+                    exec_stored_ = true;
+                }
                 pushInst(body_, spv::OpStore, {ptr, val});
             }
 
@@ -814,6 +931,10 @@ namespace ame::shader
 
             uint32_t emitBinop(uint16_t op, uint32_t ty, uint32_t a, uint32_t b)
             {
+                if (op == spv::OpLogicalAnd && (a == const_true_ || b == const_true_))
+                {
+                    return (a == const_true_) ? b : a;
+                }
                 const uint32_t id = allocId();
                 pushInst(body_, op, {ty, id, a, b});
                 return id;
@@ -821,6 +942,10 @@ namespace ame::shader
 
             uint32_t emitSelect(uint32_t ty, uint32_t cond, uint32_t t_val, uint32_t f_val)
             {
+                if (cond == const_true_)
+                {
+                    return t_val;
+                }
                 const uint32_t id = allocId();
                 pushInst(body_, spv::OpSelect, {ty, id, cond, t_val, f_val});
                 return id;
@@ -913,6 +1038,12 @@ namespace ame::shader
             // requiredSubgroupSize == wave size and full subgroups.
             uint32_t emitBallot(uint32_t b)
             {
+                if (thread_)
+                {
+                    // The lane is alone in its wave: lane 0.
+                    const uint32_t c0 = constU32(0u);
+                    return makeVector(ty_u32_, {emitSelect(ty_u32_, b, constU32(1u), c0), c0, c0, c0});
+                }
                 requireCap(spv::CapabilityGroupNonUniform);
                 requireCap(spv::CapabilityGroupNonUniformBallot);
                 const uint32_t id = allocId();
@@ -922,6 +1053,10 @@ namespace ame::shader
 
             uint32_t emitBallotWord(uint32_t b, uint32_t word)
             {
+                if (thread_)
+                {
+                    return (word == 0u) ? emitSelect(ty_u32_, b, constU32(1u), constU32(0u)) : constU32(0u);
+                }
                 const uint32_t bal = emitBallot(b);
                 const uint32_t id = allocId();
                 pushInst(body_, spv::OpCompositeExtract, {ty_u32_, id, bal, word});
@@ -930,6 +1065,10 @@ namespace ame::shader
 
             uint32_t emitAny(uint32_t b)
             {
+                if (thread_)
+                {
+                    return b;
+                }
                 requireCap(spv::CapabilityGroupNonUniform);
                 requireCap(spv::CapabilityGroupNonUniformVote);
                 const uint32_t id = allocId();
@@ -954,6 +1093,10 @@ namespace ame::shader
 
             uint32_t emitBroadcast(uint32_t val, uint32_t lane)
             {
+                if (thread_)
+                {
+                    return val;
+                }
                 requireCap(spv::CapabilityGroupNonUniform);
                 requireCap(spv::CapabilityGroupNonUniformBallot);
                 const uint32_t id = allocId();
@@ -965,6 +1108,10 @@ namespace ame::shader
             // Lane of the first EXEC-active lane, or 0 when EXEC == 0 (v_readfirstlane_b32 semantics).
             uint32_t emitFirstActiveLane()
             {
+                if (thread_)
+                {
+                    return constU32(0u);
+                }
                 if (dual_)
                 {
                     const uint32_t lo = waveMaskWord(false, 0u);
@@ -987,17 +1134,32 @@ namespace ame::shader
             // permlane, ds_swizzle / ds_[b]permute within 32 lanes and EXEC-skip branches, runs the same on 32-wide
             // subgroups as on waves whose lanes 32-63 were not launched. Lane masks may only be consumed as masks and
             // numbers may not become masks; which SGPRs hold a mask is a forward may-analysis over the CFG.
-            bool wave64LaneLocal() const
+            bool wave64LaneLocal() const { return laneBlockers(false) == 0u; }
+
+            // Why a program's lanes may observe each other or the wave width (0: they cannot). With `per_thread` the
+            // question is whether a lane runs the same alone in its wave, which also rules out every lane shuffle,
+            // quads and wave-wide readfirstlane; without it, whether a wave64 program runs the same on its low half.
+            uint32_t laneBlockers(bool per_thread) const
             {
                 using K = ir::ValueRef::Kind;
                 using Op = ir::OpKind;
                 constexpr uint32_t kScc = 127u; // the state's SCC bit; SGPRs and the specials sit below
+                constexpr uint32_t kVcc = 126u; // VCC's bit in `lane`
+                const uint32_t mask_dwords = (per_thread && opts_.wave32) ? 1u : 2u;
                 // `mask`: may hold a lane mask (bit kScc: SCC may be "any lane" of one). `varied`: may hold
                 // something other than 0 or ~0 per dword (a uniform all-or-none mask is also a number).
+                // per_thread only: `lane`: a mask that may differ between the lanes it was made for. The compiler
+                // turns a uniform bool into EXEC & <condition>, which does not. `loose`: a mask that may have bits
+                // outside the current EXEC; "any lane" of one that is neither only says whether EXEC is empty.
+                // `vvar`: VGPRs that may differ between the active lanes.
                 struct State
                 {
                     std::bitset<128> mask{};
                     std::bitset<128> varied{};
+                    std::bitset<128> lane{};
+                    std::bitset<128> loose{};
+                    std::bitset<256> vvar{};
+                    bool exec_written{false};
                     bool operator==(const State&) const = default;
                 };
 
@@ -1076,31 +1238,119 @@ namespace ame::shader
                         st.varied[g] = varied;
                     });
                 };
-                // Applies `ins` to `st`; false when it makes the program lane-dependent.
-                auto step = [&](State& st, const ir::Instruction& ins) {
+                auto lane_src = [&](const State& st, const ir::ValueRef& r) {
+                    if (r.isExec() || r.type == K::execz) return false;
+                    if (r.isVcc() || r.type == K::vccz) return bool(st.lane[kVcc]);
+                    bool any = false;
+                    regs_of(r, [&](uint32_t g) { any = any || (st.mask[g] && st.lane[g]); });
+                    return any;
+                };
+                auto loose_src = [&](const State& st, const ir::ValueRef& r) {
+                    if (r.isExec()) return false;
+                    if (r.type == K::imm_u32) return r.imm != 0u;
+                    if (r.isVcc()) return bool(st.loose[kVcc]);
+                    bool any = r.type != K::sgpr;
+                    regs_of(r, [&](uint32_t g) { any = any || !st.mask[g] || st.loose[g]; });
+                    return any;
+                };
+                // per_thread: the value is the same in every active lane.
+                auto uniform_src = [&](const State& st, const ir::ValueRef& r) {
+                    switch (r.type)
+                    {
+                    case K::vgpr:
+                        for (uint32_t d = 0; d < std::max<uint32_t>(1u, r.dwords); ++d)
+                        {
+                            if (r.reg + d >= st.vvar.size() || st.vvar[r.reg + d]) return false;
+                        }
+                        return true;
+                    case K::scc:
+                        return !(st.mask[kScc] && st.lane[kScc]);
+                    default:
+                        return !lane_src(st, r);
+                    }
+                };
+                // VALU whose result depends on its sources alone.
+                auto is_pure_valu = [](const ir::Instruction& ins) {
+                    const Op o = ins.op;
+                    if (ins.has_sdwa || ins.has_dpp16 || ins.has_dpp8 || ins.dst.dwords > 1u) return false;
+                    if (o == Op::v_fmac_f32 || o == Op::v_mac_f32 || o == Op::v_mac_legacy_f32) return false;
+                    return o == Op::v_mov || o == Op::v_cndmask ||
+                           (o >= Op::v_add_f32 && o <= Op::v_ldexp_f32) ||
+                           (o >= Op::v_cvt_f32_i32 && o <= Op::v_cvt_rpi_i32_f32) ||
+                           (o >= Op::v_cvt_f32_ubyte0 && o <= Op::v_cvt_f32_ubyte3) ||
+                           (o >= Op::v_add_u32 && o <= Op::v_subrev_u32) ||
+                           (o >= Op::v_min_i32 && o <= Op::v_mad_u32_u24) ||
+                           (o >= Op::v_bfe_u32 && o <= Op::v_alignbit_b32);
+                };
+                // Applies `ins` to `st`; returns what in it makes the program lane-dependent. `back_edge`: `ins` is
+                // a branch to itself or an earlier block.
+                auto step = [&](State& st, const ir::Instruction& ins, bool back_edge) {
+                    uint32_t why = 0u;
                     switch (ins.op)
                     {
                     case Op::v_readlane_b32: case Op::v_writelane_b32: case Op::v_mbcnt_lo_u32_b32:
-                    case Op::v_mbcnt_hi_u32_b32: case Op::cbranch_vccz: case Op::cbranch_vccnz:
-                        return false;
-                    case Op::v_readfirstlane_b32:
-                        if (!plan_.isWaterfallReadfirstlane(ins.source_offset)) return false;
+                    case Op::v_mbcnt_hi_u32_b32:
+                        why |= lane_blocker::cross_lane;
                         break;
+                    case Op::cbranch_vccz: case Op::cbranch_vccnz:
+                        if (!per_thread || st.lane[kVcc] || st.loose[kVcc]) why |= lane_blocker::vcc_branch;
+                        break;
+                    case Op::v_readfirstlane_b32:
+                        if (!plan_.isWaterfallReadfirstlane(ins.source_offset) &&
+                            !(per_thread && uniform_src(st, ins.src[0])))
+                        {
+                            why |= lane_blocker::read_first_lane;
+                        }
+                        break;
+                    case Op::v_permlane16_b32: case Op::v_permlanex16_b32: case Op::ds_swizzle_b32:
+                    case Op::ds_permute_b32: case Op::ds_bpermute_b32:
+                        if (per_thread)
+                        {
+                            why |= reduction_steps_.contains(&ins) ? lane_blocker::wave_reduction
+                                                                   : lane_blocker::lane_shuffle;
+                        }
+                        break;
+                    case Op::s_wqm:
+                        // Whole quads are there from the start; later, a lane alone cannot tell whether its quad
+                        // needs it as a helper.
+                        if (per_thread) why |= st.exec_written ? lane_blocker::late_wqm : lane_blocker::derivatives;
+                        break;
+                    case Op::image_sample: case Op::image_get_lod: case Op::image_gather4:
+                    {
+                        const uint16_t fl = ins.mimg_flags;
+                        const bool implicit_lod =
+                            (ins.op == Op::image_sample &&
+                             (fl & (ir::mimg_flag::lz | ir::mimg_flag::lod | ir::mimg_flag::deriv)) == 0u) ||
+                            ins.op == Op::image_get_lod ||
+                            (ins.op == Op::image_gather4 && (fl & ir::mimg_flag::bias) != 0u);
+                        if (per_thread && implicit_lod) why |= lane_blocker::derivatives;
+                        break;
+                    }
                     default:
                         break;
                     }
-                    if (ins.has_dpp16 && ins.dpp_row_mask != 0xFu)
+                    if (per_thread && (ins.has_dpp16 || ins.has_dpp8))
                     {
-                        return false; // rows 2-3 are the other half
+                        why |= reduction_steps_.contains(&ins) ? lane_blocker::wave_reduction : lane_blocker::dpp;
                     }
-                    if (ins.dst.type == K::exec_hi || ins.dst.type == K::vcc_hi) return false;
-                    if (reads_scc(ins) && st.mask[kScc]) return false;
+                    else if (ins.has_dpp16 && ins.dpp_row_mask != 0xFu)
+                    {
+                        why |= lane_blocker::dpp; // half waves: rows 2-3 are the other half
+                    }
+                    if (ins.dst.type == K::exec_hi || ins.dst.type == K::vcc_hi) why |= lane_blocker::partial_mask;
+                    if (reads_scc(ins) && st.mask[kScc])
+                    {
+                        // per_thread: "any lane" of EXEC & <uniform> is that condition wherever a lane is active, and
+                        // a loop that runs while any lane is live runs each lane until it is done.
+                        const bool loop = back_edge && (ins.op == Op::cbranch_scc0 || ins.op == Op::cbranch_scc1);
+                        if (!per_thread || (st.lane[kScc] && !loop)) why |= lane_blocker::scc_of_mask;
+                    }
 
                     const bool salu = is_salu(ins.op);
                     const bool logic = is_mask_logic(ins.op) || is_saveexec(ins.op);
-                    if (salu && ins.dst.isMaskSpecial() && (!logic || ins.dst.dwords < 2u))
+                    if (salu && ins.dst.isMaskSpecial() && (!logic || ins.dst.dwords < mask_dwords))
                     {
-                        return false; // EXEC / VCC computed arithmetically, or one half of it
+                        why |= lane_blocker::partial_mask; // EXEC / VCC computed arithmetically, or one half of it
                     }
                     bool any_mask_src = false;
                     bool all_uniform_bool = ins.src_count > 0u;
@@ -1113,8 +1363,8 @@ namespace ame::shader
                     for (uint8_t i = 0; i < ins.src_count; ++i)
                     {
                         const ir::ValueRef& s = ins.src[i];
-                        if (s.type == K::exec_hi || s.type == K::vcc_hi) return false;
-                        if (salu && s.isMaskSpecial() && s.dwords < 2u) return false;
+                        if (s.type == K::exec_hi || s.type == K::vcc_hi) why |= lane_blocker::partial_mask;
+                        if (salu && s.isMaskSpecial() && s.dwords < mask_dwords) why |= lane_blocker::partial_mask;
                         const bool carry_in = (ins.op == Op::v_cndmask || ins.op == Op::v_add_co_ci_u32 ||
                                                ins.op == Op::v_sub_co_ci_u32 || ins.op == Op::v_subrev_co_ci_u32) &&
                                               i == 2u;
@@ -1122,44 +1372,150 @@ namespace ame::shader
                         const bool m = is_mask_value(st, s);
                         if (m && !mask_pos)
                         {
-                            return false; // a mask read as a number
+                            why |= lane_blocker::mask_as_number;
                         }
                         if (mask_pos && !m && s.type != K::scc && !is_uniform_bool(st, s))
                         {
-                            return false; // a number used as a mask
+                            why |= lane_blocker::number_as_mask;
                         }
                     }
 
                     // Register effects.
                     const bool cmp = ins.op == Op::v_cmp || ins.op == Op::v_cmp_class;
+                    const bool writes_exec = ins.dst.isExec() || ins.sdst.isExec() || is_saveexec(ins.op) ||
+                                             (cmp && ins.updates_exec);
+                    // Lanes only leave EXEC.
+                    const bool shrinks_exec =
+                        ins.op == Op::s_and_saveexec || ins.op == Op::s_andn1_saveexec || (cmp && ins.updates_exec) ||
+                        (ins.dst.isExec() && ((ins.op == Op::s_and && (ins.src[0].isExec() || ins.src[1].isExec())) ||
+                                              (ins.op == Op::s_andn2 && ins.src[0].isExec())));
+                    bool lane_result = true;
+                    bool loose_result = true;
+                    if (per_thread)
+                    {
+                        const bool l0 = ins.src_count > 0u && lane_src(st, ins.src[0]);
+                        const bool l1 = ins.src_count > 1u && lane_src(st, ins.src[1]);
+                        const bool o0 = ins.src_count > 0u && loose_src(st, ins.src[0]);
+                        const bool o1 = ins.src_count > 1u && loose_src(st, ins.src[1]);
+                        switch (ins.op)
+                        {
+                        case Op::s_mov: case Op::s_mov_b64:
+                            lane_result = l0;
+                            loose_result = o0;
+                            break;
+                        case Op::s_cselect:
+                            lane_result = l0 || l1 || (st.mask[kScc] && st.lane[kScc]);
+                            loose_result = o0 || o1;
+                            break;
+                        case Op::s_and:
+                            lane_result = l0 || l1;
+                            loose_result = o0 && o1;
+                            break;
+                        case Op::s_andn2:
+                            lane_result = l0 || l1;
+                            loose_result = o0;
+                            break;
+                        case Op::s_or: case Op::s_xor:
+                            // Masks made under different EXECs do not combine into a uniform one.
+                            lane_result = l0 || l1 || o0 || o1;
+                            loose_result = o0 || o1;
+                            break;
+                        case Op::s_not: case Op::s_nand: case Op::s_nor: case Op::s_xnor: case Op::s_orn2:
+                            lane_result = l0 || l1;
+                            break;
+                        default:
+                            break;
+                        }
+                        if (is_saveexec(ins.op))
+                        {
+                            lane_result = false; // the old EXEC: set for every lane it was made for
+                        }
+                        if (cmp)
+                        {
+                            // A compare of uniform values is EXEC & <condition>.
+                            lane_result = ins.has_dpp16 || ins.has_dpp8 || ins.has_sdwa;
+                            for (uint8_t i = 0; i < ins.src_count; ++i)
+                            {
+                                lane_result = lane_result || !uniform_src(st, ins.src[i]);
+                            }
+                            loose_result = lane_result;
+                        }
+                        if (ins.dst.type == K::vgpr)
+                        {
+                            bool uniform = is_pure_valu(ins);
+                            for (uint8_t i = 0; uniform && i < ins.src_count; ++i)
+                            {
+                                uniform = uniform_src(st, ins.src[i]);
+                            }
+                            for (uint32_t d = 0; d < std::max<uint32_t>(1u, ins.dst.dwords); ++d)
+                            {
+                                if (ins.dst.reg + d < st.vvar.size()) st.vvar[ins.dst.reg + d] = !uniform;
+                            }
+                        }
+                        if (ins.op >= Op::s_mov && !isScalarOp(ins.op) && !is_pure_valu(ins))
+                        {
+                            // Memory, image and multi-register results.
+                            for (const uint32_t base : {uint32_t{ins.vdata}, uint32_t{ins.vdst}, uint32_t{ins.dst.reg}})
+                            {
+                                for (uint32_t d = 0; d < 4u && base + d < st.vvar.size(); ++d) st.vvar[base + d] = true;
+                            }
+                        }
+                    }
+                    auto set_form = [&](const ir::ValueRef& r, bool lane, bool loose) {
+                        regs_of(r, [&](uint32_t g) {
+                            st.lane[g] = lane;
+                            st.loose[g] = loose;
+                        });
+                        if (r.isVcc())
+                        {
+                            st.lane[kVcc] = lane;
+                            st.loose[kVcc] = loose;
+                        }
+                    };
                     if (cmp)
                     {
                         set_regs(st, ins.dst, true, true);
                         set_regs(st, ins.sdst, true, true);
+                        set_form(ins.dst, lane_result, loose_result);
+                        set_form(ins.sdst, lane_result, loose_result);
                     }
                     else
                     {
                         const bool m = is_saveexec(ins.op) || (logic && any_mask_src);
                         set_regs(st, ins.dst, m, !(logic && !m && all_uniform_bool));
                         set_regs(st, ins.sdst, ins.has_carry_out, true);
+                        set_form(ins.dst, lane_result, loose_result);
+                        set_form(ins.sdst, true, true);
                     }
                     if (is_logic_scc(ins.op))
                     {
                         st.mask[kScc] = is_saveexec(ins.op) || ins.dst.isMaskSpecial() || any_mask_src;
+                        // "Any lane" of the new EXEC is no more than an EXEC-skip test.
+                        st.lane[kScc] = (lane_result || loose_result) && !is_saveexec(ins.op) && !ins.dst.isExec();
                     }
                     else if (sets_scc_numeric(ins.op))
                     {
                         st.mask[kScc] = false;
                     }
-                    return true;
+                    if (writes_exec)
+                    {
+                        st.exec_written = st.exec_written || ins.op != Op::s_wqm;
+                        st.loose.set();
+                        if (!shrinks_exec) st.vvar.set(); // lanes whose registers were never written join
+                    }
+                    return why;
                 };
 
+                uint32_t blockers = 0u;
                 std::unordered_map<uint32_t, size_t> index_of;
                 for (size_t b = 0; b < prog_.blocks.size(); ++b) index_of.emplace(prog_.blocks[b].id, b);
                 std::vector<State> in(prog_.blocks.size());
                 if (!in.empty())
                 {
                     in[0].varied.set(); // user data and system SGPRs are numbers
+                    in[0].lane.set();
+                    in[0].loose.set();
+                    in[0].vvar.set();
                 }
                 std::vector<bool> queued(prog_.blocks.size(), true);
                 std::vector<size_t> work;
@@ -1170,16 +1526,27 @@ namespace ame::shader
                     work.pop_back();
                     queued[b] = false;
                     State st = in[b];
-                    for (const auto& ins : prog_.blocks[b].insts)
+                    bool back_edge = false;
+                    if (const auto& target = prog_.blocks[b].branch_target_block)
                     {
-                        if (!step(st, ins)) return false;
+                        const auto it = index_of.find(*target);
+                        back_edge = it != index_of.end() && it->second <= b;
+                    }
+                    const auto& insts = prog_.blocks[b].insts;
+                    for (size_t i = 0; i < insts.size(); ++i)
+                    {
+                        blockers |= step(st, insts[i], back_edge && i + 1u == insts.size());
+                        if (blockers != 0u && !per_thread) return blockers;
                     }
                     for (const auto& succ : {prog_.blocks[b].fallthrough_block, prog_.blocks[b].branch_target_block})
                     {
                         if (!succ) continue;
                         const auto it = index_of.find(*succ);
                         if (it == index_of.end()) continue;
-                        const State merged{in[it->second].mask | st.mask, in[it->second].varied | st.varied};
+                        const State merged{in[it->second].mask | st.mask, in[it->second].varied | st.varied,
+                                           in[it->second].lane | st.lane, in[it->second].loose | st.loose,
+                                           in[it->second].vvar | st.vvar,
+                                           in[it->second].exec_written || st.exec_written};
                         if (merged != in[it->second])
                         {
                             in[it->second] = merged;
@@ -1191,7 +1558,250 @@ namespace ame::shader
                         }
                     }
                 }
-                return true;
+                return blockers;
+            }
+
+            static bool perThreadDisabled() noexcept
+            {
+                const char* v = std::getenv("AME_SHADER_PER_THREAD");
+                return v != nullptr && v[0] == '0';
+            }
+
+            static bool writesExec(const ir::Instruction& ins) noexcept
+            {
+                using Op = ir::OpKind;
+                return ins.dst.isExec() || ins.sdst.isExec() || (ins.op >= Op::s_and_saveexec && ins.op <= Op::s_orn1_saveexec) ||
+                       ins.op == Op::s_andn2_wrexec || ins.op == Op::s_andn1_wrexec || ins.op == Op::s_wqm ||
+                       ((ins.op == Op::v_cmp || ins.op == Op::v_cmp_class) && ins.updates_exec);
+            }
+
+            // Steps of a wave reduction as the compiler lowers WaveActiveSum / BitOr / Min / ...: a register combined
+            // with a lane permutation of itself (`v_or_b32 v1, v1, v1 dpp`), and `v_permlanex16_b32 v2, v1` feeding
+            // the same combine in the next instruction. The lanes they pull in hold the reduction's identity when
+            // they are not running, so for a lane alone in its wave each step leaves the register as it is.
+            void findWaveReductions()
+            {
+                using Op = ir::OpKind;
+                using K = ir::ValueRef::Kind;
+                for (const auto& bb : prog_.blocks)
+                {
+                    for (size_t i = 0; i < bb.insts.size(); ++i)
+                    {
+                        const auto& ins = bb.insts[i];
+                        if ((ins.has_dpp16 || ins.has_dpp8) && ins.src_count == 2u && ins.dst.type == K::vgpr &&
+                            ins.src[0].type == K::vgpr && ins.src[1].type == K::vgpr && ins.src[0].reg == ins.dst.reg &&
+                            ins.src[1].reg == ins.dst.reg && !ins.has_sdwa)
+                        {
+                            reduction_steps_.insert(&ins);
+                            continue;
+                        }
+                        if ((ins.op != Op::v_permlanex16_b32 && ins.op != Op::v_permlane16_b32) || i + 1u >= bb.insts.size() ||
+                            ins.dst.type != K::vgpr || ins.src[0].type != K::vgpr)
+                        {
+                            continue;
+                        }
+                        const auto& next = bb.insts[i + 1u];
+                        const uint32_t acc = ins.src[0].reg;
+                        const uint32_t tmp = ins.dst.reg;
+                        if (next.src_count == 2u && next.dst.type == K::vgpr && next.dst.reg == acc && tmp != acc &&
+                            !next.has_dpp16 && !next.has_dpp8 && !next.has_sdwa && next.src[0].type == K::vgpr &&
+                            next.src[1].type == K::vgpr &&
+                            ((next.src[0].reg == tmp && next.src[1].reg == acc) ||
+                             (next.src[0].reg == acc && next.src[1].reg == tmp)))
+                        {
+                            reduction_steps_.insert(&ins);
+                            reduction_steps_.insert(&next);
+                        }
+                    }
+                }
+            }
+
+            // Per-thread programs branch on the thread's own EXEC bit, so past an EXEC-skip branch the bit is set until
+            // EXEC is next written. Collects the instructions that always run with it set (exec_true_): their
+            // results need no EXEC select and their memory accesses no guard. A forward must-analysis.
+            void findExecTrue()
+            {
+                using Op = ir::OpKind;
+                struct State
+                {
+                    bool exec{true};     // the thread's EXEC bit is set
+                    bool scc_exec{true}; // SCC is "EXEC != 0"
+                    bool reached{false};
+                };
+                const size_t n = prog_.blocks.size();
+                if (n == 0u) return;
+                std::unordered_map<uint32_t, size_t> index_of;
+                for (size_t b = 0; b < n; ++b) index_of.emplace(prog_.blocks[b].id, b);
+                auto step = [](State& st, const ir::Instruction& ins) {
+                    const bool saveexec = (ins.op >= Op::s_and_saveexec && ins.op <= Op::s_orn1_saveexec) ||
+                                          ins.op == Op::s_andn2_wrexec || ins.op == Op::s_andn1_wrexec;
+                    const bool salu = ins.op >= Op::s_mov && ins.op <= Op::s_bfm_b64;
+                    if (writesExec(ins))
+                    {
+                        st.exec = false;
+                        // SALU logic sets SCC to "result != 0"; s_mov and v_cmpx leave it.
+                        st.scc_exec = saveexec || (ins.dst.isExec() && ins.op >= Op::s_and && ins.op <= Op::s_xnor);
+                    }
+                    else if ((salu && !keepsScc(ins.op)) || ins.dst.type == ir::ValueRef::Kind::scc ||
+                             ins.sdst.type == ir::ValueRef::Kind::scc)
+                    {
+                        st.scc_exec = false;
+                    }
+                };
+                std::vector<State> in(n);
+                in[0] = State{!hasComputeDispatchLimits(), false, true};
+                std::vector<size_t> work{0u};
+                auto flow = [&](const std::optional<uint32_t>& succ, State st) {
+                    if (!succ) return;
+                    const auto it = index_of.find(*succ);
+                    if (it == index_of.end()) return;
+                    State& dst = in[it->second];
+                    const State merged = dst.reached ? State{dst.exec && st.exec, dst.scc_exec && st.scc_exec, true}
+                                                     : State{st.exec, st.scc_exec, true};
+                    if (merged.exec != dst.exec || merged.scc_exec != dst.scc_exec || !dst.reached)
+                    {
+                        dst = merged;
+                        work.push_back(it->second);
+                    }
+                };
+                while (!work.empty())
+                {
+                    const size_t b = work.back();
+                    work.pop_back();
+                    State st = in[b];
+                    const auto& bb = prog_.blocks[b];
+                    for (const auto& ins : bb.insts) step(st, ins);
+                    State taken = st;
+                    State fall = st;
+                    if (!bb.insts.empty())
+                    {
+                        switch (bb.insts.back().op)
+                        {
+                        case Op::cbranch_execz:
+                            taken.exec = false;
+                            fall.exec = true;
+                            break;
+                        case Op::cbranch_execnz:
+                            taken.exec = true;
+                            fall.exec = false;
+                            break;
+                        case Op::cbranch_scc1:
+                            if (st.scc_exec)
+                            {
+                                taken.exec = true;
+                                fall.exec = false;
+                            }
+                            break;
+                        case Op::cbranch_scc0:
+                            if (st.scc_exec)
+                            {
+                                taken.exec = false;
+                                fall.exec = true;
+                            }
+                            break;
+                        default:
+                            break;
+                        }
+                    }
+                    flow(bb.branch_target_block, taken);
+                    flow(bb.fallthrough_block, fall);
+                }
+                for (size_t b = 0; b < n; ++b)
+                {
+                    if (!in[b].reached) continue;
+                    State st = in[b];
+                    for (const auto& ins : prog_.blocks[b].insts)
+                    {
+                        if (st.exec) exec_true_.insert(&ins);
+                        step(st, ins);
+                    }
+                }
+            }
+
+            // Removes `if (true)` selections whose merge block has no other predecessor: the EXEC guards of
+            // instructions that run with EXEC known set.
+            void foldTrueSelections()
+            {
+                struct Inst
+                {
+                    size_t at;
+                    uint16_t op;
+                    uint16_t wc;
+                };
+                std::vector<Inst> insts;
+                for (size_t i = 0; i < body_.size();)
+                {
+                    const uint16_t wc = static_cast<uint16_t>(body_[i] >> 16);
+                    insts.push_back({i, static_cast<uint16_t>(body_[i] & 0xFFFFu), wc});
+                    i += std::max<uint16_t>(wc, 1u);
+                }
+                std::unordered_map<uint32_t, uint32_t> refs;
+                std::unordered_map<uint32_t, size_t> label_at;
+                for (size_t k = 0; k < insts.size(); ++k)
+                {
+                    const uint32_t* w = &body_[insts[k].at];
+                    switch (insts[k].op)
+                    {
+                    case spv::OpLabel:
+                        label_at[w[1]] = k;
+                        break;
+                    case spv::OpBranch:
+                    case spv::OpSelectionMerge:
+                        ++refs[w[1]];
+                        break;
+                    case spv::OpLoopMerge:
+                        ++refs[w[1]];
+                        ++refs[w[2]];
+                        break;
+                    case spv::OpBranchConditional:
+                        ++refs[w[2]];
+                        ++refs[w[3]];
+                        break;
+                    case spv::OpSwitch:
+                        ++refs[w[2]];
+                        for (uint32_t o = 4; o < insts[k].wc; o += 2u) ++refs[w[o]];
+                        break;
+                    case spv::OpPhi:
+                        for (uint32_t o = 4; o < insts[k].wc; o += 2u) refs[w[o]] += 2u; // never folded
+                        break;
+                    default:
+                        break;
+                    }
+                }
+                std::vector<bool> dead(insts.size(), false);
+                bool any = false;
+                for (size_t k = 0; k + 2u < insts.size(); ++k)
+                {
+                    if (insts[k].op != spv::OpSelectionMerge || insts[k + 1u].op != spv::OpBranchConditional ||
+                        insts[k + 1u].wc != 4u || insts[k + 2u].op != spv::OpLabel)
+                    {
+                        continue;
+                    }
+                    const uint32_t merge = body_[insts[k].at + 1u];
+                    const uint32_t* br = &body_[insts[k + 1u].at];
+                    const uint32_t then_lbl = body_[insts[k + 2u].at + 1u];
+                    if (br[1] != const_true_ || br[2] != then_lbl || br[3] != merge || refs[then_lbl] != 1u ||
+                        refs[merge] != 3u)
+                    {
+                        continue;
+                    }
+                    const auto it = label_at.find(merge);
+                    if (it == label_at.end() || it->second == 0u) continue;
+                    const size_t m = it->second;
+                    if (insts[m - 1u].op != spv::OpBranch || body_[insts[m - 1u].at + 1u] != merge) continue;
+                    dead[k] = dead[k + 1u] = dead[k + 2u] = dead[m - 1u] = dead[m] = true;
+                    any = true;
+                }
+                if (!any) return;
+                std::vector<uint32_t> out;
+                out.reserve(body_.size());
+                for (size_t k = 0; k < insts.size(); ++k)
+                {
+                    if (dead[k]) continue;
+                    out.insert(out.end(), body_.begin() + static_cast<std::ptrdiff_t>(insts[k].at),
+                               body_.begin() + static_cast<std::ptrdiff_t>(insts[k].at + insts[k].wc));
+                }
+                body_ = std::move(out);
             }
 
             // SGPRs only differ between the banks where a waterfall made them per lane (and SCC where it was computed
@@ -1236,32 +1846,53 @@ namespace ame::shader
                 return {ins.dst.reg, std::max<uint32_t>(ins.dst.dwords, wide ? 2u : 1u)};
             }
 
+            bool needsSgprMask(uint32_t reg) const noexcept
+            {
+                return reg < mask_read_sgprs_.size() && mask_read_sgprs_[reg];
+            }
+
             // SGPRs whose lane-mask view (s_mask_) can reach a mask consumer: v_cndmask / carry-in selectors and
-            // EXEC / VCC writes, through the SALU logic that copies mask views. Dual-bank code only keeps those
-            // views current (each refresh is a few instructions per bank).
+            // EXEC / VCC writes, through the SALU logic that copies mask views. Only those SGPRs allocate and
+            // maintain s_mask_ variables, avoiding dead bit-extract refreshes on integer SGPRs.
+            //
+            // On native (non-dual) targets s_regs_ already holds all lane bits, so s_mask_[r] is purely an
+            // optimization: we drop it for SGPRs heavily written by integer ALU/SMEM where eager refresh costs more
+            // than lazy bit extraction at readMask() sites.
             void findMaskReadSgprs()
             {
                 using Op = ir::OpKind;
                 mask_read_sgprs_.assign(128u, false);
+                auto is_mask_logic = [](Op op) {
+                    return op == Op::s_mov || op == Op::s_mov_b64 || op == Op::s_cmov || op == Op::s_cselect ||
+                           op == Op::s_not || (op >= Op::s_and && op <= Op::s_xnor);
+                };
+                auto is_full_mask = [&](const ir::Instruction& ins) {
+                    if (ins.op == Op::s_mov) return opts_.wave32;
+                    if (ins.op == Op::s_mov_b64) return true;
+                    return opts_.wave32 || ins.dst.dwords >= 2u;
+                };
+                auto is_saveexec_or_wrexec = [](Op op) {
+                    return (op >= Op::s_and_saveexec && op <= Op::s_orn1_saveexec) ||
+                           op == Op::s_andn2_wrexec || op == Op::s_andn1_wrexec;
+                };
                 auto add = [&](const ir::ValueRef& r, bool& changed) {
-                    if (r.type != ir::ValueRef::Kind::sgpr) return;
-                    for (uint32_t d = 0; d < std::max<uint32_t>(2u, r.dwords) && r.reg + d < 128u; ++d)
+                    if (r.type != ir::ValueRef::Kind::sgpr || r.reg >= 128u) return;
+                    if (!mask_read_sgprs_[r.reg])
                     {
-                        if (!mask_read_sgprs_[r.reg + d])
-                        {
-                            mask_read_sgprs_[r.reg + d] = true;
-                            changed = true;
-                        }
+                        mask_read_sgprs_[r.reg] = true;
+                        changed = true;
+                    }
+                    // On dual-bank wave64, keep the conservative 2-dword pair coverage if a wide ref appears.
+                    if (dual_ && !opts_.wave32 && r.reg + 1u < 128u && !mask_read_sgprs_[r.reg + 1u])
+                    {
+                        mask_read_sgprs_[r.reg + 1u] = true;
+                        changed = true;
                     }
                 };
-                auto read = [&](const ir::ValueRef& r) {
-                    if (r.type != ir::ValueRef::Kind::sgpr) return false;
-                    for (uint32_t d = 0; d < std::max<uint32_t>(1u, r.dwords) && r.reg + d < 128u; ++d)
-                    {
-                        if (mask_read_sgprs_[r.reg + d]) return true;
-                    }
-                    return false;
+                auto is_marked = [&](const ir::ValueRef& r) {
+                    return r.type == ir::ValueRef::Kind::sgpr && r.reg < 128u && mask_read_sgprs_[r.reg];
                 };
+
                 for (bool changed = true; changed;)
                 {
                     changed = false;
@@ -1276,13 +1907,135 @@ namespace ame::shader
                                 add(ins.src[2], changed);
                                 continue;
                             }
-                            const bool scalar = (ins.op >= Op::s_mov && ins.op <= Op::s_bfm_b64);
-                            if (scalar && (ins.dst.isMaskSpecial() || read(ins.dst) ||
-                                           (ins.op >= Op::s_and_saveexec && ins.op <= Op::s_orn1_saveexec) ||
-                                           ins.op == Op::s_andn2_wrexec || ins.op == Op::s_andn1_wrexec))
+                            if (is_saveexec_or_wrexec(ins.op) && ins.src_count > 0u)
+                            {
+                                add(ins.src[0], changed);
+                                continue;
+                            }
+                            if (is_mask_logic(ins.op) && is_full_mask(ins) &&
+                                (ins.dst.isMaskSpecial() || is_marked(ins.dst)))
                             {
                                 for (uint8_t i = 0; i < ins.src_count; ++i) add(ins.src[i], changed);
+                                if (ins.op == Op::s_cmov) add(ins.dst, changed);
                             }
+                        }
+                    }
+                }
+
+                if (dual_) return;
+
+                // Profitability filter on native targets where s_regs_ already holds the full wave mask:
+                // compare eager s_mask_ maintenance cost against lazy maskBitFromWords() at readMask() sites.
+                std::array<uint32_t, 128> bool_w{};
+                std::array<uint32_t, 128> bitop_w{};
+                std::array<uint32_t, 128> refresh_w{};
+                for (const auto& bb : prog_.blocks)
+                {
+                    for (const auto& ins : bb.insts)
+                    {
+                        if (ins.sdst.type == ir::ValueRef::Kind::sgpr && ins.sdst.reg < 128u)
+                        {
+                            ++bool_w[ins.sdst.reg];
+                        }
+                        if (is_saveexec_or_wrexec(ins.op))
+                        {
+                            if (ins.dst.type == ir::ValueRef::Kind::sgpr && ins.dst.reg < 128u)
+                            {
+                                ++bool_w[ins.dst.reg];
+                            }
+                            continue;
+                        }
+                        if (is_mask_logic(ins.op) && is_full_mask(ins) &&
+                            ins.dst.type == ir::ValueRef::Kind::sgpr && ins.dst.reg < 128u)
+                        {
+                            const bool mov_imm = (ins.op == Op::s_mov || ins.op == Op::s_mov_b64) &&
+                                                 !(ins.src[0].isMaskSpecial() ||
+                                                   ins.src[0].type == ir::ValueRef::Kind::sgpr);
+                            if (mov_imm)
+                            {
+                                ++refresh_w[ins.dst.reg];
+                            }
+                            else
+                            {
+                                ++bitop_w[ins.dst.reg];
+                                for (uint8_t i = 0; i < ins.src_count; ++i)
+                                {
+                                    if (ins.src[i].isMaskSpecial())
+                                    {
+                                        ++bool_w[ins.dst.reg];
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        const auto [first, count] =
+                            (ins.op == Op::v_readfirstlane_b32 || ins.op == Op::v_readlane_b32)
+                                ? std::pair<uint32_t, uint32_t>{ins.dst.reg, 1u}
+                                : scalarWrites(ins);
+                        for (uint32_t r = first; r < first + count && r < 128u; ++r)
+                        {
+                            ++refresh_w[r];
+                            if (!opts_.wave32 && r > 0u) ++refresh_w[r - 1u];
+                        }
+                    }
+                }
+
+                const uint32_t extract_cost = opts_.wave32 ? 3u : 6u;
+                for (bool changed = true; changed;)
+                {
+                    changed = false;
+                    std::array<uint32_t, 128> mask_r{};
+                    for (const auto& bb : prog_.blocks)
+                    {
+                        for (const auto& ins : bb.insts)
+                        {
+                            const bool selector = ins.op == Op::v_cndmask || ins.op == Op::v_add_co_ci_u32 ||
+                                                  ins.op == Op::v_sub_co_ci_u32 || ins.op == Op::v_subrev_co_ci_u32;
+                            if (selector && ins.src_count > 2u && ins.src[2].type == ir::ValueRef::Kind::sgpr &&
+                                ins.src[2].reg < 128u)
+                            {
+                                ++mask_r[ins.src[2].reg];
+                                continue;
+                            }
+                            if (is_saveexec_or_wrexec(ins.op) && ins.src_count > 0u &&
+                                ins.src[0].type == ir::ValueRef::Kind::sgpr && ins.src[0].reg < 128u)
+                            {
+                                ++mask_r[ins.src[0].reg];
+                                continue;
+                            }
+                            if (is_mask_logic(ins.op) && is_full_mask(ins) &&
+                                (ins.dst.isMaskSpecial() || is_marked(ins.dst)))
+                            {
+                                for (uint8_t i = 0; i < ins.src_count; ++i)
+                                {
+                                    if (ins.src[i].type == ir::ValueRef::Kind::sgpr && ins.src[i].reg < 128u)
+                                    {
+                                        ++mask_r[ins.src[i].reg];
+                                    }
+                                }
+                                if (ins.op == Op::s_cmov && ins.dst.type == ir::ValueRef::Kind::sgpr &&
+                                    ins.dst.reg < 128u)
+                                {
+                                    ++mask_r[ins.dst.reg];
+                                }
+                            }
+                        }
+                    }
+
+                    for (uint32_t r = 0; r < 128u; ++r)
+                    {
+                        if (!mask_read_sgprs_[r]) continue;
+                        const uint64_t keep_cost =
+                            static_cast<uint64_t>(refresh_w[r]) * (extract_cost + 1u) +
+                            static_cast<uint64_t>(bitop_w[r]) * 2u;
+                        const uint64_t drop_cost =
+                            static_cast<uint64_t>(mask_r[r]) * extract_cost +
+                            static_cast<uint64_t>(bool_w[r]) * 3u;
+                        if (mask_r[r] == 0u || keep_cost > drop_cost)
+                        {
+                            mask_read_sgprs_[r] = false;
+                            changed = true;
                         }
                     }
                 }
@@ -1342,8 +2095,9 @@ namespace ame::shader
 
             bool bankUniform(const ir::Instruction& ins) const
             {
-                if (!isScalarOp(ins.op) || lane_scc_ || (ins.op >= ir::OpKind::s_and_saveexec &&
-                                                           ins.op <= ir::OpKind::s_orn1_saveexec))
+                if (!isScalarOp(ins.op) || lane_scc_ ||
+                    (ins.op >= ir::OpKind::s_and_saveexec && ins.op <= ir::OpKind::s_orn1_saveexec) ||
+                    ins.op == ir::OpKind::s_andn2_wrexec || ins.op == ir::OpKind::s_andn1_wrexec)
                 {
                     return false;
                 }
@@ -1440,16 +2194,21 @@ namespace ame::shader
                 };
                 const uint32_t c0 = constU32(0u);
                 other_.v.resize(num_vgprs_);
+                other_.pending_vgpr_orig.assign(num_vgprs_, 0u);
+                other_.pending_vgpr_list.clear();
                 for (auto& id : other_.v)
                 {
                     id = var(ty_ptr_fn_u32_, c0);
                 }
                 other_.s.resize(num_sgprs_);
-                other_.smask.resize(num_sgprs_);
+                other_.smask.assign(num_sgprs_, 0u);
                 for (uint32_t i = 0; i < num_sgprs_; ++i)
                 {
                     other_.s[i] = var(ty_ptr_fn_u32_, c0);
-                    other_.smask[i] = var(ty_ptr_fn_bool_, const_false_);
+                    if (needsSgprMask(i))
+                    {
+                        other_.smask[i] = var(ty_ptr_fn_bool_, const_false_);
+                    }
                 }
                 other_.vcc = var(ty_ptr_fn_bool_, const_false_);
                 other_.exec = var(ty_ptr_fn_bool_, const_true_);
@@ -1464,6 +2223,8 @@ namespace ame::shader
                     return;
                 }
                 std::swap(v_regs_, other_.v);
+                std::swap(pending_vgpr_orig_, other_.pending_vgpr_orig);
+                std::swap(pending_vgpr_list_, other_.pending_vgpr_list);
                 std::swap(s_regs_, other_.s);
                 std::swap(s_mask_, other_.smask);
                 std::swap(vcc_var_, other_.vcc);
@@ -1564,6 +2325,11 @@ namespace ame::shader
             // Per-lane bit of a wave mask held as (lo, hi) dwords.
             uint32_t maskBitFromWords(uint32_t lo, uint32_t hi)
             {
+                if (thread_)
+                {
+                    return emitBinop(spv::OpINotEqual, ty_bool_, emitBinop(spv::OpBitwiseAnd, ty_u32_, lo, constU32(1u)),
+                                      constU32(0u));
+                }
                 if (dual_)
                 {
                     const uint32_t word = (bank_ == 0u) ? lo : hi;
@@ -1589,7 +2355,7 @@ namespace ame::shader
             void refreshSgprMask(uint32_t r)
             {
                 auto refresh = [&](uint32_t base) {
-                    if (base >= num_sgprs_ || (dual_ && !(base < mask_read_sgprs_.size() && mask_read_sgprs_[base])))
+                    if (base >= num_sgprs_ || s_mask_[base] == 0u)
                     {
                         return;
                     }
@@ -1638,7 +2404,11 @@ namespace ame::shader
                 case ir::ValueRef::Kind::vcc_lo:
                     return emitLoad(ty_bool_, vcc_var_);
                 case ir::ValueRef::Kind::sgpr:
-                    return emitLoad(ty_bool_, s_mask_[ref.reg]);
+                    if (s_mask_[ref.reg] != 0u)
+                    {
+                        return emitLoad(ty_bool_, s_mask_[ref.reg]);
+                    }
+                    return maskBitFromWords(readU32(ref), opts_.wave32 ? constU32(0u) : readU32Hi(ref));
                 case ir::ValueRef::Kind::scc:
                     return emitLoad(ty_bool_, scc_var_);
                 case ir::ValueRef::Kind::vccz:
@@ -1678,20 +2448,21 @@ namespace ame::shader
                             emitStore(s_regs_[reg], emitBallotWord(bval, 0u));
                             bank_merges_.push_back({reg, bank_});
                         }
-                        emitStore(s_mask_[dst.reg], bval);
+                        if (s_mask_[dst.reg] != 0u)
+                        {
+                            emitStore(s_mask_[dst.reg], bval);
+                        }
                         return;
                     }
-                    const uint32_t bal = emitBallot(bval);
-                    const uint32_t lo = allocId();
-                    pushInst(body_, spv::OpCompositeExtract, {ty_u32_, lo, bal, 0u});
-                    emitStore(s_regs_[dst.reg], lo);
+                    emitStore(s_regs_[dst.reg], emitBallotWord(bval, 0u));
                     if (!opts_.wave32 && dst.reg + 1u < num_sgprs_)
                     {
-                        const uint32_t hi = allocId();
-                        pushInst(body_, spv::OpCompositeExtract, {ty_u32_, hi, bal, 1u});
-                        emitStore(s_regs_[dst.reg + 1u], hi);
+                        emitStore(s_regs_[dst.reg + 1u], emitBallotWord(bval, 1u));
                     }
-                    emitStore(s_mask_[dst.reg], bval);
+                    if (s_mask_[dst.reg] != 0u)
+                    {
+                        emitStore(s_mask_[dst.reg], bval);
+                    }
                 }
             }
 
@@ -1702,7 +2473,10 @@ namespace ame::shader
                     emitStore(s_regs_[dst.reg], val);
                     if (mask_override != 0)
                     {
-                        emitStore(s_mask_[dst.reg], mask_override);
+                        if (s_mask_[dst.reg] != 0u)
+                        {
+                            emitStore(s_mask_[dst.reg], mask_override);
+                        }
                     }
                     else
                     {
@@ -1753,8 +2527,91 @@ namespace ame::shader
                 }
             }
 
+            bool allowsDeferredVgprWrite(const ir::Instruction& ins) const noexcept
+            {
+                using Op = ir::OpKind;
+                if (ins.has_dpp16 || ins.has_dpp8) return false;
+                if (ins.dst.isExec() || ins.sdst.isExec()) return false;
+                switch (ins.op)
+                {
+                case Op::nop:
+                case Op::wait_vscnt:
+                case Op::s_mov:
+                case Op::s_mov_b64:
+                case Op::s_cmov:
+                case Op::s_cselect:
+                case Op::s_not:
+                case Op::s_abs_i32:
+                case Op::s_brev:
+                case Op::s_wqm:
+                case Op::s_bcnt1_i32_b64:
+                case Op::s_ff1_i32_b64:
+                case Op::s_lshl_b64:
+                case Op::s_lshr_b64:
+                case Op::s_bfm_b64:
+                case Op::s_getpc_b64:
+                case Op::v_mbcnt_lo_u32_b32:
+                case Op::v_mbcnt_hi_u32_b32:
+                case Op::v_fma_mix_f32:
+                case Op::v_fma_mixlo_f16:
+                case Op::v_fma_mixhi_f16:
+                    return true;
+                case Op::v_cmp:
+                case Op::v_cmp_class:
+                    return !ins.updates_exec;
+                default:
+                    break;
+                }
+                if (ins.op >= Op::s_add_u32 && ins.op <= Op::s_xnor) return true;
+                if (ins.op >= Op::s_lshl && ins.op <= Op::s_bitset1_b32) return true;
+                if (ins.op >= Op::v_mov && ins.op <= Op::v_dot4c_i32_i8) return true;
+                if (ins.op >= Op::v_add_u32 && ins.op <= Op::v_trig_preop_f64) return true;
+                if (ins.op >= Op::v_cubeid_f32 && ins.op <= Op::v_ashrrev_i64) return true;
+                return false;
+            }
+
+            void flushPendingVgprs()
+            {
+                if (pending_vgpr_list_.empty()) return;
+                const uint32_t active = emitLoad(ty_bool_, exec_var_);
+                for (const uint16_t idx : pending_vgpr_list_)
+                {
+                    const uint32_t cur = emitLoad(ty_u32_, v_regs_[idx]);
+                    emitStore(v_regs_[idx], emitSelect(ty_u32_, active, cur, pending_vgpr_orig_[idx]));
+                    pending_vgpr_orig_[idx] = 0u;
+                }
+                pending_vgpr_list_.clear();
+            }
+
+            void flushAllPendingVgprs()
+            {
+                flushPendingVgprs();
+                if (dual_)
+                {
+                    const uint32_t cur_bank = bank_;
+                    selectBank(cur_bank ^ 1u);
+                    flushPendingVgprs();
+                    selectBank(cur_bank);
+                }
+            }
+
             void writeVgprU32(uint16_t idx, uint32_t new_u32)
             {
+                if (exec_known_ && dpp_write_en_ == 0u)
+                {
+                    emitStore(v_regs_[idx], new_u32);
+                    return;
+                }
+                if (dpp_write_en_ == 0u && defer_vgpr_writes_)
+                {
+                    if (pending_vgpr_orig_[idx] == 0u)
+                    {
+                        pending_vgpr_orig_[idx] = emitLoad(ty_u32_, v_regs_[idx]);
+                        pending_vgpr_list_.push_back(idx);
+                    }
+                    emitStore(v_regs_[idx], new_u32);
+                    return;
+                }
                 const uint32_t old_val = emitLoad(ty_u32_, v_regs_[idx]);
                 const uint32_t active = (dpp_write_en_ != 0u) ? dpp_write_en_ : emitLoad(ty_bool_, exec_var_);
                 const uint32_t sel = emitSelect(ty_u32_, active, new_u32, old_val);
@@ -2399,6 +3256,10 @@ namespace ame::shader
 
             uint32_t emitWaveLaneId()
             {
+                if (thread_)
+                {
+                    return constU32(0u);
+                }
                 if (dual_)
                 {
                     const uint32_t lane = emitBankLane();
@@ -3070,6 +3931,10 @@ namespace ame::shader
                         count = std::max<uint32_t>(count, static_cast<uint32_t>(b.user_data_dword) + 1u);
                     }
                 }
+                if (hasComputeDispatchLimits())
+                {
+                    count = std::max<uint32_t>(count, kComputeDispatchLimitOffsetDwords + 3u);
+                }
                 count = std::max(count, 1u);
                 const uint32_t arr = allocId();
                 const uint32_t block = allocId();
@@ -3134,6 +3999,8 @@ namespace ame::shader
                     return;
                 }
                 // Initialize v0..v2 from gl_LocalInvocationID
+                std::array<uint32_t, 3> local_xyz{};
+                uint32_t init_exec = const_true_;
                 if (dual_)
                 {
                     // The guest id of this bank's lane, decomposed over the guest workgroup shape. Lanes past the
@@ -3145,13 +4012,17 @@ namespace ame::shader
                     const uint32_t txy = (wx == 1u) ? t : emitBinop(spv::OpUDiv, ty_u32_, t, constU32(wx));
                     const uint32_t y = (wy == 1u) ? constU32(0u) : emitBinop(spv::OpUMod, ty_u32_, txy, constU32(wy));
                     const uint32_t z = (wy == 1u) ? txy : emitBinop(spv::OpUDiv, ty_u32_, txy, constU32(wy));
+                    const uint32_t y_val = (opts_.workgroup_size[1] <= 1u && opts_.workgroup_size[2] <= 1u)
+                                               ? constU32(0u)
+                                               : y;
+                    const uint32_t z_val = (opts_.workgroup_size[2] <= 1u) ? constU32(0u) : z;
+                    local_xyz = {x, y_val, z_val};
                     emitStore(v_regs_[0], x);
-                    emitStore(v_regs_[1], (opts_.workgroup_size[1] <= 1u && opts_.workgroup_size[2] <= 1u) ? constU32(0u) : y);
-                    emitStore(v_regs_[2], (opts_.workgroup_size[2] <= 1u) ? constU32(0u) : z);
+                    emitStore(v_regs_[1], y_val);
+                    emitStore(v_regs_[2], z_val);
                     if (dualGuestInvocations() % 64u != 0u)
                     {
-                        emitStore(exec_var_,
-                                   emitBinop(spv::OpULessThan, ty_bool_, t, constU32(dualGuestInvocations())));
+                        init_exec = emitBinop(spv::OpULessThan, ty_bool_, t, constU32(dualGuestInvocations()));
                     }
                 }
                 else
@@ -3161,11 +4032,53 @@ namespace ame::shader
                     {
                         const uint32_t comp = allocId();
                         pushInst(body_, spv::OpCompositeExtract, {ty_u32_, comp, lid, c});
+                        local_xyz[c] = comp;
                         emitStore(v_regs_[c], comp);
                     }
                 }
 
                 const uint32_t c0 = constU32(0u);
+                const bool need_wgid = opts_.tgid_x_en || plan_.tgid_y_en || plan_.tgid_z_en ||
+                                       (hasComputeDispatchLimits() && user_data_var_ != 0u);
+                const uint32_t wgid = need_wgid ? emitLoad(ty_uvec3_, workgroup_id_var_) : 0u;
+
+                if (hasComputeDispatchLimits() && user_data_var_ != 0u)
+                {
+                    for (uint32_t c = 0; c < 3u; ++c)
+                    {
+                        const uint32_t wg_c = allocId();
+                        pushInst(body_, spv::OpCompositeExtract, {ty_u32_, wg_c, wgid, c});
+                        const uint32_t ws_c = std::max<uint32_t>(1u, opts_.workgroup_size[c]);
+                        uint32_t gid_c = 0;
+                        if (ws_c == 1u)
+                        {
+                            gid_c = wg_c;
+                        }
+                        else
+                        {
+                            const uint32_t base_c = emitBinop(spv::OpIMul, ty_u32_, wg_c, constU32(ws_c));
+                            gid_c = emitBinop(spv::OpIAdd, ty_u32_, base_c, local_xyz[c]);
+                        }
+                        const uint32_t lim_ptr = allocId();
+                        pushInst(body_, spv::OpAccessChain,
+                                 {ty_ptr_pc_u32_, lim_ptr, user_data_var_, c0,
+                                  constU32(kComputeDispatchLimitOffsetDwords + c)});
+                        const uint32_t ok_c = emitBinop(spv::OpULessThan, ty_bool_, gid_c, emitLoad(ty_u32_, lim_ptr));
+                        if (init_exec == const_true_)
+                        {
+                            init_exec = ok_c;
+                        }
+                        else
+                        {
+                            init_exec = emitBinop(spv::OpLogicalAnd, ty_bool_, init_exec, ok_c);
+                        }
+                    }
+                }
+                if (init_exec != const_true_)
+                {
+                    emitStore(exec_var_, init_exec);
+                }
+
                 // Initialize s4..s7 from PushConstants.params[0..3] in oracle ABI mode
                 if (plan_.oracle_abi && push_const_var_ != 0u)
                 {
@@ -3181,7 +4094,6 @@ namespace ame::shader
                 // Initialize s[opts_.user_sgprs..] from gl_WorkGroupID.{x,y,z}
                 if (opts_.tgid_x_en || plan_.tgid_y_en || plan_.tgid_z_en)
                 {
-                    const uint32_t wgid = emitLoad(ty_uvec3_, workgroup_id_var_);
                     uint32_t sys_sgpr = opts_.user_sgprs;
                     auto init_wg_comp = [&](uint32_t comp_idx) {
                         if (sys_sgpr < num_sgprs_)
@@ -3189,8 +4101,11 @@ namespace ame::shader
                             const uint32_t wg_c = allocId();
                             pushInst(body_, spv::OpCompositeExtract, {ty_u32_, wg_c, wgid, comp_idx});
                             emitStore(s_regs_[sys_sgpr], wg_c);
-                            const uint32_t nz = emitBinop(spv::OpINotEqual, ty_bool_, wg_c, c0);
-                            emitStore(s_mask_[sys_sgpr], nz);
+                            if (s_mask_[sys_sgpr] != 0u)
+                            {
+                                const uint32_t nz = emitBinop(spv::OpINotEqual, ty_bool_, wg_c, c0);
+                                emitStore(s_mask_[sys_sgpr], nz);
+                            }
                             ++sys_sgpr;
                         }
                     };
@@ -4080,8 +4995,30 @@ namespace ame::shader
                 {
                     base = makeU64(sgpr(ins.sbase), sgpr(ins.sbase + 1u));
                 }
-                const uint32_t offset = laneAnd(byte_offset, ~3u);
-                const uint32_t va = emitBinop(spv::OpIAdd, u64, base, emitUnop(spv::OpUConvert, u64, offset));
+                uint32_t offset = 0;
+                uint32_t va = 0;
+                if (buffer)
+                {
+                    offset = laneAnd(byte_offset, ~3u);
+                    va = emitBinop(spv::OpIAdd, u64, base, emitUnop(spv::OpUConvert, u64, offset));
+                }
+                else
+                {
+                    // s_load: optional unsigned 32-bit SGPR offset + signed 21-bit immediate, dword-aligned.
+                    va = base;
+                    if (ins.src_count >= 2u && ins.src[1].type != ir::ValueRef::Kind::none &&
+                        ins.src[1].type != ir::ValueRef::Kind::null_reg &&
+                        !(ins.src[1].type == ir::ValueRef::Kind::imm_u32 && ins.src[1].imm == 0u))
+                    {
+                        va = emitBinop(spv::OpIAdd, u64, va, emitUnop(spv::OpUConvert, u64, readU32(ins.src[1])));
+                    }
+                    if (ins.simm != 0)
+                    {
+                        va = emitBinop(spv::OpIAdd, u64, va,
+                                       constU64(static_cast<uint64_t>(static_cast<int64_t>(ins.simm))));
+                    }
+                    va = emitBinop(spv::OpBitwiseAnd, u64, va, constU64(~uint64_t{3u}));
+                }
                 const uint32_t device = emitTranslateGuestAddress(va);
                 const uint32_t mapped = emitBinop(spv::OpINotEqual, ty_bool_, device, constU64(0u));
                 for (uint32_t k = 0; k < ins.data_dwords; ++k)
@@ -4099,7 +5036,15 @@ namespace ame::shader
                     const uint32_t at = (k == 0u) ? device : emitBinop(spv::OpIAdd, u64, device, constU64(4u * k));
                     const uint32_t ptr = emitUnop(spv::OpConvertUToPtr, ptr_ty, at);
                     uint32_t val = allocId();
-                    pushInst(body_, spv::OpLoad, {ty_u32_, val, ptr, spv::MemoryAccessAlignedMask, 4u});
+                    if (ins.glc)
+                    {
+                        pushInst(body_, spv::OpAtomicLoad,
+                                 {ty_u32_, val, ptr, constU32(spv::ScopeDevice), constU32(kMemSemAcquireDevice)});
+                    }
+                    else
+                    {
+                        pushInst(body_, spv::OpLoad, {ty_u32_, val, ptr, spv::MemoryAccessAlignedMask, 4u});
+                    }
                     if (buffer)
                     {
                         const uint32_t end = emitBinop(spv::OpIAdd, ty_u32_, offset, constU32(4u * k + 4u));
@@ -4147,6 +5092,10 @@ namespace ame::shader
                                                            spv::StorageClassStorageBuffer});
                 pushInst(annotations_, spv::OpDecorate, {arr, spv::DecorationArrayStride, elem_bytes});
                 pushInst(annotations_, spv::OpMemberDecorate, {st, 0u, spv::DecorationOffset, 0u});
+                if (coherent_bindings_.contains(binding))
+                {
+                    pushInst(annotations_, spv::OpMemberDecorate, {st, 0u, spv::DecorationCoherent});
+                }
                 pushInst(annotations_, spv::OpDecorate, {st, spv::DecorationBlock});
                 pushInst(annotations_, spv::OpDecorate, {var, spv::DecorationDescriptorSet, 0u});
                 pushInst(annotations_, spv::OpDecorate, {var, spv::DecorationBinding, binding});
@@ -4186,22 +5135,36 @@ namespace ame::shader
                 return access(typePtr(spv::StorageClassStorageBuffer, elem_ty), view, {constU32(0u), idx});
             }
 
-            uint32_t targetLoad(const MemTarget& t, uint32_t ptr)
+            uint32_t targetLoad(const MemTarget& t, uint32_t ptr, bool coherent = false)
             {
                 if (t.device == 0u)
                 {
                     return emitLoad(ty_u32_, ptr);
                 }
                 const uint32_t id = allocId();
-                pushInst(body_, spv::OpLoad, {ty_u32_, id, ptr, spv::MemoryAccessAlignedMask, 4u});
+                if (coherent)
+                {
+                    pushInst(body_, spv::OpAtomicLoad,
+                             {ty_u32_, id, ptr, constU32(spv::ScopeDevice), constU32(kMemSemAcquireDevice)});
+                }
+                else
+                {
+                    pushInst(body_, spv::OpLoad, {ty_u32_, id, ptr, spv::MemoryAccessAlignedMask, 4u});
+                }
                 return id;
             }
 
-            void targetStore(const MemTarget& t, uint32_t ptr, uint32_t val)
+            void targetStore(const MemTarget& t, uint32_t ptr, uint32_t val, bool coherent = false)
             {
                 if (t.device == 0u)
                 {
                     emitStore(ptr, val);
+                    return;
+                }
+                if (coherent)
+                {
+                    pushInst(body_, spv::OpAtomicStore,
+                             {ptr, constU32(spv::ScopeDevice), constU32(kMemSemReleaseDevice), val});
                     return;
                 }
                 pushInst(body_, spv::OpStore, {ptr, val, spv::MemoryAccessAlignedMask, 4u});
@@ -4226,8 +5189,8 @@ namespace ame::shader
                         extensions_.insert("SPV_EXT_shader_atomic_float_min_max");
                         const uint32_t old_val = allocId();
                         pushInst(body_, kind == ir::AtomicKind::fmin ? spv::OpAtomicFMinEXT : spv::OpAtomicFMaxEXT,
-                                  {fty, old_val, fptr, constU32(spv::ScopeDevice), constU32(spv::MemorySemanticsMaskNone),
-                                   emitUnop(spv::OpBitcast, fty, val)});
+                                  {fty, old_val, fptr, constU32(spv::ScopeDevice),
+                                   constU32(kMemSemAcquireReleaseDevice), emitUnop(spv::OpBitcast, fty, val)});
                         return emitUnop(spv::OpBitcast, ity, old_val);
                     }
                 }
@@ -4931,10 +5894,171 @@ namespace ame::shader
                 }
             }
 
+            // Untyped MUBUF (buffer_{load,store}[_sub], buffer_atomic*) through a run-time V# in s[srsrc..srsrc+3]:
+            // decodes BASE/STRIDE/NUM_RECORDS/OOB_SELECT from the SGPRs, translates the guest VA through the address
+            // table, and accesses PhysicalStorageBuffer64. Out-of-bounds or unmapped lanes read 0 and drop writes.
+            bool emitMubufGuest(const ir::Instruction& ins, ir::AtomicKind legacy_atomic_kind, bool is_legacy_atomic,
+                                std::string* error)
+            {
+                using Op = ir::OpKind;
+                if (plan_.addressTable() == nullptr)
+                {
+                    return failMsg(error, "Raw MUBUF address without an address table binding");
+                }
+
+                uint32_t merge_lbl = 0;
+                beginExecGuard(merge_lbl);
+
+                const uint32_t u64 = u64Type();
+                auto sgpr = [&](uint32_t r) { return (r < num_sgprs_) ? emitLoad(ty_u32_, s_regs_[r]) : constU32(0u); };
+                const uint32_t vw0 = sgpr(ins.srsrc);
+                const uint32_t vw1 = sgpr(ins.srsrc + 1u);
+                const uint32_t vw2 = sgpr(ins.srsrc + 2u);
+                const uint32_t vw3 = sgpr(ins.srsrc + 3u);
+
+                const uint32_t base = emitSext48(makeU64(vw0, laneAnd(vw1, 0xFFFFu)));
+                const uint32_t stride =
+                    laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, vw1, constU32(16u)), 0x3FFFu);
+                const uint32_t oob_sel =
+                    laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, vw3, constU32(28u)), 3u);
+                const uint32_t byte_addr = emitMubufByteAddr(ins, 0u, stride);
+
+                const uint32_t index = ins.mubuf_idxen ? emitLoad(ty_u32_, v_regs_[ins.vaddr]) : constU32(0u);
+                const uint32_t idx_ok = emitBinop(spv::OpULessThan, ty_bool_, index, vw2);
+                const uint32_t raw_ok = emitBinop(spv::OpULessThan, ty_bool_, byte_addr, vw2);
+                const uint32_t nz_ok = emitBinop(spv::OpINotEqual, ty_bool_, vw2, constU32(0u));
+
+                uint32_t elem_off = constU32(ins.mubuf_offset);
+                bool has_elem_term = (ins.mubuf_offset != 0u);
+                if (ins.mubuf_offen)
+                {
+                    const uint32_t voff_reg = ins.mubuf_idxen ? (ins.vaddr + 1u) : ins.vaddr;
+                    const uint32_t voff = emitLoad(ty_u32_, v_regs_[voff_reg]);
+                    elem_off = has_elem_term ? emitBinop(spv::OpIAdd, ty_u32_, voff, elem_off) : voff;
+                    has_elem_term = true;
+                }
+                if (ins.src_count >= 3u && ins.src[2].type != ir::ValueRef::Kind::none &&
+                    ins.src[2].type != ir::ValueRef::Kind::null_reg &&
+                    !(ins.src[2].type == ir::ValueRef::Kind::imm_u32 && ins.src[2].imm == 0u))
+                {
+                    const uint32_t soff = readU32(ins.src[2]);
+                    elem_off = has_elem_term ? emitBinop(spv::OpIAdd, ty_u32_, elem_off, soff) : soff;
+                }
+                const uint32_t oob0_ok =
+                    emitBinop(spv::OpLogicalAnd, ty_bool_, idx_ok, emitBinop(spv::OpULessThan, ty_bool_, elem_off, stride));
+                const uint32_t is_oob1 = emitBinop(spv::OpIEqual, ty_bool_, oob_sel, constU32(1u));
+                const uint32_t is_oob2 = emitBinop(spv::OpIEqual, ty_bool_, oob_sel, constU32(2u));
+                const uint32_t is_oob3 = emitBinop(spv::OpIEqual, ty_bool_, oob_sel, constU32(3u));
+                const uint32_t is_raw = emitBinop(
+                    spv::OpLogicalOr, ty_bool_, is_oob3, emitBinop(spv::OpIEqual, ty_bool_, stride, constU32(0u)));
+                const uint32_t in_bounds = emitSelect(
+                    ty_bool_, is_raw, raw_ok,
+                    emitSelect(ty_bool_, is_oob2, nz_ok, emitSelect(ty_bool_, is_oob1, idx_ok, oob0_ok)));
+
+                const uint32_t va = emitBinop(spv::OpIAdd, u64, base, emitUnop(spv::OpUConvert, u64, byte_addr));
+                MemTarget t{};
+                t.device = emitTranslateGuestAddress(va);
+                t.byte_addr = emitUnop(spv::OpUConvert, ty_u32_, va);
+                const uint32_t mapped = emitBinop(spv::OpINotEqual, ty_bool_, t.device, constU64(0u));
+                const uint32_t hit = emitBinop(spv::OpLogicalAnd, ty_bool_, in_bounds, mapped);
+
+                const uint32_t hit_lbl = allocId();
+                const uint32_t miss_lbl = allocId();
+                const uint32_t hit_merge = allocId();
+                pushInst(body_, spv::OpSelectionMerge, {hit_merge, 0u});
+                pushInst(body_, spv::OpBranchConditional, {hit, hit_lbl, miss_lbl});
+
+                pushInst(body_, spv::OpLabel, {hit_lbl});
+                if (ins.op == Op::buffer_load)
+                {
+                    for (uint32_t k = 0; k < ins.data_dwords; ++k)
+                    {
+                        const uint32_t ptr = targetPtr(t, ty_u32_, 4u, k);
+                        emitStore(v_regs_[ins.vdata + k], targetLoad(t, ptr, ins.glc));
+                    }
+                }
+                else if (ins.op == Op::buffer_store)
+                {
+                    for (uint32_t k = 0; k < ins.data_dwords; ++k)
+                    {
+                        const uint32_t ptr = targetPtr(t, ty_u32_, 4u, k);
+                        targetStore(t, ptr, emitLoad(ty_u32_, v_regs_[ins.vdata + k]), ins.glc);
+                    }
+                }
+                else if (ins.op == Op::buffer_load_sub)
+                {
+                    emitStore(v_regs_[ins.vdata],
+                              subdwordLoadResult(ins, targetLoad(t, targetPtr(t, ty_u32_, 4u, 0u), ins.glc), t.byte_addr));
+                }
+                else if (ins.op == Op::buffer_store_sub)
+                {
+                    emitSubdwordStore(targetPtr(t, ty_u32_, 4u, 0u), spv::ScopeDevice, t.byte_addr,
+                                      subdwordStoreValue(ins), ins.mem_bytes);
+                }
+                else if (is_legacy_atomic)
+                {
+                    const uint32_t ptr = targetPtr(t, ty_u32_, 4u, 0u);
+                    const uint32_t val = emitLoad(ty_u32_, v_regs_[ins.vdata]);
+                    const uint32_t cmp = (legacy_atomic_kind == ir::AtomicKind::cmpswap)
+                                             ? emitLoad(ty_u32_, v_regs_[ins.vdata + 1u])
+                                             : 0u;
+                    const uint32_t old_val = emitAtomicRmw(legacy_atomic_kind, ptr, spv::ScopeDevice, val, cmp);
+                    if (ins.glc)
+                    {
+                        emitStore(v_regs_[ins.vdata], old_val);
+                    }
+                }
+                else
+                {
+                    const bool wide = ins.mem_bytes == 8u;
+                    const auto [val, cmp] = atomicOperands(ins, ins.vdata, wide);
+                    const uint32_t old_val = emitTargetAtomic(t, ins.atomic, wide, val, cmp);
+                    if (old_val == 0u)
+                    {
+                        return failMsg(error, "Unsupported raw MUBUF atomic");
+                    }
+                    if (ins.glc)
+                    {
+                        writeAtomicResult(ins.vdata, old_val, wide);
+                    }
+                }
+                pushInst(body_, spv::OpBranch, {hit_merge});
+
+                pushInst(body_, spv::OpLabel, {miss_lbl});
+                if (ins.op == Op::buffer_load)
+                {
+                    for (uint32_t k = 0; k < ins.data_dwords; ++k)
+                    {
+                        emitStore(v_regs_[ins.vdata + k], constU32(0u));
+                    }
+                }
+                else if (ins.op == Op::buffer_load_sub)
+                {
+                    emitStore(v_regs_[ins.vdata], subdwordLoadResult(ins, constU32(0u), t.byte_addr));
+                }
+                else if ((is_legacy_atomic || ins.op == Op::buffer_atomic) && ins.glc)
+                {
+                    emitStore(v_regs_[ins.vdata], constU32(0u));
+                    if (ins.op == Op::buffer_atomic && ins.mem_bytes == 8u && ins.vdata + 1u < num_vgprs_)
+                    {
+                        emitStore(v_regs_[ins.vdata + 1u], constU32(0u));
+                    }
+                }
+                pushInst(body_, spv::OpBranch, {hit_merge});
+
+                pushInst(body_, spv::OpLabel, {hit_merge});
+                endExecGuard(merge_lbl);
+                return true;
+            }
+
             // buffer_{load,store}_{u,s}{byte,short}[_d16[_hi]]
             bool emitBufferSub(const ir::Instruction& ins, std::string* error)
             {
                 const auto* info = plan_.findInst(ins.source_offset);
+                if (info != nullptr && info->raw_address)
+                {
+                    return emitMubufGuest(ins, ir::AtomicKind::add, false, error);
+                }
                 const uint32_t stride = (info != nullptr) ? info->stride_bytes : 0u;
                 const bool is_load = (ins.op == ir::OpKind::buffer_load_sub);
                 const BufRef buf = resolveBuffer(ins, is_load ? 0u : 1u);
@@ -5031,19 +6155,20 @@ namespace ame::shader
                     for (uint32_t k = 0; k < ins.data_dwords; ++k)
                     {
                         const uint32_t ptr = targetPtr(t, ty_u32_, 4u, k);
-                        emitStore(v_regs_[ins.vdata + k], targetLoad(t, ptr));
+                        emitStore(v_regs_[ins.vdata + k], targetLoad(t, ptr, ins.glc));
                     }
                     return true;
                 case Op::global_store:
                     for (uint32_t k = 0; k < ins.data_dwords; ++k)
                     {
                         const uint32_t ptr = targetPtr(t, ty_u32_, 4u, k);
-                        targetStore(t, ptr, emitLoad(ty_u32_, v_regs_[ins.vdata + k]));
+                        targetStore(t, ptr, emitLoad(ty_u32_, v_regs_[ins.vdata + k]), ins.glc);
                     }
                     return true;
                 case Op::global_load_sub:
                     emitStore(v_regs_[ins.vdata],
-                               subdwordLoadResult(ins, targetLoad(t, targetPtr(t, ty_u32_, 4u, 0u)), t.byte_addr));
+                               subdwordLoadResult(ins, targetLoad(t, targetPtr(t, ty_u32_, 4u, 0u), ins.glc),
+                                                  t.byte_addr));
                     return true;
                 case Op::global_store_sub:
                     emitSubdwordStore(targetPtr(t, ty_u32_, 4u, 0u), spv::ScopeDevice, t.byte_addr,
@@ -6071,7 +7196,7 @@ namespace ame::shader
                     const uint32_t cmp = (ins.atomic == ir::AtomicKind::cmpswap)
                                              ? emitLoad(ty_u32_, v_regs_[ins.vdata + 1u])
                                              : 0u;
-                    const uint32_t old_val = emitAtomicRmw(ins.atomic, texel_ptr, spv::ScopeDevice, val, cmp);
+                    const uint32_t old_val = emitAtomicRmw(ins.atomic, texel_ptr, spv::ScopeDevice, val, cmp, 0u, true);
                     if (ins.glc)
                     {
                         emitStore(v_regs_[ins.vdata], old_val);
@@ -6504,14 +7629,22 @@ namespace ame::shader
             // csub saturates at 0 and the float kinds compare as RDNA2 does. None has a SPIR-V equivalent, so they are
             // lowered to a compare-exchange loop (fmin/fmax skip the exchange when the value stays).
             uint32_t emitAtomicRmw(ir::AtomicKind kind, uint32_t ptr, uint32_t scope, uint32_t val, uint32_t cmp,
-                                     uint32_t ty = 0u)
+                                     uint32_t ty = 0u, bool image_mem = false)
             {
                 if (ty == 0u)
                 {
                     ty = ty_u32_;
                 }
                 const uint32_t c_scope = constU32(scope);
-                const uint32_t c_sem = constU32(spv::MemorySemanticsMaskNone);
+                uint32_t sem_rmw = spv::MemorySemanticsMaskNone;
+                uint32_t sem_load = spv::MemorySemanticsMaskNone;
+                if (scope == spv::ScopeDevice && !image_mem)
+                {
+                    sem_rmw = kMemSemAcquireReleaseDevice;
+                    sem_load = kMemSemAcquireDevice;
+                }
+                const uint32_t c_sem = constU32(sem_rmw);
+                const uint32_t c_sem_load = constU32(sem_load);
                 uint16_t simple_op = 0;
                 switch (kind)
                 {
@@ -6536,7 +7669,8 @@ namespace ame::shader
                 if (kind == ir::AtomicKind::cmpswap)
                 {
                     const uint32_t old_val = allocId();
-                    pushInst(body_, spv::OpAtomicCompareExchange, {ty, old_val, ptr, c_scope, c_sem, c_sem, val, cmp});
+                    pushInst(body_, spv::OpAtomicCompareExchange,
+                             {ty, old_val, ptr, c_scope, c_sem, c_sem_load, val, cmp});
                     return old_val;
                 }
 
@@ -6550,7 +7684,7 @@ namespace ame::shader
                 pushInst(body_, spv::OpBranch, {body});
                 pushInst(body_, spv::OpLabel, {body});
                 const uint32_t cur = allocId();
-                pushInst(body_, spv::OpAtomicLoad, {ty, cur, ptr, c_scope, c_sem});
+                pushInst(body_, spv::OpAtomicLoad, {ty, cur, ptr, c_scope, c_sem_load});
                 uint32_t next = 0;
                 switch (kind)
                 {
@@ -6586,7 +7720,7 @@ namespace ame::shader
                     pushInst(body_, spv::OpLabel, {exchange});
                 }
                 const uint32_t seen = allocId();
-                pushInst(body_, spv::OpAtomicCompareExchange, {ty, seen, ptr, c_scope, c_sem, c_sem, next, cur});
+                pushInst(body_, spv::OpAtomicCompareExchange, {ty, seen, ptr, c_scope, c_sem, c_sem_load, next, cur});
                 const uint32_t done = emitBinop(spv::OpIEqual, ty_bool_, seen, cur);
                 pushInst(body_, spv::OpBranchConditional, {done, merge, cont});
                 pushInst(body_, spv::OpLabel, {cont});
@@ -7176,7 +8310,32 @@ namespace ame::shader
 
             bool emitInstruction(const ir::Instruction& ins, std::string* error)
             {
-                if (!dual_ || ins.op == ir::OpKind::barrier)
+                if (!allowsDeferredVgprWrite(ins))
+                {
+                    flushAllPendingVgprs();
+                }
+                if (thread_)
+                {
+                    // EXEC is only known inside the instruction: branch conditions and block glue load it.
+                    if (reduction_steps_.contains(&ins))
+                    {
+                        if (ins.op == ir::OpKind::v_permlanex16_b32 || ins.op == ir::OpKind::v_permlane16_b32)
+                        {
+                            writeVgprU32(ins.dst.reg, readU32(ins.src[0])); // the combine that follows is skipped
+                        }
+                        return true;
+                    }
+                    exec_known_ = exec_true_.contains(&ins);
+                    exec_stored_ = false;
+                    const bool ok = emitBankInstruction(ins, error);
+                    exec_known_ = false;
+                    if (ok && exec_stored_ && !writesExec(ins))
+                    {
+                        return failMsg(error, "EXEC written by an instruction the per-thread analysis took as keeping it");
+                    }
+                    return ok;
+                }
+                if (!dual_ || ins.op == ir::OpKind::barrier || ins.op == ir::OpKind::wait_vscnt)
                 {
                     return emitBankInstruction(ins, error);
                 }
@@ -7213,13 +8372,17 @@ namespace ame::shader
             {
                 if (!ins.has_dpp16 && !ins.has_dpp8)
                 {
-                    if (!emitInstructionImpl(ins, error))
+                    defer_vgpr_writes_ = allowsDeferredVgprWrite(ins);
+                    const bool ok = emitInstructionImpl(ins, error);
+                    defer_vgpr_writes_ = false;
+                    if (!ok)
                     {
                         return false;
                     }
                     invalidateLaneShadows(ins);
                     return true;
                 }
+                flushPendingVgprs();
                 if (!emitDppPrologue(ins, error))
                 {
                     return false;
@@ -7314,20 +8477,35 @@ namespace ame::shader
                                constU32(kMemSemAcquireReleaseWorkgroup)});
                     return true;
 
+                case Op::wait_vscnt:
+                    if (has_device_coherence_)
+                    {
+                        pushInst(body_, spv::OpMemoryBarrier,
+                                 {constU32(spv::ScopeDevice), constU32(kMemSemAcquireReleaseDevice)});
+                    }
+                    return true;
+
                 case Op::s_mov:
-                    if (ins.dst.isMaskSpecial())
+                {
+                    const bool full_mask_op = opts_.wave32;
+                    if (full_mask_op && ins.dst.isMaskSpecial())
                     {
                         writeMaskDst(ins.dst, readMask(ins.src[0]));
                     }
                     else
                     {
                         const uint32_t u = readU32(ins.src[0]);
-                        const uint32_t m = (ins.src[0].isMaskSpecial() || ins.src[0].type == ir::ValueRef::Kind::sgpr)
-                                               ? readMask(ins.src[0])
-                                               : 0u;
+                        uint32_t m = 0u;
+                        if (full_mask_op &&
+                            (ins.dst.type != ir::ValueRef::Kind::sgpr || needsSgprMask(ins.dst.reg)) &&
+                            (ins.src[0].isMaskSpecial() || ins.src[0].type == ir::ValueRef::Kind::sgpr))
+                        {
+                            m = readMask(ins.src[0]);
+                        }
                         writeSgprU32(ins.dst, u, m);
                     }
                     return true;
+                }
 
                 case Op::s_mov_b64:
                     if (ins.dst.isMaskSpecial())
@@ -7337,9 +8515,11 @@ namespace ame::shader
                     else if (ins.dst.type == ir::ValueRef::Kind::sgpr)
                     {
                         const uint32_t lo = readU32(ins.src[0]);
-                        const uint32_t m = (ins.src[0].isMaskSpecial() || ins.src[0].type == ir::ValueRef::Kind::sgpr)
-                                               ? readMask(ins.src[0])
-                                               : 0u;
+                        const uint32_t m =
+                            (needsSgprMask(ins.dst.reg) &&
+                             (ins.src[0].isMaskSpecial() || ins.src[0].type == ir::ValueRef::Kind::sgpr))
+                                ? readMask(ins.src[0])
+                                : 0u;
                         const uint32_t hi = readU32Hi(ins.src[0]);
                         writeSgprU32(ins.dst, lo, m);
                         if (ins.dst.reg + 1u < num_sgprs_)
@@ -7356,7 +8536,8 @@ namespace ame::shader
                 case Op::s_cmov:
                 {
                     const uint32_t scc = emitLoad(ty_bool_, scc_var_);
-                    if (ins.dst.isMaskSpecial())
+                    const bool full_mask_op = opts_.wave32 || ins.dst.dwords >= 2u;
+                    if (full_mask_op && ins.dst.isMaskSpecial())
                     {
                         const uint32_t sel = emitSelect(ty_bool_, scc, readMask(ins.src[0]), readMask(ins.dst));
                         writeMaskDst(ins.dst, sel);
@@ -7364,7 +8545,11 @@ namespace ame::shader
                     else
                     {
                         const uint32_t sel_u = emitSelect(ty_u32_, scc, readU32(ins.src[0]), readU32(ins.dst));
-                        const uint32_t sel_m = emitSelect(ty_bool_, scc, readMask(ins.src[0]), readMask(ins.dst));
+                        uint32_t sel_m = 0u;
+                        if (full_mask_op && (ins.dst.type != ir::ValueRef::Kind::sgpr || needsSgprMask(ins.dst.reg)))
+                        {
+                            sel_m = emitSelect(ty_bool_, scc, readMask(ins.src[0]), readMask(ins.dst));
+                        }
                         writeSgprU32(ins.dst, sel_u, sel_m);
                         if (ins.dst.type == ir::ValueRef::Kind::sgpr && ins.dst.dwords == 2u &&
                             ins.dst.reg + 1u < num_sgprs_)
@@ -7380,7 +8565,8 @@ namespace ame::shader
                 case Op::s_cselect:
                 {
                     const uint32_t scc = emitLoad(ty_bool_, scc_var_);
-                    if (ins.dst.isMaskSpecial())
+                    const bool full_mask_op = opts_.wave32 || ins.dst.dwords >= 2u;
+                    if (full_mask_op && ins.dst.isMaskSpecial())
                     {
                         const uint32_t sel = emitSelect(ty_bool_, scc, readMask(ins.src[0]), readMask(ins.src[1]));
                         writeMaskDst(ins.dst, sel);
@@ -7388,7 +8574,11 @@ namespace ame::shader
                     else
                     {
                         const uint32_t sel_u = emitSelect(ty_u32_, scc, readU32(ins.src[0]), readU32(ins.src[1]));
-                        const uint32_t sel_m = emitSelect(ty_bool_, scc, readMask(ins.src[0]), readMask(ins.src[1]));
+                        uint32_t sel_m = 0u;
+                        if (full_mask_op && (ins.dst.type != ir::ValueRef::Kind::sgpr || needsSgprMask(ins.dst.reg)))
+                        {
+                            sel_m = emitSelect(ty_bool_, scc, readMask(ins.src[0]), readMask(ins.src[1]));
+                        }
                         writeSgprU32(ins.dst, sel_u, sel_m);
                         if (ins.dst.type == ir::ValueRef::Kind::sgpr && ins.dst.dwords == 2u &&
                             ins.dst.reg + 1u < num_sgprs_)
@@ -7403,7 +8593,8 @@ namespace ame::shader
 
                 case Op::s_not:
                 {
-                    if (ins.dst.isMaskSpecial())
+                    const bool full_mask_op = opts_.wave32 || ins.dst.dwords >= 2u;
+                    if (full_mask_op && ins.dst.isMaskSpecial())
                     {
                         const uint32_t b = emitUnop(spv::OpLogicalNot, ty_bool_, readMask(ins.src[0]));
                         writeMaskDst(ins.dst, b);
@@ -7412,7 +8603,11 @@ namespace ame::shader
                     else
                     {
                         const uint32_t u = emitUnop(spv::OpNot, ty_u32_, readU32(ins.src[0]));
-                        const uint32_t b = emitUnop(spv::OpLogicalNot, ty_bool_, readMask(ins.src[0]));
+                        uint32_t b = 0u;
+                        if (full_mask_op && (ins.dst.type != ir::ValueRef::Kind::sgpr || needsSgprMask(ins.dst.reg)))
+                        {
+                            b = emitUnop(spv::OpLogicalNot, ty_bool_, readMask(ins.src[0]));
+                        }
                         writeSgprU32(ins.dst, u, b);
                         uint32_t any_bits = u;
                         if (ins.dst.type == ir::ValueRef::Kind::sgpr && ins.dst.dwords == 2u &&
@@ -7575,7 +8770,8 @@ namespace ame::shader
                 case Op::s_nor:
                 case Op::s_xnor:
                 {
-                    if (ins.dst.isMaskSpecial())
+                    const bool full_mask_op = opts_.wave32 || ins.dst.dwords >= 2u;
+                    if (full_mask_op && ins.dst.isMaskSpecial())
                     {
                         const uint32_t b = emitBoolCombine(ins.op, readMask(ins.src[0]), readMask(ins.src[1]));
                         writeMaskDst(ins.dst, b);
@@ -7584,7 +8780,11 @@ namespace ame::shader
                     else
                     {
                         const uint32_t u = emitU32BitwiseCombine(ins.op, readU32(ins.src[0]), readU32(ins.src[1]));
-                        const uint32_t b = emitBoolCombine(ins.op, readMask(ins.src[0]), readMask(ins.src[1]));
+                        uint32_t b = 0u;
+                        if (full_mask_op && (ins.dst.type != ir::ValueRef::Kind::sgpr || needsSgprMask(ins.dst.reg)))
+                        {
+                            b = emitBoolCombine(ins.op, readMask(ins.src[0]), readMask(ins.src[1]));
+                        }
                         writeSgprU32(ins.dst, u, b);
                         uint32_t any_bits = u;
                         if (ins.dst.type == ir::ValueRef::Kind::sgpr && ins.dst.dwords == 2u &&
@@ -7611,6 +8811,31 @@ namespace ame::shader
                 case Op::s_andn1_saveexec:
                 case Op::s_orn1_saveexec:
                 {
+                    if (!opts_.wave32 && ins.dst.dwords == 1u)
+                    {
+                        // 32-bit saveexec in wave64 touches EXEC_LO only and leaves EXEC_HI intact.
+                        const uint32_t old_lo = readU32(ir::ValueRef::makeExec());
+                        const uint32_t rhs = readU32(ins.src[0]);
+                        uint32_t new_lo = 0;
+                        switch (ins.op)
+                        {
+                        case Op::s_and_saveexec: new_lo = emitU32BitwiseCombine(Op::s_and, old_lo, rhs); break;
+                        case Op::s_or_saveexec: new_lo = emitU32BitwiseCombine(Op::s_or, old_lo, rhs); break;
+                        case Op::s_xor_saveexec: new_lo = emitU32BitwiseCombine(Op::s_xor, old_lo, rhs); break;
+                        case Op::s_andn2_saveexec: new_lo = emitU32BitwiseCombine(Op::s_andn2, rhs, old_lo); break;
+                        case Op::s_orn2_saveexec: new_lo = emitU32BitwiseCombine(Op::s_orn2, rhs, old_lo); break;
+                        case Op::s_nand_saveexec: new_lo = emitU32BitwiseCombine(Op::s_nand, old_lo, rhs); break;
+                        case Op::s_nor_saveexec: new_lo = emitU32BitwiseCombine(Op::s_nor, old_lo, rhs); break;
+                        case Op::s_xnor_saveexec: new_lo = emitU32BitwiseCombine(Op::s_xnor, old_lo, rhs); break;
+                        case Op::s_andn1_saveexec: new_lo = emitU32BitwiseCombine(Op::s_andn2, old_lo, rhs); break;
+                        case Op::s_orn1_saveexec: new_lo = emitU32BitwiseCombine(Op::s_orn2, old_lo, rhs); break;
+                        default: new_lo = old_lo; break;
+                        }
+                        writeSgprU32(ins.dst, old_lo, 0u);
+                        writeSgprU32(ir::ValueRef::makeExec(), new_lo, 0u);
+                        emitStore(scc_var_, emitBinop(spv::OpINotEqual, ty_bool_, new_lo, constU32(0u)));
+                        return true;
+                    }
                     const uint32_t old_exec = emitLoad(ty_bool_, exec_var_);
                     const uint32_t rhs = readMask(ins.src[0]);
                     writeMaskDst(ins.dst, old_exec);
@@ -7814,7 +9039,13 @@ namespace ame::shader
                         return emitBinop(spv::OpIMul, ty_u32_, t, constU32(0xFu));
                     };
                     const uint32_t lo = wqm(readU32(ins.src[0]));
-                    const bool is64 = ins.dst.dwords >= 2u || (ins.dst.isMaskSpecial() && !opts_.wave32);
+                    if (!opts_.wave32 && ins.dst.dwords == 1u)
+                    {
+                        writeSgprU32(ins.dst, lo, 0u);
+                        emitStore(scc_var_, emitBinop(spv::OpINotEqual, ty_bool_, lo, constU32(0u)));
+                        return true;
+                    }
+                    const bool is64 = ins.dst.dwords >= 2u;
                     const uint32_t hi = is64 ? wqm(readU32Hi(ins.src[0])) : constU32(0u);
                     writeMaskWords(ins.dst, lo, hi);
                     emitStore(scc_var_, emitBinop(spv::OpINotEqual, ty_bool_,
@@ -7849,6 +9080,24 @@ namespace ame::shader
                 case Op::s_andn1_wrexec:
                 {
                     // EXEC = S0 & ~EXEC (andn2) or ~S0 & EXEC (andn1); D = EXEC; SCC = EXEC != 0.
+                    if (!opts_.wave32 && ins.dst.dwords == 1u)
+                    {
+                        const uint32_t old_lo = readU32(ir::ValueRef::makeExec());
+                        const uint32_t s0 = readU32(ins.src[0]);
+                        uint32_t new_lo = 0;
+                        if (ins.op == Op::s_andn2_wrexec)
+                        {
+                            new_lo = emitU32BitwiseCombine(Op::s_andn2, s0, old_lo);
+                        }
+                        else
+                        {
+                            new_lo = emitU32BitwiseCombine(Op::s_andn2, old_lo, s0);
+                        }
+                        writeSgprU32(ir::ValueRef::makeExec(), new_lo, 0u);
+                        writeSgprU32(ins.dst, new_lo, 0u);
+                        emitStore(scc_var_, emitBinop(spv::OpINotEqual, ty_bool_, new_lo, constU32(0u)));
+                        return true;
+                    }
                     const uint32_t ex = emitLoad(ty_bool_, exec_var_);
                     const uint32_t s0 = readMask(ins.src[0]);
                     const uint32_t new_exec =
@@ -8628,7 +9877,7 @@ namespace ame::shader
                         }
                     }
                     uint32_t bcast = 0u;
-                    if (!dual_ && !opts_.wave32 && !opts_.features.subgroup64)
+                    if (!dual_ && !thread_ && !opts_.wave32 && !opts_.features.subgroup64)
                     {
                         // Wave64 shader running on 32-wide subgroups: never pass lane >= 32 to
                         // OpGroupNonUniformBroadcast.
@@ -9930,6 +11179,10 @@ namespace ame::shader
                 case Op::buffer_load:
                 {
                     const auto* info = plan_.findInst(ins.source_offset);
+                    if (info != nullptr && info->raw_address)
+                    {
+                        return emitMubufGuest(ins, ir::AtomicKind::add, false, error);
+                    }
                     const uint32_t stride = (info != nullptr) ? info->stride_bytes : 0u;
                     const BufRef buf_var = resolveBuffer(ins, 0u);
                     if (buf_var.var == 0u)
@@ -9961,6 +11214,10 @@ namespace ame::shader
                 case Op::buffer_store:
                 {
                     const auto* info = plan_.findInst(ins.source_offset);
+                    if (info != nullptr && info->raw_address)
+                    {
+                        return emitMubufGuest(ins, ir::AtomicKind::add, false, error);
+                    }
                     const uint32_t stride = (info != nullptr) ? info->stride_bytes : 0u;
                     const BufRef buf_var = resolveBuffer(ins, 1u);
                     if (buf_var.var == 0u)
@@ -10004,24 +11261,6 @@ namespace ame::shader
                 case Op::buffer_atomic_dec:
                 {
                     const auto* info = plan_.findInst(ins.source_offset);
-                    const uint32_t stride = (info != nullptr) ? info->stride_bytes : 0u;
-                    const BufRef buf_var = resolveBuffer(ins, 1u);
-                    if (buf_var.var == 0u)
-                    {
-                        return failUnresolvedBuffer(ins, error);
-                    }
-
-                    const uint32_t active = emitLoad(ty_bool_, exec_var_);
-                    const uint32_t then_lbl = allocId();
-                    const uint32_t merge_lbl = allocId();
-                    pushInst(body_, spv::OpSelectionMerge, {merge_lbl, 0u});
-                    pushInst(body_, spv::OpBranchConditional, {active, then_lbl, merge_lbl});
-
-                    pushInst(body_, spv::OpLabel, {then_lbl});
-                    const uint32_t idx = emitMubufDwordIdx(ins, stride, buf_var);
-                    const uint32_t ptr = bufPtr(buf_var, idx);
-                    const uint32_t val = emitLoad(ty_u32_, v_regs_[ins.vdata]);
-
                     ir::AtomicKind kind = ir::AtomicKind::add;
                     switch (ins.op)
                     {
@@ -10040,6 +11279,27 @@ namespace ame::shader
                     case Op::buffer_atomic_dec: kind = ir::AtomicKind::dec; break;
                     default: break;
                     }
+                    if (info != nullptr && info->raw_address)
+                    {
+                        return emitMubufGuest(ins, kind, true, error);
+                    }
+                    const uint32_t stride = (info != nullptr) ? info->stride_bytes : 0u;
+                    const BufRef buf_var = resolveBuffer(ins, 1u);
+                    if (buf_var.var == 0u)
+                    {
+                        return failUnresolvedBuffer(ins, error);
+                    }
+
+                    const uint32_t active = emitLoad(ty_bool_, exec_var_);
+                    const uint32_t then_lbl = allocId();
+                    const uint32_t merge_lbl = allocId();
+                    pushInst(body_, spv::OpSelectionMerge, {merge_lbl, 0u});
+                    pushInst(body_, spv::OpBranchConditional, {active, then_lbl, merge_lbl});
+
+                    pushInst(body_, spv::OpLabel, {then_lbl});
+                    const uint32_t idx = emitMubufDwordIdx(ins, stride, buf_var);
+                    const uint32_t ptr = bufPtr(buf_var, idx);
+                    const uint32_t val = emitLoad(ty_u32_, v_regs_[ins.vdata]);
                     const uint32_t cmp = (kind == ir::AtomicKind::cmpswap)
                                              ? emitLoad(ty_u32_, v_regs_[ins.vdata + 1u])
                                              : 0u;
@@ -10058,6 +11318,10 @@ namespace ame::shader
                 {
                     // 64-bit, csub and float forms; the 32-bit integer ones above keep their direct lowering.
                     const auto* info = plan_.findInst(ins.source_offset);
+                    if (info != nullptr && info->raw_address)
+                    {
+                        return emitMubufGuest(ins, ir::AtomicKind::add, false, error);
+                    }
                     const uint32_t stride = (info != nullptr) ? info->stride_bytes : 0u;
                     MemTarget t{};
                     t.buf = resolveBuffer(ins, 1u);
@@ -10959,7 +12223,10 @@ namespace ame::shader
                 if (reg < num_sgprs_)
                 {
                     emitStore(s_regs_[reg], value);
-                    emitStore(s_mask_[reg], emitBinop(spv::OpINotEqual, ty_bool_, value, constU32(0u)));
+                    if (s_mask_[reg] != 0u)
+                    {
+                        emitStore(s_mask_[reg], emitBinop(spv::OpINotEqual, ty_bool_, value, constU32(0u)));
+                    }
                 }
             }
 
@@ -11763,6 +13030,7 @@ namespace ame::shader
                         {
                             if (ins.op == ir::OpKind::endpgm || (ins.op == ir::OpKind::s_setpc_b64 && isLegacyEs()))
                             {
+                                flushAllPendingVgprs();
                                 emitEpilogue();
                                 pushInst(body_, spv::OpReturn, {});
                                 pushInst(body_, spv::OpFunctionEnd, {});
@@ -11774,6 +13042,7 @@ namespace ame::shader
                             }
                         }
                     }
+                    flushAllPendingVgprs();
                     emitEpilogue();
                     pushInst(body_, spv::OpReturn, {});
                     pushInst(body_, spv::OpFunctionEnd, {});
@@ -11838,6 +13107,7 @@ namespace ame::shader
                     {
                         if (ins.op == ir::OpKind::endpgm || (ins.op == ir::OpKind::s_setpc_b64 && isLegacyEs()))
                         {
+                            flushAllPendingVgprs();
                             emitStore(running_var_, const_false_);
                             pushInst(body_, spv::OpBranch, {switch_merge});
                             terminated = true;
@@ -11845,6 +13115,7 @@ namespace ame::shader
                         }
                         if (ins.op == ir::OpKind::branch)
                         {
+                            flushAllPendingVgprs();
                             emitStore(pc_var_, constU32(ins.target_block));
                             pushInst(body_, spv::OpBranch, {switch_merge});
                             terminated = true;
@@ -11854,6 +13125,7 @@ namespace ame::shader
                             ins.op == ir::OpKind::cbranch_vccz || ins.op == ir::OpKind::cbranch_vccnz ||
                             ins.op == ir::OpKind::cbranch_execz || ins.op == ir::OpKind::cbranch_execnz)
                         {
+                            flushAllPendingVgprs();
                             const uint32_t cond = emitBranchCond(ins.op);
                             if (bb.fallthrough_block.has_value())
                             {
@@ -11878,6 +13150,7 @@ namespace ame::shader
 
                     if (!terminated)
                     {
+                        flushAllPendingVgprs();
                         if (bb.fallthrough_block.has_value())
                         {
                             emitStore(pc_var_, constU32(*bb.fallthrough_block));
@@ -11951,6 +13224,7 @@ namespace ame::shader
                                 return false;
                             }
                         }
+                        flushAllPendingVgprs();
                         break;
                     case Sop::eval_cond:
                         switch (s.ck)
@@ -11995,6 +13269,13 @@ namespace ame::shader
                     case Sop::switch_default:
                         pushInst(body_, spv::OpSwitch, {constU32(0u), labels[s.a]});
                         break;
+                    case Sop::switch_pending:
+                    {
+                        const uint32_t pv = emitLoad(ty_u32_, pending_var_);
+                        pushInst(body_, spv::OpSelectionMerge, {labels[s.c], 0u});
+                        pushInst(body_, spv::OpSwitch, {pv, labels[s.c], s.a, labels[s.b]});
+                        break;
+                    }
                     case Sop::exit:
                         emitEpilogue();
                         pushInst(body_, spv::OpReturn, {});
@@ -12126,6 +13407,7 @@ namespace ame::shader
                         switch (ins.op)
                         {
                         case Op::nop:
+                        case Op::wait_vscnt:
                         case Op::branch:
                         case Op::cbranch_scc0:
                         case Op::cbranch_scc1:
@@ -12162,6 +13444,10 @@ namespace ame::shader
             uint32_t ty_rt_arr_u32_{0};
             uint32_t ty_in_struct_{0};
             uint32_t ty_out_struct_{0};
+            uint32_t ty_coherent_in_struct_{0};
+            uint32_t ty_coherent_out_struct_{0};
+            bool has_device_coherence_{false};
+            std::set<uint32_t> coherent_bindings_{};
             uint32_t ty_arr_u32_4_{0};
             uint32_t ty_pc_struct_{0};
             uint32_t ty_arr_lds_{0};
@@ -12281,6 +13567,8 @@ namespace ame::shader
             struct BankRegisters
             {
                 std::vector<uint32_t> v{};
+                std::vector<uint32_t> pending_vgpr_orig{};
+                std::vector<uint16_t> pending_vgpr_list{};
                 std::vector<uint32_t> s{};
                 std::vector<uint32_t> smask{};
                 uint32_t vcc{0};
@@ -12288,8 +13576,19 @@ namespace ame::shader
                 uint32_t scc{0};
                 uint32_t m0{0};
             };
+            std::vector<uint32_t> pending_vgpr_orig_{};
+            std::vector<uint16_t> pending_vgpr_list_{};
+            bool defer_vgpr_writes_{false};
             bool dual_{false};
             bool half_wave_{false}; // wave64 compute run as half waves on 32-wide subgroups (wave64LaneLocal)
+            uint32_t thread_blockers_{0}; // lane_blocker bits: why lanes cannot each run alone
+            // Compute program whose lanes cannot observe each other (laneBlockers): every invocation is a lane alone
+            // in its wave, masks are its one bit and "any lane" is that bit, so nothing needs subgroups.
+            bool thread_{false};
+            std::unordered_set<const ir::Instruction*> exec_true_{}; // findExecTrue
+            std::unordered_set<const ir::Instruction*> reduction_steps_{}; // findWaveReductions
+            bool exec_known_{false};  // the instruction being emitted runs with EXEC set
+            bool exec_stored_{false}; // it stored EXEC
             uint32_t bank_{0};
             BankRegisters other_{};
             bool in_bank_pass_{false};
@@ -12362,6 +13661,8 @@ namespace ame::shader
             info->local_size = emitter.localSize();
             info->dual_bank = emitter.dualBank();
             info->half_wave = emitter.halfWave();
+            info->thread_blockers = emitter.threadBlockers();
+            info->per_thread = emitter.perThread();
         }
         return words;
     }

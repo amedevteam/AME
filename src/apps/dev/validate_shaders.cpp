@@ -78,6 +78,7 @@ namespace ame::dev
             bool subgroup32{false};
             // Runtime-format typed buffers as storage buffers with in-shader conversion (as on NVIDIA).
             bool no_texel_buffers{false};
+            bool strict_waves{false};
         };
 
         constexpr size_t kFallbackSources = static_cast<size_t>(shader::FallbackSource::root_pointer) + 1u;
@@ -120,6 +121,7 @@ namespace ame::dev
             shader::CfgForm cfg{shader::CfgForm::linear};
             std::string cfg_fallback{};
             uint8_t wave_layout{0}; // 0 native, 1 dual-bank, 2 half wave (wave64 on 32-wide subgroups)
+            uint32_t thread_blockers{0}; // shader::lane_blocker bits
             uint64_t spirv_hash{0};
             std::vector<uint32_t> invalid_spirv{}; // Retained only for --dump
         };
@@ -389,6 +391,7 @@ namespace ame::dev
                 shader::GraphicsCompileOptions gopts{};
                 gopts.features.subgroup64 = !opt.subgroup32;
                 gopts.features.texel_buffers = !opt.no_texel_buffers;
+                gopts.features.per_thread_wave_ops = !opt.strict_waves;
                 auto compiled = shader::compileGraphicsStage(prog, gopts, &err);
                 if (!compiled)
                 {
@@ -410,6 +413,7 @@ namespace ame::dev
                 shader::TargetFeatures features{};
                 features.subgroup64 = !opt.subgroup32;
                 features.texel_buffers = !opt.no_texel_buffers;
+                features.per_thread_wave_ops = !opt.strict_waves;
                 auto compiled = shader::compileXboxProgram(prog, &err, features);
                 if (!compiled)
                 {
@@ -419,7 +423,8 @@ namespace ame::dev
                 r.dispatch_blocks = compiled->dispatch_blocks;
                 r.cfg = compiled->cfg;
                 r.cfg_fallback = compiled->cfg_fallback;
-                r.wave_layout = compiled->dual_bank ? 1u : compiled->half_wave ? 2u : 0u;
+                r.wave_layout = compiled->per_thread ? 3u : compiled->dual_bank ? 1u : compiled->half_wave ? 2u : 0u;
+                r.thread_blockers = compiled->thread_blockers;
                 words = std::move(compiled->words);
             }
             r.spirv_words = words.size();
@@ -560,7 +565,7 @@ namespace ame::dev
             std::map<uint16_t, size_t> live_in_vgprs{};
             std::map<uint16_t, size_t> live_in_sgprs{};
             std::array<size_t, 3> ok_by_cfg{};                   // indexed by shader::CfgForm
-            std::array<size_t, 3> ok_by_wave_layout{};           // indexed by ShaderResult::wave_layout
+            std::array<size_t, 4> ok_by_wave_layout{};           // indexed by ShaderResult::wave_layout
             std::map<std::string, size_t> cfg_fallback_reasons{}; // ok programs left on the dispatch loop
         };
 
@@ -759,12 +764,12 @@ namespace ame::dev
                 std::printf("\n");
             }
 
-            std::printf("\nWave64 ok programs by layout:\n  %-5s %8s %10s %10s\n", "stage", "native", "dual_bank",
-                        "half_wave");
+            std::printf("\nWave64 ok programs by layout:\n  %-5s %8s %10s %10s %10s\n", "stage", "native", "dual_bank",
+                        "half_wave", "per_thread");
             for (const auto& [stage, st] : c.stages)
             {
-                std::printf("  %-5s %8zu %10zu %10zu\n", shader::hwStageName(stage), st.ok_by_wave_layout[0],
-                            st.ok_by_wave_layout[1], st.ok_by_wave_layout[2]);
+                std::printf("  %-5s %8zu %10zu %10zu %10zu\n", shader::hwStageName(stage), st.ok_by_wave_layout[0],
+                            st.ok_by_wave_layout[1], st.ok_by_wave_layout[2], st.ok_by_wave_layout[3]);
             }
 
             // Registers read before written, i.e. the initial wave state each stage relies on (>= 1% of programs).
@@ -925,8 +930,11 @@ namespace ame::dev
                                                               : "dispatch_loop")
                   << "\""
                   << (r.cfg_fallback.empty() ? "" : ", \"cfg_fallback\": \"" + jsonEscape(r.cfg_fallback) + "\"")
-                  << ", \"wave_layout\": \"" << (r.wave_layout == 1u ? "dual_bank" : r.wave_layout == 2u ? "half_wave" : "native")
-                  << "\""
+                  << ", \"wave_layout\": \"" << (r.wave_layout == 1u   ? "dual_bank"
+                      : r.wave_layout == 2u ? "half_wave"
+                      : r.wave_layout == 3u ? "per_thread"
+                                            : "native")
+                  << "\", \"thread_blockers\": " << r.thread_blockers
                   << ", \"spirv_hash\": \"" << spirv_hash << "\"}"
                   << (i + 1 < c.all.size() ? "," : "") << "\n";
             }
@@ -1036,6 +1044,10 @@ namespace ame::dev
                 {
                     opt.no_texel_buffers = true;
                 }
+                else if (arg == "--strict-waves")
+                {
+                    opt.strict_waves = true;
+                }
                 else if (arg.starts_with("-"))
                 {
                     std::fprintf(stderr, "error: unknown option '%s'\n", argv[a]);
@@ -1096,6 +1108,7 @@ namespace ame::dev
                      "  --min-ok N            exit 1 when fewer than N programs validate\n"
                      "  --subgroup32          translate for 32-wide subgroups only (NVIDIA): wave64 compute/mesh dual-banked\n"
                      "  --no-texel-buffers    runtime-format typed buffers as storage buffers, converted in the shader (NVIDIA)\n"
+                     "  --strict-waves        run compute per thread only where lanes provably cannot observe the wave\n"
                      "  --skip-if-missing     exit %d instead of failing when no archive is available\n",
                      argv0, kValidateSkipExitCode);
     }

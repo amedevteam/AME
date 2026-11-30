@@ -83,6 +83,9 @@ namespace ame::xbox
     // through these where the console runtime does (d3d12_xs heaps), because titles hook specific allocations.
     void* xmemAlloc(size_t size, uint64_t attributes) noexcept;
     void xmemFree(void* ptr, uint64_t attributes) noexcept;
+    // Direct default allocator bypassing title __XMemAllocationHooks__ (safe on host threads with no guest TEB).
+    void* xmemAllocDefault(size_t size, uint64_t attributes) noexcept;
+    void xmemFreeDefault(void* ptr, uint64_t attributes) noexcept;
 
     // Auto-assigned graphics addresses lie in [4 GiB, end) (graphics-memory-overview.md); D3D12ConfigureVirtualMemoryX
     // sets the end from the GPU page table size.

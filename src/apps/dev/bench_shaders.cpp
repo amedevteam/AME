@@ -65,6 +65,7 @@ namespace ame::dev
             std::optional<std::filesystem::path> after_from{};
             bool subgroup32{false}; // translate as for a device without 64-wide subgroups
             bool no_texel_buffers{false}; // runtime-format typed buffers as storage buffers (as on NVIDIA)
+            bool strict_waves{false};     // TargetFeatures::per_thread_wave_ops off
         };
 
         struct DriverResult
@@ -212,6 +213,7 @@ namespace ame::dev
                 shader::TargetFeatures features{};
                 features.subgroup64 = !opt.subgroup32;
                 features.texel_buffers = !opt.no_texel_buffers;
+                features.per_thread_wave_ops = !opt.strict_waves;
                 auto c = shader::compileXboxProgram(r.program, &err, features);
                 if (!c)
                 {
@@ -241,6 +243,7 @@ namespace ame::dev
                 shader::GraphicsCompileOptions gopts{};
                 gopts.features.subgroup64 = !opt.subgroup32;
                 gopts.features.texel_buffers = !opt.no_texel_buffers;
+                gopts.features.per_thread_wave_ops = !opt.strict_waves;
                 auto c = shader::compileGraphicsStage(r.program, gopts, &err);
                 if (!c)
                 {
@@ -577,6 +580,7 @@ namespace ame::dev
                 else if (arg == "--device" && has_value) opt.device = argv[++a];
                 else if (arg == "--subgroup32") opt.subgroup32 = true;
                 else if (arg == "--no-texel-buffers") opt.no_texel_buffers = true;
+                else if (arg == "--strict-waves") opt.strict_waves = true;
                 else if (arg == "--out" && has_value) opt.out = argv[++a];
                 else if (arg == "--dump" && has_value) opt.dump_dir = argv[++a];
                 else if (arg == "--after-from" && has_value) opt.after_from = argv[++a];
@@ -629,6 +633,7 @@ namespace ame::dev
                      "  --device NAME         Vulkan device index or name substring (default $AME_VK_DEVICE)\n"
                      "  --subgroup32          translate wave64 for 32-wide subgroups (dual-bank), as on NVIDIA\n"
                      "  --no-texel-buffers    runtime-format typed buffers as storage buffers, converted in the shader (NVIDIA)\n"
+                     "  --strict-waves        run compute per thread only where lanes provably cannot observe the wave\n"
                      "  --out FILE            write the TSV there instead of stdout\n"
                      "  --dump DIR            write <label>.before.spv / .after.spv / .isa.txt into DIR\n"
                      "  --after-from DIR      use DIR/<label>.after.spv, where present, as the optimized module\n",

@@ -52,6 +52,8 @@ namespace ame::xbox::d3d12
         uint64_t indirect_count{0};
         uint32_t indirect_stride{0};
         uint32_t indirect_snapshot{0}; // VkBackend::snapshotIndirect slot of its first argument record
+        uint32_t piece_index{0};       // 0-based split piece within the submission
+        uint32_t open_queries{0};      // active queries when this command was recorded
     };
 
     // Adds a list's programs and marks from `programs_from` / `marks_from` on to its crumb (keyed by `tag`, made on
@@ -281,6 +283,7 @@ namespace ame::xbox::d3d12
         uint32_t split_draws{0};
         uint32_t draws_since_split{0};
         uint32_t open_queries{0};
+        uint32_t piece_index{0};
         uint32_t piece_work{0}; // commands recorded into `cb` that do work
         std::vector<std::pair<VkSemaphore, uint64_t>> waits{}; // for the submission of `cb`
         std::shared_ptr<void> batch_keepalive{}; // keeps PreparedBatch alive until split pieces retire

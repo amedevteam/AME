@@ -17,7 +17,24 @@ namespace ame::xbox::d3d12
         uint64_t failed{0}; // finished, but its draws or dispatches will be skipped
     };
 
+    // Cumulative shader-compilation breakdown across PSO bursts (for startup/streaming diagnostics).
+    struct ShaderBuildStats
+    {
+        uint64_t unique_translations{0};
+        uint64_t unique_shaders{0};
+        uint64_t xlat_hits{0};
+        uint64_t xlat_misses{0};
+        uint64_t bin_hits{0};
+        uint64_t bin_misses{0};
+    };
+
     void psoCompileBegin() noexcept;
     void psoCompileEnd(bool failed) noexcept;
     CompileCounts psoCompileCounts() noexcept;
+
+    void noteUniqueTranslation() noexcept;
+    void noteUniqueShaderObject() noexcept;
+    void noteTranslationCacheResult(bool hit) noexcept;
+    void noteShaderBinaryCacheResult(bool hit) noexcept;
+    ShaderBuildStats shaderBuildStats() noexcept;
 } // namespace ame::xbox::d3d12

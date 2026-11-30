@@ -13,6 +13,15 @@
 #include <set>
 #include <tuple>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace ame::xbox::d3d12
 {
     namespace
@@ -51,16 +60,33 @@ namespace ame::xbox::d3d12
         constexpr VkDeviceSize kStagingPoolBytes = 64ull << 20;     // free staging kept for reuse
         constexpr VkDeviceSize kStagingGranule = 256ull << 10;      // 256 KiB staging allocation granule
         constexpr VkDeviceSize kBatchScratchTarget = 32ull << 20;   // bounded scratch buffer reused across waves
-        constexpr VkDeviceSize kCpuStagingPoolBytes = 128ull << 20; // free host staging kept for reuse
-        constexpr VkDeviceSize kCpuStagingInFlightCap = 256ull << 20; // backpressure cap across pipelined chunks
+        constexpr double kPrepareBatchWaitBudgetMs = 20.0;          // total soft wait budget per prepareBatch()
+        constexpr std::chrono::milliseconds kHardBackpressureWait{100}; // hard cap wait when in-flight > 2x cap
         constexpr VkDeviceSize kMaxSingleImageBytes = 2ull << 30;   // console texture ceiling (R1)
-        constexpr VkDeviceSize kSlabMaxImageBytes = 4ull << 20;     // suballocate optimal images up to 4 MiB
         constexpr VkDeviceSize kSlabSmallCutoff = 64ull << 10;      // segregate tiny static textures from streamed BCn
-        constexpr VkDeviceSize kSlabMinBytes = 4ull << 20;          // slab growth: 4 -> 8 MiB (bounds slab pinning)
-        constexpr VkDeviceSize kSlabMidBytes = 8ull << 20;
-        constexpr VkDeviceSize kSlabMaxBytes = 8ull << 20;
         constexpr uint64_t kResidencyUpdateFrames = 30;
         constexpr uint64_t kColdImageFrames = 60;
+
+        uint64_t hostPhysicalRamBytes() noexcept
+        {
+#if defined(_WIN32)
+            MEMORYSTATUSEX st{};
+            st.dwLength = sizeof(st);
+            if (GlobalMemoryStatusEx(&st))
+            {
+                return static_cast<uint64_t>(st.ullTotalPhys);
+            }
+            return 0;
+#else
+            const long pages = ::sysconf(_SC_PHYS_PAGES);
+            const long page_size = ::sysconf(_SC_PAGESIZE);
+            if (pages > 0 && page_size > 0)
+            {
+                return static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+            }
+            return 0;
+#endif
+        }
 
         float priorityFor(ImageRole role) noexcept
         {
@@ -200,6 +226,35 @@ namespace ame::xbox::d3d12
         const bool cpu_detile_off =
             cpu_detile_env && (cpu_detile_env[0] == '0' || std::strcmp(cpu_detile_env, "off") == 0);
         cpu_detile_enabled_ = !cpu_detile_off;
+
+        if (hostPhysicalRamBytes() >= (32ull << 30))
+        {
+            cpu_staging_pool_cap_ = 512ull << 20;
+            cpu_staging_in_flight_cap_ = 1024ull << 20;
+        }
+        else
+        {
+            cpu_staging_pool_cap_ = 256ull << 20;
+            cpu_staging_in_flight_cap_ = 512ull << 20;
+        }
+
+        // Integrated UMA GPUs (e.g. RADV with 32 GiB shared memory) benefit from large slabs to minimize both
+        // amdgpu_bo_create kernel compaction stalls and RADV global_bo_list sorting overhead on every submit.
+        // Discrete GPUs use smaller slabs to avoid pinning scarce dedicated VRAM.
+        if (vk_.isIntegratedGpu())
+        {
+            slab_max_image_bytes_ = 16ull << 20;
+            slab_min_bytes_ = 8ull << 20;
+            slab_mid_bytes_ = 32ull << 20;
+            slab_max_bytes_ = 64ull << 20;
+        }
+        else
+        {
+            slab_max_image_bytes_ = 4ull << 20;
+            slab_min_bytes_ = 4ull << 20;
+            slab_mid_bytes_ = 8ull << 20;
+            slab_max_bytes_ = 16ull << 20;
+        }
     }
 
     VkImageCache::~VkImageCache()
@@ -407,20 +462,54 @@ namespace ame::xbox::d3d12
         }
     }
 
-    std::optional<VkImageCache::CpuStagingBuffer> VkImageCache::acquireCpuStaging(VkDeviceSize size, bool wait_if_busy)
+    std::optional<VkImageCache::CpuStagingBuffer> VkImageCache::acquireCpuStaging(VkDeviceSize size,
+                                                                                  std::chrono::milliseconds max_wait,
+                                                                                  double* wait_ms_out,
+                                                                                  double* alloc_ms_out)
     {
-        const VkDeviceSize want_size = alignUp(std::max<VkDeviceSize>(size, kStagingGranule), kStagingGranule);
+        const VkDeviceSize want_size =
+            size <= kBatchScratchTarget ? kBatchScratchTarget : alignUp(size, kStagingGranule);
         {
             std::unique_lock lock(cpu_staging_mutex_);
-            if (wait_if_busy)
+            if (cpu_staging_in_flight_ > 0 && !vk_.deviceLost())
             {
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-                while (cpu_staging_in_flight_ > 0 && cpu_staging_in_flight_ + want_size > kCpuStagingInFlightCap &&
-                       !vk_.deviceLost())
+                const bool need_soft_wait =
+                    max_wait.count() > 0 && cpu_staging_in_flight_ + want_size > cpu_staging_in_flight_cap_;
+                const bool need_hard_wait = cpu_staging_in_flight_ + want_size > 2 * cpu_staging_in_flight_cap_;
+                if (need_soft_wait || need_hard_wait)
                 {
-                    if (cpu_staging_cv_.wait_until(lock, deadline) == std::cv_status::timeout)
+                    const auto t_wait_start = std::chrono::steady_clock::now();
+                    if (need_soft_wait)
                     {
-                        break;
+                        const auto soft_deadline = t_wait_start + max_wait;
+                        while (cpu_staging_in_flight_ > 0 &&
+                               cpu_staging_in_flight_ + want_size > cpu_staging_in_flight_cap_ && !vk_.deviceLost())
+                        {
+                            if (cpu_staging_cv_.wait_until(lock, soft_deadline) == std::cv_status::timeout)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    if (cpu_staging_in_flight_ > 0 &&
+                        cpu_staging_in_flight_ + want_size > 2 * cpu_staging_in_flight_cap_ && !vk_.deviceLost())
+                    {
+                        const auto hard_deadline = t_wait_start + std::max(max_wait, kHardBackpressureWait);
+                        while (cpu_staging_in_flight_ > 0 &&
+                               cpu_staging_in_flight_ + want_size > 2 * cpu_staging_in_flight_cap_ &&
+                               !vk_.deviceLost())
+                        {
+                            if (cpu_staging_cv_.wait_until(lock, hard_deadline) == std::cv_status::timeout)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    if (wait_ms_out)
+                    {
+                        *wait_ms_out +=
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wait_start)
+                                .count();
                     }
                 }
             }
@@ -443,6 +532,15 @@ namespace ame::xbox::d3d12
             }
         }
 
+        const auto t_alloc_start = alloc_ms_out ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        auto finish_alloc_timing = [&] {
+            if (alloc_ms_out)
+            {
+                *alloc_ms_out +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_alloc_start).count();
+            }
+        };
+
         CpuStagingBuffer s{};
         s.size = want_size;
 
@@ -455,6 +553,7 @@ namespace ame::xbox::d3d12
         VkDevice dev = vk_.device();
         if (vkCreateBuffer(dev, &bci, nullptr, &s.buffer) != VK_SUCCESS)
         {
+            finish_alloc_timing();
             return std::nullopt;
         }
 
@@ -476,8 +575,10 @@ namespace ame::xbox::d3d12
             vkMapMemory(dev, s.memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
         {
             destroyCpuStaging(s);
+            finish_alloc_timing();
             return std::nullopt;
         }
+        finish_alloc_timing();
 
         s.mapped = static_cast<uint8_t*>(mapped);
         mem_stats::add(mem_stats::Category::vk_images, static_cast<int64_t>(s.size));
@@ -495,7 +596,7 @@ namespace ame::xbox::d3d12
         {
             std::lock_guard lock(cpu_staging_mutex_);
             cpu_staging_in_flight_ = cpu_staging_in_flight_ >= s.size ? cpu_staging_in_flight_ - s.size : 0;
-            if (cpu_staging_free_bytes_ + s.size <= kCpuStagingPoolBytes)
+            if (cpu_staging_free_bytes_ + s.size <= cpu_staging_pool_cap_)
             {
                 cpu_staging_free_.push_back(s);
                 cpu_staging_free_bytes_ += s.size;
@@ -640,8 +741,15 @@ namespace ame::xbox::d3d12
         }
 
         const size_t bucket_slabs = want_device_local ? local_slabs : host_slabs;
-        const VkDeviceSize target_size =
-            bucket_slabs == 0 ? kSlabMinBytes : (bucket_slabs == 1 ? kSlabMidBytes : kSlabMaxBytes);
+        VkDeviceSize target_size = slab_max_bytes_;
+        if (bucket_slabs == 0)
+        {
+            target_size = slab_min_bytes_;
+        }
+        else if (bucket_slabs == 1)
+        {
+            target_size = slab_mid_bytes_;
+        }
 
         // If a new device-local slab of `target_size` would spill to host memory under the current VRAM budget,
         // reuse any existing host slab first instead of creating redundant host slabs.
@@ -657,11 +765,11 @@ namespace ame::xbox::d3d12
                 }
             }
         }
-        std::array<VkDeviceSize, 2> try_sizes{target_size, kSlabMinBytes};
-        const size_t n_sizes = target_size > kSlabMinBytes ? 2u : 1u;
+        std::array<VkDeviceSize, 2> try_sizes{target_size, slab_min_bytes_};
+        const size_t n_sizes = target_size > slab_min_bytes_ ? 2u : 1u;
         for (size_t i = 0; i < n_sizes; ++i)
         {
-            const VkDeviceSize slab_size = std::max(try_sizes[i], alignUp(req.size, kSlabMinBytes));
+            const VkDeviceSize slab_size = std::max(try_sizes[i], alignUp(req.size, slab_min_bytes_));
             VkMemoryAllocRequest slab_req{};
             slab_req.requirements.size = slab_size;
             slab_req.requirements.alignment = std::max<VkDeviceSize>(req.alignment, 65536u);
@@ -1625,8 +1733,8 @@ namespace ame::xbox::d3d12
         }
         const float prio = priorityFor(effective_role);
         const bool can_slab = effective_role != ImageRole::target && !ded_req.requiresDedicatedAllocation &&
-                              !vk_.recordsImageAddresses() && req.size <= kSlabMaxImageBytes &&
-                              req.alignment <= kSlabMinBytes;
+                              !vk_.recordsImageAddresses() && req.size <= slab_max_image_bytes_ &&
+                              req.alignment <= slab_min_bytes_;
         bool slabbed = false;
         if (can_slab)
         {
@@ -1977,6 +2085,17 @@ namespace ame::xbox::d3d12
         mapping_changes_pending_.store(true, std::memory_order_release);
     }
 
+    void VkImageCache::onHostPointerImported(uint64_t va, uint64_t size)
+    {
+        if (size == 0)
+        {
+            return;
+        }
+        std::lock_guard lock(changes_mutex_);
+        host_pointer_imports_.push_back({va, size});
+        mapping_changes_pending_.store(true, std::memory_order_release);
+    }
+
     void VkImageCache::applyMappingChangesLocked()
     {
         if (!mapping_changes_pending_.load(std::memory_order_acquire))
@@ -1984,10 +2103,40 @@ namespace ame::xbox::d3d12
             return;
         }
         std::vector<platform::WriteRange> changes;
+        std::vector<platform::WriteRange> host_imports;
         {
             std::lock_guard lock(changes_mutex_);
             changes.swap(mapping_changes_);
+            host_imports.swap(host_pointer_imports_);
             mapping_changes_pending_.store(false, std::memory_order_relaxed);
+        }
+        if (!host_imports.empty())
+        {
+            platform::WriteTracker& tracker = platform::WriteTracker::instance();
+            std::vector<platform::WriteTracker::WatchId> overlapping;
+            tracker.watchesOverlapping(host_imports, overlapping);
+            for (platform::WriteTracker::WatchId id : overlapping)
+            {
+                auto it = by_watch_.find(id);
+                if (it == by_watch_.end())
+                {
+                    continue;
+                }
+
+                VkGuestImage& img = *it->second;
+                unwatchLocked(img);
+                img.watch_stale = false;
+                if (!img.partial_upload && img.upload_bytes > 0)
+                {
+                    img.fingerprint = fingerprintOf(img.desc.va, img.upload_bytes);
+                    img.checked_frame = frame_.load(std::memory_order_relaxed);
+                }
+            }
+
+            for (const platform::WriteRange& hi : host_imports)
+            {
+                tracker.excludeBridgedRange(hi.addr, hi.size);
+            }
         }
         if (changes.empty())
         {
@@ -2099,7 +2248,8 @@ namespace ame::xbox::d3d12
         }
     }
 
-    void VkImageCache::trackGuestWrites(VkGuestImage& img, bool watchable)
+    void VkImageCache::trackGuestWrites(VkGuestImage& img, bool watchable,
+                                        std::vector<PendingWatch>* pending_watches)
     {
         img.partial_upload = false;
         noteImageSpanLocked(img, img.upload_bytes);
@@ -2130,12 +2280,18 @@ namespace ame::xbox::d3d12
                     }
                 }
             }
+            img.watch_stale = false;
+            if (pending_watches)
+            {
+                img.checked_submission = submission_.load(std::memory_order_relaxed);
+                pending_watches->push_back({&img, false, std::move(ranges), {}});
+                return;
+            }
             img.watch = tracker.watch(ranges);
             if (img.watch)
             {
                 by_watch_[img.watch] = &img;
             }
-            img.watch_stale = false;
         }
         img.checked_submission = submission_.load(std::memory_order_relaxed);
         if (!img.watch)
@@ -2146,7 +2302,7 @@ namespace ame::xbox::d3d12
     }
 
     void VkImageCache::trackPartialGuestWrites(VkGuestImage& img, std::span<const platform::WriteRange> mapped_ranges,
-                                               bool watchable)
+                                               bool watchable, std::vector<PendingWatch>* pending_watches)
     {
         img.partial_upload = true;
         img.upload_bytes = 0;
@@ -2217,11 +2373,18 @@ namespace ame::xbox::d3d12
                         }
                     }
                 }
-                img.watch = tracker.watch(ranges);
-                if (img.watch)
+                if (pending_watches)
                 {
-                    by_watch_[img.watch] = &img;
-                    img.partial_watch_ranges = std::move(merged);
+                    pending_watches->push_back({&img, true, std::move(ranges), std::move(merged)});
+                }
+                else
+                {
+                    img.watch = tracker.watch(ranges);
+                    if (img.watch)
+                    {
+                        by_watch_[img.watch] = &img;
+                        img.partial_watch_ranges = std::move(merged);
+                    }
                 }
             }
         }
@@ -2278,13 +2441,16 @@ namespace ame::xbox::d3d12
         return true;
     }
 
-    void VkImageCache::checkGuestWrites(VkGuestImage& img) noexcept
+    void VkImageCache::checkGuestWrites(VkGuestImage& img, bool apply_changes) noexcept
     {
         if (img.zero_copy || !img.loaded || img.gpu_written)
         {
             return;
         }
-        applyMappingChangesLocked();
+        if (apply_changes)
+        {
+            applyMappingChangesLocked();
+        }
         if (img.mapping_dirty)
         {
             img.mapping_dirty = false;
@@ -2358,10 +2524,17 @@ namespace ame::xbox::d3d12
             return;
         }
         const auto t_start = std::chrono::steady_clock::now();
+        applyMappingChangesLocked();
         const bool can_split = split && static_cast<bool>(split->split_cb);
         const bool use_cpu_detile = cpu_detile_enabled_ && after_submission && split && split->allow_cpu_detile;
         uint32_t chunks_submitted = 1;
         uint32_t cpu_zero_tasks = 0;
+        double prep_ms = 0.0;
+        double watch_ms = 0.0;
+        double wait_ms = 0.0;
+        double alloc_ms = 0.0;
+        double detile_ms = 0.0;
+        double cut_ms = 0.0;
 
         // Deduplicate items within the batch, combining load flags (load = load_a || load_b).
         std::vector<std::pair<VkGuestImage*, bool>> unique_items;
@@ -2454,6 +2627,7 @@ namespace ame::xbox::d3d12
         };
         std::vector<DetileTask> detile_tasks;
         std::vector<CpuLinearCopy> cpu_linear_copies;
+        std::vector<PendingWatch> pending_watches;
         VkDeviceSize total_detile_bytes = 0;
         VkDeviceSize max_single_task_bytes = 0;
         uint32_t uploaded_images = 0;
@@ -2478,7 +2652,10 @@ namespace ame::xbox::d3d12
             const bool over_bytes = split->max_bytes_per_chunk != 0 && chunk_linear_bytes >= split->max_bytes_per_chunk;
             if (over_tasks || over_bytes)
             {
-                if (VkCommandBuffer next = split->split_cb(); next != VK_NULL_HANDLE)
+                const auto t_cut = std::chrono::steady_clock::now();
+                VkCommandBuffer next = split->split_cb();
+                cut_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cut).count();
+                if (next != VK_NULL_HANDLE)
                 {
                     cb = next;
                     chunk_linear_copies = 0;
@@ -2492,7 +2669,7 @@ namespace ame::xbox::d3d12
         {
             if (load)
             {
-                checkGuestWrites(*img);
+                checkGuestWrites(*img, false);
             }
             if (!load || img->loaded)
             {
@@ -2817,7 +2994,12 @@ namespace ame::xbox::d3d12
             if (map_state == RangeMapping::partial)
             {
                 logUpload(d, img_detiled.size(), partial_row_copies);
-                trackPartialGuestWrites(*img, partial_watch_ranges, !partial_any_gpu_writes);
+                {
+                    const auto t_watch = std::chrono::steady_clock::now();
+                    trackPartialGuestWrites(*img, partial_watch_ranges, !partial_any_gpu_writes, &pending_watches);
+                    watch_ms +=
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_watch).count();
+                }
                 if (partial_row_copies > 0)
                 {
                     linear_copies_total += static_cast<uint32_t>(partial_row_copies);
@@ -2846,7 +3028,14 @@ namespace ame::xbox::d3d12
                 if (use_cpu_detile)
                 {
                     img->upload_bytes = total_guest_bytes;
-                    trackGuestWrites(*img, !vk_.usesHostPointerForRange(d.va, total_guest_bytes));
+                    {
+                        const auto t_watch = std::chrono::steady_clock::now();
+                        trackGuestWrites(*img, !vk_.usesHostPointerForRange(d.va, total_guest_bytes),
+                                         &pending_watches);
+                        watch_ms +=
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_watch)
+                                .count();
+                    }
 
                     for (const auto& [c, span] : full_regions)
                     {
@@ -2878,7 +3067,12 @@ namespace ame::xbox::d3d12
                     continue;
                 }
                 img->upload_bytes = total_guest_bytes;
-                trackGuestWrites(*img, !range->gpu_use_writes_pages);
+                {
+                    const auto t_watch = std::chrono::steady_clock::now();
+                    trackGuestWrites(*img, !range->gpu_use_writes_pages, &pending_watches);
+                    watch_ms +=
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_watch).count();
+                }
 
                 if (!full_regions.empty())
                 {
@@ -2913,23 +3107,70 @@ namespace ame::xbox::d3d12
             }
         }
 
+        if (!pending_watches.empty())
+        {
+            const auto t_watch = std::chrono::steady_clock::now();
+            std::vector<std::vector<platform::WriteRange>> batch_ranges;
+            batch_ranges.reserve(pending_watches.size());
+            for (PendingWatch& pw : pending_watches)
+            {
+                batch_ranges.push_back(std::move(pw.watch_ranges));
+            }
+            std::vector<platform::WriteTracker::WatchId> out_ids(pending_watches.size(), 0);
+            platform::WriteTracker::instance().watchBatch(batch_ranges, out_ids);
+            const uint64_t cur_frame = frame_.load(std::memory_order_relaxed);
+            for (size_t i = 0; i < pending_watches.size(); ++i)
+            {
+                PendingWatch& pw = pending_watches[i];
+                VkGuestImage& img = *pw.img;
+                const platform::WriteTracker::WatchId wid = out_ids[i];
+                img.watch = wid;
+                if (wid != 0)
+                {
+                    by_watch_[wid] = &img;
+                    if (pw.partial)
+                    {
+                        img.partial_watch_ranges = std::move(pw.partial_ranges);
+                    }
+                }
+                else if (!pw.partial)
+                {
+                    img.fingerprint = fingerprintOf(img.desc.va, img.upload_bytes);
+                    img.checked_frame = cur_frame;
+                }
+            }
+            watch_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_watch).count();
+        }
+        {
+            const double phase12_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+            prep_ms = std::max(0.0, phase12_ms - watch_ms - cut_ms);
+        }
+
         auto log_large_batch = [&] {
             if (uploaded_images >= 32u || (total_detile_bytes + total_linear_bytes) >= (16ull << 20) ||
                 chunks_submitted > 1u)
             {
                 const double elapsed_ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+                char timing_buf[128] = "";
+                if (elapsed_ms >= 100.0)
+                {
+                    std::snprintf(timing_buf, sizeof(timing_buf),
+                                  " [prep=%.1f watch=%.1f wait=%.1f alloc=%.1f detile=%.1f cut=%.1f]", prep_ms,
+                                  watch_ms, wait_ms, alloc_ms, detile_ms, cut_ms);
+                }
                 AME_LOG_INFO("d3d12_xs",
                              "image prepareBatch: %u uploaded (%zu unique, %u BC, %llu zero-copy total), modes[lin=%u "
                              "4kS=%u 64kS=%u 64kD=%u X=%u oth=%u], %zu %s detile tasks (%.1f MiB, %u zero), %u linear "
-                             "copies (%.1f MiB), %u chunk(s) in %.1f ms",
+                             "copies (%.1f MiB), %u chunk(s) in %.1f ms%s",
                              uploaded_images, unique_items.size(), bc_images,
                              static_cast<unsigned long long>(zero_copy_images_.load(std::memory_order_relaxed)),
                              mode_linear, mode_4k_s, mode_64k_s, mode_64k_d, mode_x, mode_other, detile_tasks.size(),
                              use_cpu_detile ? "cpu" : "gpu",
                              static_cast<double>(total_detile_bytes) / (1024.0 * 1024.0), cpu_zero_tasks,
                              linear_copies_total, static_cast<double>(total_linear_bytes) / (1024.0 * 1024.0),
-                             chunks_submitted, elapsed_ms);
+                             chunks_submitted, elapsed_ms, timing_buf);
             }
         };
 
@@ -2950,22 +3191,27 @@ namespace ame::xbox::d3d12
             const uint32_t max_tasks = (can_split && split->max_tasks_per_chunk != 0) ? split->max_tasks_per_chunk : 0u;
 
             std::vector<VkBufferImageCopy> merged_copies;
-
-            // Stage linear subresources into pooled CpuStagingBuffers in chunks (zero vk_.resolve() BO churn).
+            std::vector<CpuDetileTask> wave_cpu;
             size_t lin_idx = 0;
-            while (lin_idx < cpu_linear_copies.size())
+            size_t det_idx = 0;
+
+            // Pack linear copies and detile tasks into unified staging waves so small linear uploads share chunk 1
+            // with detile tasks instead of forcing an extra command-buffer split.
+            while (lin_idx < cpu_linear_copies.size() || det_idx < detile_tasks.size())
             {
                 if (vk_.deviceLost())
                 {
                     break;
                 }
 
-                size_t end = lin_idx;
+                size_t lin_end = lin_idx;
+                size_t det_end = det_idx;
                 VkDeviceSize wave_bytes = 0;
                 uint32_t wave_count = 0;
-                while (end < cpu_linear_copies.size())
+
+                while (lin_end < cpu_linear_copies.size())
                 {
-                    const VkDeviceSize need = alignUp(cpu_linear_copies[end].bytes, 16);
+                    const VkDeviceSize need = alignUp(cpu_linear_copies[lin_end].bytes, 16);
                     const bool over_bytes = wave_count > 0 && wave_bytes + need > chunk_cap;
                     const bool over_tasks = max_tasks != 0 && wave_count >= max_tasks;
                     if (over_bytes || over_tasks)
@@ -2974,18 +3220,47 @@ namespace ame::xbox::d3d12
                     }
                     wave_bytes += need;
                     ++wave_count;
-                    ++end;
+                    ++lin_end;
                 }
 
-                const bool wait_if_busy = can_split && chunks_submitted > 1u;
-                std::optional<CpuStagingBuffer> staging = acquireCpuStaging(wave_bytes, wait_if_busy);
-                if (!staging)
+                while (det_end < detile_tasks.size())
+                {
+                    const VkDeviceSize need = alignUp(detile_tasks[det_end].dst_bytes, 16);
+                    const bool over_bytes = wave_count > 0 && wave_bytes + need > chunk_cap;
+                    const bool over_tasks = max_tasks != 0 && wave_count >= max_tasks;
+                    if (over_bytes || over_tasks)
+                    {
+                        break;
+                    }
+                    wave_bytes += need;
+                    ++wave_count;
+                    ++det_end;
+                }
+
+                if (lin_end == lin_idx && det_end == det_idx)
                 {
                     break;
                 }
 
+                std::chrono::milliseconds max_wait{0};
+                if (can_split && chunks_submitted > 1u && wait_ms < kPrepareBatchWaitBudgetMs)
+                {
+                    const double rem = kPrepareBatchWaitBudgetMs - wait_ms;
+                    max_wait = std::chrono::milliseconds(std::max<int64_t>(1, static_cast<int64_t>(rem)));
+                }
+                std::optional<CpuStagingBuffer> staging = acquireCpuStaging(wave_bytes, max_wait, &wait_ms, &alloc_ms);
+                if (!staging)
+                {
+                    if (det_idx < detile_tasks.size())
+                    {
+                        undetiled_levels_.fetch_add(detile_tasks.size() - det_idx, std::memory_order_relaxed);
+                    }
+                    break;
+                }
+
+                const auto t_detile = std::chrono::steady_clock::now();
                 VkDeviceSize cursor = 0;
-                for (size_t k = lin_idx; k < end; ++k)
+                for (size_t k = lin_idx; k < lin_end; ++k)
                 {
                     CpuLinearCopy& lc = cpu_linear_copies[k];
                     const VkDeviceSize need = alignUp(lc.bytes, 16);
@@ -2994,12 +3269,40 @@ namespace ame::xbox::d3d12
                     cursor += need;
                 }
 
+                const size_t wave_det_count = det_end - det_idx;
+                if (wave_det_count > 0)
+                {
+                    wave_cpu.clear();
+                    wave_cpu.reserve(wave_det_count);
+                    for (size_t k = det_idx; k < det_end; ++k)
+                    {
+                        DetileTask& t = detile_tasks[k];
+                        const VkDeviceSize need = alignUp(t.dst_bytes, 16);
+                        t.cpu.dst = staging->mapped + cursor;
+                        t.copy.bufferOffset = cursor;
+                        wave_cpu.push_back(t.cpu);
+                        cursor += need;
+                    }
+
+                    cpu_detile_pool_.runBatch(wave_cpu);
+
+                    for (const CpuDetileTask& ct : wave_cpu)
+                    {
+                        if (ct.all_zero)
+                        {
+                            ++cpu_zero_tasks;
+                        }
+                    }
+                }
+                detile_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_detile).count();
+
                 size_t k = lin_idx;
-                while (k < end)
+                while (k < lin_end)
                 {
                     const VkImage target = cpu_linear_copies[k].image;
                     merged_copies.clear();
-                    while (k < end && cpu_linear_copies[k].image == target)
+                    while (k < lin_end && cpu_linear_copies[k].image == target)
                     {
                         merged_copies.push_back(cpu_linear_copies[k].copy);
                         ++k;
@@ -3008,93 +3311,12 @@ namespace ame::xbox::d3d12
                                            static_cast<uint32_t>(merged_copies.size()), merged_copies.data());
                 }
 
-                after_submission->push_back([this, s = *staging] { releaseCpuStaging(s); });
-                lin_idx = end;
-
-                const bool more_work = lin_idx < cpu_linear_copies.size() || !detile_tasks.empty();
-                if (more_work && can_split)
-                {
-                    VkCommandBuffer next = split->split_cb();
-                    if (next == VK_NULL_HANDLE)
-                    {
-                        if (vk_.deviceLost())
-                        {
-                            break;
-                        }
-                    }
-                    else
-                    {
-                        cb = next;
-                        ++chunks_submitted;
-                    }
-                }
-            }
-
-            std::vector<CpuDetileTask> wave_cpu;
-            size_t idx = 0;
-
-            while (idx < detile_tasks.size())
-            {
-                if (vk_.deviceLost())
-                {
-                    break;
-                }
-
-                // Pack one chunk of tasks bounded by staging chunk cap and max_tasks_per_chunk.
-                size_t end = idx;
-                VkDeviceSize wave_bytes = 0;
-                uint32_t wave_count = 0;
-                while (end < detile_tasks.size())
-                {
-                    const VkDeviceSize need = alignUp(detile_tasks[end].dst_bytes, 16);
-                    const bool over_bytes = wave_count > 0 && wave_bytes + need > chunk_cap;
-                    const bool over_tasks = max_tasks != 0 && wave_count >= max_tasks;
-                    if (over_bytes || over_tasks)
-                    {
-                        break;
-                    }
-                    wave_bytes += need;
-                    ++wave_count;
-                    ++end;
-                }
-
-                const bool wait_if_busy = can_split && chunks_submitted > 1u;
-                std::optional<CpuStagingBuffer> staging = acquireCpuStaging(wave_bytes, wait_if_busy);
-                if (!staging)
-                {
-                    undetiled_levels_.fetch_add(detile_tasks.size() - idx, std::memory_order_relaxed);
-                    break;
-                }
-
-                wave_cpu.clear();
-                wave_cpu.reserve(wave_count);
-                VkDeviceSize cursor = 0;
-                for (size_t k = idx; k < end; ++k)
-                {
-                    DetileTask& t = detile_tasks[k];
-                    const VkDeviceSize need = alignUp(t.dst_bytes, 16);
-                    t.cpu.dst = staging->mapped + cursor;
-                    t.copy.bufferOffset = cursor;
-                    wave_cpu.push_back(t.cpu);
-                    cursor += need;
-                }
-
-                cpu_detile_pool_.runBatch(wave_cpu);
-
-                for (const CpuDetileTask& ct : wave_cpu)
-                {
-                    if (ct.all_zero)
-                    {
-                        ++cpu_zero_tasks;
-                    }
-                }
-
-                size_t k = idx;
-                while (k < end)
+                k = det_idx;
+                while (k < det_end)
                 {
                     const VkImage target = detile_tasks[k].image;
                     merged_copies.clear();
-                    while (k < end && detile_tasks[k].image == target)
+                    while (k < det_end && detile_tasks[k].image == target)
                     {
                         merged_copies.push_back(detile_tasks[k].copy);
                         ++k;
@@ -3104,12 +3326,19 @@ namespace ame::xbox::d3d12
                 }
 
                 after_submission->push_back([this, s = *staging] { releaseCpuStaging(s); });
-                detiled_levels_.fetch_add(wave_count, std::memory_order_relaxed);
-                idx = end;
-
-                if (idx < detile_tasks.size() && can_split)
+                if (wave_det_count > 0)
                 {
+                    detiled_levels_.fetch_add(wave_det_count, std::memory_order_relaxed);
+                }
+                lin_idx = lin_end;
+                det_idx = det_end;
+
+                if ((lin_idx < cpu_linear_copies.size() || det_idx < detile_tasks.size()) && can_split)
+                {
+                    const auto t_cut = std::chrono::steady_clock::now();
                     VkCommandBuffer next = split->split_cb();
+                    cut_ms +=
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cut).count();
                     if (next == VK_NULL_HANDLE)
                     {
                         if (vk_.deviceLost())
@@ -3230,7 +3459,11 @@ namespace ame::xbox::d3d12
                     // barrier at the start of the new CB orders prior COPY reads before the next wave's COMPUTE writes
                     // into the reused staging buffer, which is released only after the final chunk completes.
                     flush_wave(false);
-                    if (VkCommandBuffer next = split->split_cb(); next != VK_NULL_HANDLE)
+                    const auto t_cut = std::chrono::steady_clock::now();
+                    VkCommandBuffer next = split->split_cb();
+                    cut_ms +=
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cut).count();
+                    if (next != VK_NULL_HANDLE)
                     {
                         cb = next;
                         bind_detile();

@@ -2407,7 +2407,59 @@ namespace
                 ok &= validateSpirvWithTool(compiled->words, c.name);
             }
         }
-        if (ok) std::cout << "[PASS] structured_cfg (nested multi-exit loops, cascade, irreducible entry)\n";
+        // Deep non-duplicable cascade chain inside a loop: must flatten into Ak::flat with bounded nesting depth
+        // and emit set_pending=0 clears on sibling entry so stale tokens cannot leak across loop iterations.
+        {
+            std::vector<uint32_t> flat_loop;
+            flat_loop.push_back(0xBE8A0380u); // s_mov_b32 s10, 0
+            constexpr uint32_t kStages = 20u;
+            constexpr uint32_t kStageWords = 11u;
+            for (uint32_t i = 0; i < kStages; ++i)
+            {
+                const uint32_t stage_base = 1u + i * kStageWords;
+                const uint32_t target_stage = std::min(i + 2u, kStages);
+                const int32_t rel = static_cast<int32_t>(1u + target_stage * kStageWords) -
+                                    static_cast<int32_t>(stage_base + 2u);
+                flat_loop.push_back(0xBF06000Au | ((0x80u + (i & 15u)) << 8)); // s_cmp_eq_u32 s10, (i & 15)
+                flat_loop.push_back(0xBF850000u | (static_cast<uint32_t>(rel) & 0xFFFFu)); // s_cbranch_scc1
+                for (uint32_t k = 0; k < 9u; ++k) flat_loop.push_back(0x4A060681u);        // v_add_nc_u32 v3, 1, v3
+            }
+            const uint32_t latch_word = static_cast<uint32_t>(flat_loop.size());
+            flat_loop.push_back(0x800A810Au); // s_add_u32 s10, s10, 1
+            flat_loop.push_back(0xBF0A840Au); // s_cmp_lt_u32 s10, 4
+            const int32_t back_rel = 1 - static_cast<int32_t>(latch_word + 3u);
+            flat_loop.push_back(0xBF850000u | (static_cast<uint32_t>(back_rel) & 0xFFFFu)); // s_cbranch_scc1 header
+            flat_loop.push_back(0xBF810000u); // s_endpgm
+
+            std::string err;
+            const auto decoded = ame::shader::gfx10::decodeProgram(flat_loop, &err);
+            const auto lifted = decoded ? ame::shader::ir::liftProgram(*decoded, &err) : std::nullopt;
+            const auto sp = lifted ? cfg::structurize(*lifted, &err) : std::nullopt;
+            if (!sp)
+            {
+                std::cerr << "[FAIL] cfg_flat_in_loop: " << err << "\n";
+                ok = false;
+            }
+            else
+            {
+                const bool cleared_pending = std::any_of(sp->steps.begin(), sp->steps.end(), [](const cfg::Step& s) {
+                    return s.kind == cfg::Step::Op::set_pending && s.a == 0u && s.guard == 0u;
+                });
+                if (sp->loops != 1u || sp->max_depth > 8u || !sp->uses_pending || !cleared_pending)
+                {
+                    std::cerr << "[FAIL] cfg_flat_in_loop: loops=" << sp->loops << " max_depth=" << sp->max_depth
+                              << " uses_pending=" << sp->uses_pending << " cleared_pending=" << cleared_pending << "\n";
+                    ok = false;
+                }
+                const auto compiled = compileGfx10Compute(flat_loop, {}, &err);
+                if (!compiled || !validateSpirvWithTool(compiled->words, "cfg_flat_in_loop"))
+                {
+                    std::cerr << "[FAIL] cfg_flat_in_loop: compile/validate failed: " << err << "\n";
+                    ok = false;
+                }
+            }
+        }
+        if (ok) std::cout << "[PASS] structured_cfg (nested multi-exit loops, cascade, irreducible entry, flat-in-loop)\n";
         return ok;
     }
 
@@ -2727,6 +2779,245 @@ namespace
         std::cout << "[PASS] fspx_metadata (FSPX 0x41 layout, LDS, coalesced s_load_dwordx16, inline static sampler)\n";
         return true;
     }
+
+    // Compute parameter spill (user_data >= 16 behind s[0:1]) + untyped MUBUF through a run-time V# loaded from
+    // memory: s[0:1] must be loaded from PushConstants (never zeroed), spilled root descriptors resolve to direct
+    // root SSBO bindings, and runtime-constructed MUBUF V#s translate through the address table instead of null
+    // fallback bindings.
+    bool testComputeParameterSpillAndRawMubuf()
+    {
+        namespace sh = ame::shader;
+        bool ok = true;
+
+        // 1. Parameter spill: s[0:1] holds spill_va; spill+0x00 holds slot 0 & slot 1 root VAs (user_data 16, 18),
+        //    spill+0x10 holds root constants (user_data 20..23).
+        {
+            const std::vector<uint32_t> spill_code = {
+                0x8703FF01u, 0x000000FFu, // s_and_b32 s3, s1, 0xff
+                0xBE820300u,              // s_mov_b32 s2, s0
+                0xF4080201u, 0xFA000010u, // s_load_dwordx4 s[8:11], s[2:3], 0x10 (spilled root constants)
+                0xF4080401u, 0xFA000000u, // s_load_dwordx4 s[16:19], s[2:3], 0x0 (spilled root VAs 16, 18)
+                0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+                0xBE8C0310u,              // s_mov_b32 s12, s16
+                0x880DFF11u, 0x00010000u, // s_or_b32 s13, s17, 0x10000
+                0xBE8E03C1u,              // s_mov_b32 s14, -1
+                0xBE8F03FFu, 0x11014FACu, // s_mov_b32 s15, 0x11014fac
+                0xBE840312u,              // s_mov_b32 s4, s18
+                0x8805FF13u, 0x00010000u, // s_or_b32 s5, s19, 0x10000
+                0xBE8603C1u,              // s_mov_b32 s6, -1
+                0xBE87030Fu,              // s_mov_b32 s7, s15
+                0x34020082u,              // v_lshlrev_b32 v1, 2, v0
+                0xE0301000u, 0x80030201u, // buffer_load_dword v2, v1, s[12:15], 0 offen
+                0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+                0x4A040408u,              // v_add_nc_u32 v2, s8, v2
+                0xE0701000u, 0x80010201u, // buffer_store_dword v2, v1, s[4:7], 0 offen
+                0xBF810000u,              // s_endpgm
+            };
+
+            sh::NativeProgram prog{};
+            prog.stage = sh::HwStage::cs;
+            prog.wave32 = true;
+            prog.threadgroup_size = {32, 1, 1};
+            prog.compute_pgm_rsrc2 = 0x88u; // 4 user SGPRs + tgid_x_en
+            prog.code = spill_code;
+            prog.root_layout = {
+                rootEntry(sh::root_entry::descriptor, 16, 2, 0),
+                rootEntry(sh::root_entry::descriptor, 18, 2, 1),
+                rootEntry(sh::root_entry::constants, 20, 4, 2),
+            };
+            prog.used_resources.resize(2);
+            prog.used_resources[0].root_type = sh::root_entry::descriptor;
+            prog.used_resources[0].resource_type = 0; // SRV
+            prog.used_resources[0].first_user_data_dword = 16;
+            prog.used_resources[1].root_type = sh::root_entry::descriptor;
+            prog.used_resources[1].resource_type = 3; // UAV
+            prog.used_resources[1].first_user_data_dword = 18;
+
+            const auto dec = decodeCase(spill_code, "compute_param_spill");
+            if (!dec)
+            {
+                return false;
+            }
+            const auto plan =
+                sh::analyzeResources(*dec, prog.root_layout, prog.used_resources, prog.compute_pgm_rsrc2);
+            const bool spill_ud_ok = plan.user_data.size() == 2 && plan.user_data[0].sgpr == 0 &&
+                                     plan.user_data[0].dword == 0 && plan.user_data[1].sgpr == 1 &&
+                                     plan.user_data[1].dword == 1;
+            const bool any_fallback =
+                std::any_of(plan.bindings.begin(), plan.bindings.end(), [](const auto& b) { return b.is_fallback; });
+            bool saw_root16 = false;
+            bool saw_root18 = false;
+            for (const auto& b : plan.bindings)
+            {
+                if (b.is_root_descriptor && b.user_data_dword == 16u && b.kind == sh::ResourceKind::ssbo_ro)
+                {
+                    saw_root16 = true;
+                }
+                if (b.is_root_descriptor && b.user_data_dword == 18u && b.kind == sh::ResourceKind::ssbo_rw)
+                {
+                    saw_root18 = true;
+                }
+            }
+            if (!spill_ud_ok || any_fallback || !saw_root16 || !saw_root18 || plan.addressTable() == nullptr)
+            {
+                std::cerr << "[FAIL] compute_param_spill: ud=" << plan.user_data.size()
+                          << " fb=" << any_fallback << " r16=" << saw_root16 << " r18=" << saw_root18 << "\n";
+                ok = false;
+            }
+            std::string err;
+            auto compiled = sh::compileXboxProgram(prog, &err);
+            if (!compiled || !validateSpirvWithTool(compiled->words, "compute_param_spill"))
+            {
+                std::cerr << "[FAIL] compute_param_spill: compile/validate failed: " << err << "\n";
+                ok = false;
+            }
+        }
+
+        // 2. Runtime-constructed MUBUF V# loaded from an indirect buffer (not a root descriptor):
+        //    buffer_load_dword, buffer_load_ubyte_d16_hi, buffer_atomic_add, and buffer_store_dword must lower
+        //    through the address table with zero fallback bindings.
+        {
+            const std::vector<uint32_t> raw_mubuf = {
+                0xF4080300u, 0xFA000000u, // s_load_dwordx4 s[12:15], s[0:1], 0x0 (runtime V# from data buffer)
+                0xF4080400u, 0xFA000010u, // s_load_dwordx4 s[16:19], s[0:1], 0x10 (runtime V# from data buffer)
+                0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+                0x34020082u,              // v_lshlrev_b32 v1, 2, v0
+                0xE0301000u, 0x80030201u, // buffer_load_dword v2, v1, s[12:15], 0 offen
+                0xE0841003u, 0x80030801u, // buffer_load_ubyte_d16_hi v8, v1, s[12:15], 0 offen offset:3
+                0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+                0xE0C85000u, 0x80040201u, // buffer_atomic_add v2, v1, s[16:19], 0 offen glc
+                0xE0701000u, 0x80040801u, // buffer_store_dword v8, v1, s[16:19], 0 offen
+                0xBF810000u,              // s_endpgm
+            };
+
+            sh::NativeProgram prog{};
+            prog.stage = sh::HwStage::cs;
+            prog.wave32 = true;
+            prog.threadgroup_size = {32, 1, 1};
+            prog.compute_pgm_rsrc2 = 0x84u; // 2 user SGPRs + tgid_x_en
+            prog.code = raw_mubuf;
+            prog.root_layout = {rootEntry(sh::root_entry::descriptor, 0, 2, 0)};
+
+            const auto dec = decodeCase(raw_mubuf, "raw_mubuf_vsharp");
+            if (!dec)
+            {
+                return false;
+            }
+            const auto plan =
+                sh::analyzeResources(*dec, prog.root_layout, prog.used_resources, prog.compute_pgm_rsrc2);
+            const bool any_fallback =
+                std::any_of(plan.bindings.begin(), plan.bindings.end(), [](const auto& b) { return b.is_fallback; });
+            const auto* ld = plan.findInst((*dec)[4].offset_bytes);
+            const auto* ld_sub = plan.findInst((*dec)[5].offset_bytes);
+            const auto* atom = plan.findInst((*dec)[7].offset_bytes);
+            const auto* st = plan.findInst((*dec)[8].offset_bytes);
+            if (any_fallback || plan.addressTable() == nullptr || !ld || !ld->raw_address || !ld_sub ||
+                !ld_sub->raw_address || !atom || !atom->raw_address || !st || !st->raw_address)
+            {
+                std::cerr << "[FAIL] raw_mubuf_vsharp: expected raw_address MUBUF lowering with 0 fallbacks\n";
+                ok = false;
+            }
+            std::string err;
+            auto compiled = sh::compileXboxProgram(prog, &err);
+            if (!compiled || !validateSpirvWithTool(compiled->words, "raw_mubuf_vsharp"))
+            {
+                std::cerr << "[FAIL] raw_mubuf_vsharp: compile/validate failed: " << err << "\n";
+                ok = false;
+            }
+        }
+
+        if (ok)
+        {
+            std::cout << "[PASS] compute_param_spill_and_raw_mubuf (s[0:1] spill ptr, spilled root descriptors, "
+                         "raw runtime-V# MUBUF load/sub/atomic/store, spirv-val clean)\n";
+        }
+        return ok;
+    }
+
+    bool testWave64HalfMaskCoherenceAndDispatchLimits()
+    {
+        namespace sh = ame::shader;
+        bool ok = true;
+
+        // 1. Wave64 compute shader using 32-bit exec_lo/exec_hi writes, s_bcnt1_i32_b64 exec, glc stores/loads,
+        //    s_waitcnt_vscnt null, 0, and device atomic: verify compileXboxCompute (thread-dimension limits enabled)
+        //    emits DecorationCoherent, OpMemoryBarrier(ScopeDevice), and validates for both native wave64 and
+        //    subgroup32 dual-bank.
+        const std::vector<uint32_t> code = {
+            0xBE9A107Eu,              // s_bcnt1_i32_b64 s26, exec
+            0xBEFE03FFu, 0xFFFF0000u, // s_mov_b32 exec_lo, 0xffff0000
+            0xBEFF03FFu, 0xFFFF0000u, // s_mov_b32 exec_hi, 0xffff0000
+            0xBEFE0380u,              // s_mov_b32 exec_lo, 0
+            0xBEFF03C1u,              // s_mov_b32 exec_hi, -1
+            0xBEFE03C1u,              // s_mov_b32 exec_lo, -1
+            0x34020082u,              // v_lshlrev_b32_e32 v1, 2, v0
+            0x7E04021Au,              // v_mov_b32_e32 v2, s26
+            0xDC718000u, 0x00000201u, // global_store_dword v1, v2, s[0:1] glc
+            0xBBFD0000u,              // s_waitcnt_vscnt null, 0
+            0xDCC98000u, 0x03000201u, // global_atomic_add v3, v1, v2, s[0:1] glc
+            0xDC318000u, 0x04000001u, // global_load_dword v4, v1, s[0:1] glc
+            0xBF810000u,              // s_endpgm
+        };
+
+        sh::NativeProgram prog{};
+        prog.stage = sh::HwStage::cs;
+        prog.wave32 = false;
+        prog.threadgroup_size = {64, 1, 1};
+        prog.compute_pgm_rsrc2 = 0x84u; // 2 user SGPRs + tgid_x_en
+        prog.code = code;
+        prog.root_layout = {rootEntry(sh::root_entry::descriptor, 0, 2, 0)};
+
+        for (const bool subgroup64 : {true, false})
+        {
+            sh::TargetFeatures feat{};
+            feat.subgroup64 = subgroup64;
+            std::string err;
+            auto compiled = sh::compileXboxCompute(prog, &err, feat);
+            const char* label = subgroup64 ? "wave64_coherent_limits_native" : "wave64_coherent_limits_dual";
+            if (!compiled || !validateSpirvWithTool(compiled->spirv.words, label))
+            {
+                std::cerr << "[FAIL] " << label << ": compile/validate failed: " << err << "\n";
+                ok = false;
+                continue;
+            }
+            bool saw_coherent = false;
+            bool saw_mem_barrier = false;
+            bool saw_limit_cmp = false;
+            const auto& w = compiled->spirv.words;
+            for (size_t i = 5; i < w.size();)
+            {
+                const uint16_t op = static_cast<uint16_t>(w[i] & 0xFFFFu);
+                const uint16_t wc = static_cast<uint16_t>(w[i] >> 16);
+                if (wc == 0) break;
+                if (op == spv::OpMemberDecorate && wc >= 4u && w[i + 3] == spv::DecorationCoherent)
+                {
+                    saw_coherent = true;
+                }
+                if (op == spv::OpMemoryBarrier)
+                {
+                    saw_mem_barrier = true;
+                }
+                if (op == spv::OpULessThan)
+                {
+                    saw_limit_cmp = true;
+                }
+                i += wc;
+            }
+            if (!saw_coherent || !saw_mem_barrier || !saw_limit_cmp)
+            {
+                std::cerr << "[FAIL] " << label << ": saw_coherent=" << saw_coherent
+                          << " saw_mem_barrier=" << saw_mem_barrier << " saw_limit_cmp=" << saw_limit_cmp << "\n";
+                ok = false;
+            }
+        }
+
+        if (ok)
+        {
+            std::cout << "[PASS] wave64_half_mask_coherence_and_dispatch_limits "
+                         "(exec_lo/exec_hi, DecorationCoherent, OpMemoryBarrier, thread limits, native + dual-bank)\n";
+        }
+        return ok;
+    }
 } // namespace
 
 int main()
@@ -2741,6 +3032,8 @@ int main()
     ok &= testStructuredCfg();
     ok &= testWholeHeapBindless();
     ok &= testFspxAndCoalescedDescriptors();
+    ok &= testComputeParameterSpillAndRawMubuf();
+    ok &= testWave64HalfMaskCoherenceAndDispatchLimits();
     if (!ok)
     {
         std::cerr << "Shader tests FAILED.\n";

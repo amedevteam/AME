@@ -666,11 +666,24 @@ namespace ame::xbox::d3d12
         ++dev.draws_total;
         setGraphicsState(st, p);
 
-        // Sets without shaders use the empty layout; sets 3/4 bind the persistent bindless heap pools.
-        const std::array<uint32_t, kGraphicsSets> buffers{0u, 0u, 0u, p.has_bindless_resources ? res_pool_buf_index : 0u,
-                                                          p.has_bindless_samplers ? smp_pool_buf_index : 0u};
-        vk.vkCmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, kGraphicsSets,
-                                              buffers.data(), offsets.data());
+        // Sets 0..2 are per-stage sets in the descriptor arena (buffer 0). Sets 3 and 4 always use the device-wide
+        // bindless set layouts in the pipeline layout so shaders share one compatible layout array; bind each set
+        // only when used by this draw (keeps unused sets out of the 1 MiB arena bounds check 08126).
+        const std::array<uint32_t, kGraphicsStageSets> stage_buffers{0u, 0u, 0u};
+        vk.vkCmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, kGraphicsStageSets,
+                                              stage_buffers.data(), offsets.data());
+        if (p.has_bindless_resources)
+        {
+            const VkDeviceSize zero = 0;
+            vk.vkCmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout,
+                                                  kGraphicsSetResourceHeap, 1, &res_pool_buf_index, &zero);
+        }
+        if (p.has_bindless_samplers)
+        {
+            const VkDeviceSize zero = 0;
+            vk.vkCmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout,
+                                                  kGraphicsSetSamplerHeap, 1, &smp_pool_buf_index, &zero);
+        }
         vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_MESH_BIT_EXT, 0,
                            kGraphicsPushBytes, user.data());
 
@@ -816,6 +829,14 @@ namespace ame::xbox::d3d12
         case kIndirectArgumentDispatch:
         case kIndirectArgumentXboxDispatchX:
         case kIndirectArgumentXboxDispatchSingle: {
+            if (sig->arguments[0].type == kIndirectArgumentXboxDispatchX &&
+                (sig->arguments[0].words[0] & kDispatchFlagUseThreadDimensions) != 0u)
+            {
+                static std::atomic<bool> logged{false};
+                logOnce(logged,
+                        "ExecuteIndirect DispatchX with USE_THREAD_DIMENSIONS (flags=0x%X) is not yet supported",
+                        sig->arguments[0].words[0]);
+            }
             if (c.size != 0)
             {
                 // Do not read GPU-written count buffers on the CPU at translate time (P11).

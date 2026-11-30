@@ -111,6 +111,12 @@ namespace ame::xbox::d3d12
         std::atomic<uint64_t> g_requested{0};
         std::atomic<uint64_t> g_finished{0};
         std::atomic<uint64_t> g_failed{0};
+        std::atomic<uint64_t> g_unique_translations{0};
+        std::atomic<uint64_t> g_unique_shaders{0};
+        std::atomic<uint64_t> g_xlat_hits{0};
+        std::atomic<uint64_t> g_xlat_misses{0};
+        std::atomic<uint64_t> g_bin_hits{0};
+        std::atomic<uint64_t> g_bin_misses{0};
 
         // AME_DEBUG_COMPILE_DELAY_MS=<ms> stalls the AME_DEBUG_COMPILE_DELAY_AT-th creation (counting from 1; unset:
         // every creation), to reproduce on a warm shader cache what slow driver compiles do to the title (its
@@ -191,6 +197,52 @@ namespace ame::xbox::d3d12
         c.requested = std::max(g_requested.load(std::memory_order_relaxed), c.finished);
         c.failed = std::min(c.failed, c.finished);
         return c;
+    }
+
+    void noteUniqueTranslation() noexcept
+    {
+        g_unique_translations.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void noteUniqueShaderObject() noexcept
+    {
+        g_unique_shaders.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void noteTranslationCacheResult(bool hit) noexcept
+    {
+        if (hit)
+        {
+            g_xlat_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+        else
+        {
+            g_xlat_misses.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void noteShaderBinaryCacheResult(bool hit) noexcept
+    {
+        if (hit)
+        {
+            g_bin_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+        else
+        {
+            g_bin_misses.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    ShaderBuildStats shaderBuildStats() noexcept
+    {
+        ShaderBuildStats s{};
+        s.unique_translations = g_unique_translations.load(std::memory_order_relaxed);
+        s.unique_shaders = g_unique_shaders.load(std::memory_order_relaxed);
+        s.xlat_hits = g_xlat_hits.load(std::memory_order_relaxed);
+        s.xlat_misses = g_xlat_misses.load(std::memory_order_relaxed);
+        s.bin_hits = g_bin_hits.load(std::memory_order_relaxed);
+        s.bin_misses = g_bin_misses.load(std::memory_order_relaxed);
+        return s;
     }
 
     bool overlayEnabled()

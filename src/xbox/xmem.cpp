@@ -702,12 +702,18 @@ namespace ame::xbox
                 return 0;
             }
             auto& st = state();
+            std::vector<uint32_t> freed_pages;
             std::vector<uint64_t> released;
             void (*hook)(uint64_t) = nullptr;
             BOOL ok = 1;
             {
                 std::lock_guard lock(st.mutex);
                 hook = st.page_release_hook;
+                freed_pages.reserve(number_of_pages);
+                if (hook)
+                {
+                    released.reserve(number_of_pages);
+                }
                 for (uint64_t i = 0; i < number_of_pages; ++i)
                 {
                     uint64_t page = 0;
@@ -724,17 +730,23 @@ namespace ame::xbox
                     const auto& chunk = st.chunks[page / kChunkPages];
                     platform::vmSectionDiscard(chunk.handle, (page % kChunkPages) * kPhysicalPageSize,
                                                  kPhysicalPageSize);
-                    st.free_pages.push_back(static_cast<uint32_t>(page));
+                    freed_pages.push_back(static_cast<uint32_t>(page));
                     if (hook)
                     {
                         released.push_back(reinterpret_cast<uint64_t>(hostPageLocked(st, page)));
                     }
                 }
             }
-            // Outside the lock: the hook takes the GPU import lock, which is held while page views are looked up.
+            // Outside st.mutex: retire GPU imports referencing these physical pages BEFORE making the pages
+            // available for reallocation, so a concurrent allocation cannot lose its brand-new import.
             for (const uint64_t host : released)
             {
                 hook(host);
+            }
+            if (!freed_pages.empty())
+            {
+                std::lock_guard lock(st.mutex);
+                st.free_pages.insert(st.free_pages.end(), freed_pages.begin(), freed_pages.end());
             }
             return ok;
         }
@@ -775,6 +787,9 @@ namespace ame::xbox
                 }
             }
 
+            // Retire stale GPU imports immediately before UFFDIO_REGISTER (which takes mmap_write_lock).
+            notifyMappingChange(va, total_size);
+
             // Only mapped views are pre-registered with uffd_wp; unmaps leave unregistered placeholders and must
             // never acquire mmap_write_lock via UFFDIO_REGISTER.
             if (page_array)
@@ -789,7 +804,6 @@ namespace ame::xbox
                 }
             }
 
-            notifyMappingChange(va, total_size);
             return ok ? virtual_address : nullptr;
         }
 
@@ -861,6 +875,19 @@ namespace ame::xbox
                     }
                 }
             }
+            // Consecutive addresses are reported as one range outside st.mutex before UFFDIO_REGISTER runs.
+            for (uint64_t i = 0; i < done;)
+            {
+                const uint64_t va = reinterpret_cast<uint64_t>(virtual_address_array[i]);
+                uint64_t n = 1;
+                while (i + n < done &&
+                       reinterpret_cast<uint64_t>(virtual_address_array[i + n]) == va + n * kPhysicalPageSize)
+                {
+                    ++n;
+                }
+                notifyMappingChange(va, n * kPhysicalPageSize);
+                i += n;
+            }
             // Consecutive mapped addresses are pre-registered outside st.mutex; unmaps never call registerRegion().
             if (page_array)
             {
@@ -881,19 +908,6 @@ namespace ame::xbox
                     platform::WriteTracker::instance().registerRegion(va, n * kPhysicalPageSize);
                     i += n;
                 }
-            }
-            // Consecutive addresses are reported as one range outside st.mutex.
-            for (uint64_t i = 0; i < done;)
-            {
-                const uint64_t va = reinterpret_cast<uint64_t>(virtual_address_array[i]);
-                uint64_t n = 1;
-                while (i + n < done &&
-                       reinterpret_cast<uint64_t>(virtual_address_array[i + n]) == va + n * kPhysicalPageSize)
-                {
-                    ++n;
-                }
-                notifyMappingChange(va, n * kPhysicalPageSize);
-                i += n;
             }
             return ok ? 1 : 0;
         }
@@ -1451,11 +1465,11 @@ namespace ame::xbox
     bool xmemAliasPages(uint64_t destination_va, std::span<const uint64_t> source_vas) noexcept
     {
         const bool ok = aliasPages(destination_va, source_vas);
+        notifyMappingChange(destination_va, source_vas.size() * kPhysicalPageSize);
         if (ok && !source_vas.empty())
         {
             platform::WriteTracker::instance().registerRegion(destination_va, source_vas.size() * kPhysicalPageSize);
         }
-        notifyMappingChange(destination_va, source_vas.size() * kPhysicalPageSize);
         return ok;
     }
 
@@ -1467,6 +1481,16 @@ namespace ame::xbox
     void xmemFree(void* ptr, uint64_t attributes) noexcept
     {
         hle_xmem_free(ptr, attributes);
+    }
+
+    void* xmemAllocDefault(size_t size, uint64_t attributes) noexcept
+    {
+        return hle_xmem_alloc_default(size, attributes);
+    }
+
+    void xmemFreeDefault(void* ptr, uint64_t attributes) noexcept
+    {
+        hle_xmem_free_default(ptr, attributes);
     }
 
     void registerXmemExports(HleRegistry& reg)

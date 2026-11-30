@@ -161,9 +161,9 @@ namespace ame::xbox::d3d12
             record(self, {.op = Cmd::Kind::dispatch, .xyz = {x, y, z}});
         }
 
-        void AME_WINABI list_dispatch_x(CommandListObj* self, uint32_t x, uint32_t y, uint32_t z, uint32_t /*flags*/)
+        void AME_WINABI list_dispatch_x(CommandListObj* self, uint32_t x, uint32_t y, uint32_t z, uint32_t flags)
         {
-            list_dispatch(self, x, y, z);
+            record(self, {.op = Cmd::Kind::dispatch, .index = flags, .xyz = {x, y, z}});
         }
 
         void AME_WINABI list_copy_buffer_region(CommandListObj* self, ResourceObj* dst, uint64_t dst_offset,

@@ -30,9 +30,10 @@ namespace ame::shader::cfg
             set_pending,     // pending target = a (same guards)
             branch,          // a
             branch_cond,     // condition ? a : b
-            selection_merge, // a: merge label (precedes branch_cond or switch_default)
+            selection_merge, // a: merge label (precedes branch_cond, switch_default, or switch_pending)
             loop_merge,      // a: merge label, b: continue label (precedes branch)
             switch_default,  // switch on 0 whose only target is the default `a`
+            switch_pending,  // switch on pending: value `a` -> label `b`, default -> label `c`
             exit,            // stage epilogue + return
             unreachable,
         };
@@ -41,6 +42,7 @@ namespace ame::shader::cfg
         uint8_t guard{0};
         uint32_t a{0};
         uint32_t b{0};
+        uint32_t c{0};
     };
 
     struct StructuredProgram

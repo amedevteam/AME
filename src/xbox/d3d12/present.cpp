@@ -250,9 +250,24 @@ namespace ame::xbox::d3d12
                 VkQueueState& q = *q_ptr->queue;
                 // Holding the queue keeps later submissions on it behind the update.
                 std::lock_guard lock(q.submit_mutex);
-                if (!(flags & kPageMappingFlagNoHazard) && !vk.deviceLost() && !vk.waitSubmitted(q, 5 * kSecondNs))
+                if (!(flags & kPageMappingFlagNoHazard) && !vk.deviceLost())
                 {
-                    AME_LOG_WARN("d3d12_xs", "CopyPageMappingsX: queue did not drain within 5 s; remapping anyway");
+                    if (!vk.waitSubmitted(q, 5 * kSecondNs))
+                    {
+                        AME_LOG_WARN("d3d12_xs", "CopyPageMappingsX: queue did not drain within 5 s; remapping anyway");
+                    }
+                    if (!q_ptr->waits.empty())
+                    {
+                        if (vk.waitSemaphores(q_ptr->waits, 5 * kSecondNs))
+                        {
+                            q_ptr->waits.clear();
+                        }
+                        else
+                        {
+                            AME_LOG_WARN("d3d12_xs",
+                                         "CopyPageMappingsX: cross-queue waits did not complete within 5 s; remapping anyway");
+                        }
+                    }
                 }
                 Hresult local_hr = kHrOk;
                 for (const MappingRun& run : runs)
@@ -757,6 +772,7 @@ namespace ame::xbox::d3d12
             bool overlay_on{false};
             bool debug_overlay_headless{false};
             CompileOverlay overlay{};
+            ShaderBuildStats prev_shader_stats{};
             StartupLogo startup_logo{};
             std::string overlay_shown{}; // the overlay thread's latest text; PresentX draws this one
             uint64_t input_generation{~uint64_t{0}};
@@ -877,10 +893,26 @@ namespace ame::xbox::d3d12
             }
             if (const auto burst = p.overlay.takeFinishedBurst())
             {
-                AME_LOG_INFO("d3d12_xs", "created %llu PSOs (%llu failed) in %.1f s",
+                const ShaderBuildStats cur = shaderBuildStats();
+                const ShaderBuildStats& prev = p.prev_shader_stats;
+                const uint64_t d_stages = cur.unique_translations - prev.unique_translations;
+                const uint64_t d_shaders = cur.unique_shaders - prev.unique_shaders;
+                const uint64_t d_xlat_hits = cur.xlat_hits - prev.xlat_hits;
+                const uint64_t d_xlat_total = d_xlat_hits + (cur.xlat_misses - prev.xlat_misses);
+                const uint64_t d_bin_hits = cur.bin_hits - prev.bin_hits;
+                const uint64_t d_bin_total = d_bin_hits + (cur.bin_misses - prev.bin_misses);
+                p.prev_shader_stats = cur;
+                AME_LOG_INFO("d3d12_xs",
+                             "created %llu PSOs (%llu failed) in %.1f s (unique: %llu stages, %llu shaders; "
+                             "cache xlat %llu/%llu, bin %llu/%llu)",
                              static_cast<unsigned long long>(burst->counts.finished),
                              static_cast<unsigned long long>(burst->counts.failed),
-                             std::chrono::duration<double>(burst->duration).count());
+                             std::chrono::duration<double>(burst->duration).count(),
+                             static_cast<unsigned long long>(d_stages), static_cast<unsigned long long>(d_shaders),
+                             static_cast<unsigned long long>(d_xlat_hits),
+                             static_cast<unsigned long long>(d_xlat_total),
+                             static_cast<unsigned long long>(d_bin_hits),
+                             static_cast<unsigned long long>(d_bin_total));
             }
             return text;
         }

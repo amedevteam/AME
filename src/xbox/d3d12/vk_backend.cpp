@@ -10,6 +10,7 @@
 #include "platform/host_write_tracker.hpp"
 #include "shader/resource_tracker.hpp"
 #include "xbox/d3d12/aftermath.hpp"
+#include "xbox/d3d12/compile_counts.hpp"
 
 #include <algorithm>
 #include <array>
@@ -65,6 +66,8 @@ namespace ame::xbox::d3d12
         constexpr uint64_t kNvidiaMaxCompileWords = 2'000'000;
         // Small SPIR-V modules (<16 KiB) compile faster on NVIDIA (and hit its own GLCache) than flat-dir disk I/O.
         constexpr uint64_t kNvidiaCacheMinWords = 4096;
+        // RADV has no internal disk cache for VK_EXT_shader_object; cache every non-trivial shader (>= 4 KiB SPIR-V).
+        constexpr uint64_t kRadvCacheMinWords = 1024;
         // The title creates five non-DIRECT queues; a D3D12 queue held by a memory wait (memory_wait.hpp) must not
         // block another one behind it on a shared VkQueue. NVIDIA's compute family has 8, RADV's 4.
         constexpr uint32_t kMaxComputeQueues = 8;
@@ -1486,7 +1489,7 @@ namespace ame::xbox::d3d12
             }
             return std::nullopt;
         }
-        std::lock_guard lock(import_mutex_);
+        std::unique_lock lock(import_mutex_);
         if (const VkImport* hit = findCoveringImportLocked(va, size))
         {
             if (!retired_.empty() && ++resolves_since_reap_ >= 256)
@@ -1536,7 +1539,7 @@ namespace ame::xbox::d3d12
             ++f;
         }
 
-        auto tryImport = [&](uint64_t try_base, uint64_t try_end, VkImport& out) -> bool {
+        auto tryImportHost = [&](uint64_t try_base, uint64_t try_end, VkImport& out) -> bool {
             const uint64_t h_base = alignDown(try_base, host_pointer_alignment_);
             const uint64_t h_end = alignUp(try_end, host_pointer_alignment_);
             if (h_end > h_base && h_end - h_base <= kMaxImportBytes)
@@ -1550,12 +1553,9 @@ namespace ame::xbox::d3d12
                     return true;
                 }
             }
-            // Host-pointer imports fail for XMem physical pages on RADV (amdgpu userptr takes anonymous memory only,
-            // and the pages are memfd views) and for ranges remapped page by page (CopyPageMappingsX) on drivers
-            // that need one host mapping. Those are imported from their physical pages: one dma-buf over all of
-            // them where udmabuf allows, else a sparse buffer whose every page is bound (RADV before Mesa 26.3
-            // faults on scalar loads from unbound sparse pages, and so does any driver for a page bound to memory
-            // that was freed).
+            return false;
+        };
+        auto tryImportPhysical = [&](uint64_t try_base, uint64_t try_end, VkImport& out) -> bool {
             const uint64_t p_base = alignDown(try_base, kSparsePage);
             const uint64_t p_end = alignUp(try_end, kSparsePage);
             if (p_end > p_base && p_end - p_base <= kMaxImportBytes)
@@ -1569,6 +1569,27 @@ namespace ame::xbox::d3d12
                 }
             }
             return false;
+        };
+        // On AMD RADV with udmabuf, prefer dma-buf (importPhysicalRange) BEFORE host-pointer userptr for XMem
+        // physical pages: modern Linux amdgpu HMM userptr accepts contiguous memfd VMAs, and its hmm_range_fault
+        // (FOLL_WRITE) strips uffd_wp on every submit while UFFDIO_WRITEPROTECT triggers amdgpu_mn_invalidate_node,
+        // causing a per-submit re-upload and stall feedback loop. udmabuf pins folios directly with zero MMU
+        // notifier invalidations.
+        const bool prefer_dmabuf = radv_ && dma_buf_import_ && dma_buf_max_bytes_ > 0 && page_source_;
+        auto tryImport = [&](uint64_t try_base, uint64_t try_end, VkImport& out) -> bool {
+            if (prefer_dmabuf)
+            {
+                if (tryImportPhysical(try_base, try_end, out))
+                {
+                    return true;
+                }
+                return tryImportHost(try_base, try_end, out);
+            }
+            if (tryImportHost(try_base, try_end, out))
+            {
+                return true;
+            }
+            return tryImportPhysical(try_base, try_end, out);
         };
 
         // Check for partially overlapping existing imports: coalescing them into a single union import prevents
@@ -1660,6 +1681,9 @@ namespace ame::xbox::d3d12
 
         const VkGpuRange out = rangeOf(imp, va);
         const ImportKind imp_kind = imp.kind;
+        const bool imp_uses_host = imp.uses_host_pointer;
+        const uint64_t imp_base = imp.base;
+        const uint64_t imp_size = imp.size;
         const uint64_t imp_end = imp.base + imp.size;
 
         // Retire every existing import strictly subsumed by [imp.base, imp_end) (including a smaller import at
@@ -1738,6 +1762,17 @@ namespace ame::xbox::d3d12
             static constexpr const char* kNames[] = {"host pointer", "dma-buf", "sparse"};
             AME_LOG_INFO("d3d12_xs", "first %s import: guest 0x%llX+0x%llX", kNames[static_cast<size_t>(imp_kind)],
                          static_cast<unsigned long long>(va), static_cast<unsigned long long>(size));
+        }
+
+        HostImportHook hook;
+        if (radv_ && imp_uses_host && host_import_hook_)
+        {
+            hook = host_import_hook_;
+        }
+        lock.unlock();
+        if (hook)
+        {
+            hook(imp_base, imp_size);
         }
         return out;
     }
@@ -1871,6 +1906,26 @@ namespace ame::xbox::d3d12
         vkBindBufferMemory(device_, imp.buffer, imp.memory, 0);
         imp.address = bufferAddress(imp.buffer);
         imp.uses_host_pointer = true;
+        if (page_source_)
+        {
+            const uint64_t p_base = alignDown(imp.base, kSparsePage);
+            const uint64_t p_end = alignUp(imp.base + imp.size, kSparsePage);
+            if (p_end > p_base)
+            {
+                const size_t count = static_cast<size_t>((p_end - p_base) / kSparsePage);
+                std::vector<VkHostPage> pages(count);
+                if (page_source_(p_base, count, pages.data()))
+                {
+                    imp.pages.resize(count);
+                    for (size_t i = 0; i < count; ++i)
+                    {
+                        imp.pages[i] = pages[i].host;
+                    }
+                    std::sort(imp.pages.begin(), imp.pages.end());
+                    imp.pages.erase(std::unique(imp.pages.begin(), imp.pages.end()), imp.pages.end());
+                }
+            }
+        }
         return true;
     }
 
@@ -2024,6 +2079,11 @@ namespace ame::xbox::d3d12
         if (VkDeviceMemory m = importDmaBuf(pages, type_bits); m != VK_NULL_HANDLE)
         {
             return m;
+        }
+        if (radv_ && dma_buf_import_ && dma_buf_max_bytes_ > 0 && sparse_queue_ != VK_NULL_HANDLE)
+        {
+            // On RADV, prefer splitting into sparse udmabuf chunks over importing a host_view userptr BO.
+            return VK_NULL_HANDLE;
         }
         // Consecutive pages of one section are consecutive in its permanent host view too.
         for (size_t i = 1; i < pages.size(); ++i)
@@ -2654,6 +2714,45 @@ namespace ame::xbox::d3d12
         return r == VK_SUCCESS;
     }
 
+    bool VkBackend::waitSemaphores(std::span<const std::pair<VkSemaphore, uint64_t>> waits, uint64_t timeout_ns)
+    {
+        if (waits.empty())
+        {
+            return true;
+        }
+        if (lost_.load(std::memory_order_acquire))
+        {
+            return false;
+        }
+        std::vector<VkSemaphore> sems;
+        std::vector<uint64_t> values;
+        sems.reserve(waits.size());
+        values.reserve(waits.size());
+        for (const auto& [sem, val] : waits)
+        {
+            if (sem != VK_NULL_HANDLE)
+            {
+                sems.push_back(sem);
+                values.push_back(val);
+            }
+        }
+        if (sems.empty())
+        {
+            return true;
+        }
+        VkSemaphoreWaitInfo wi{};
+        wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        wi.semaphoreCount = static_cast<uint32_t>(sems.size());
+        wi.pSemaphores = sems.data();
+        wi.pValues = values.data();
+        const VkResult r = vkWaitSemaphores(device_, &wi, timeout_ns);
+        if (r == VK_ERROR_DEVICE_LOST)
+        {
+            noteDeviceLost(r, "vkWaitSemaphores");
+        }
+        return r == VK_SUCCESS;
+    }
+
     VkBool32 VKAPI_PTR VkBackend::addressBindingCallback(VkDebugUtilsMessageSeverityFlagBitsEXT,
                                                           VkDebugUtilsMessageTypeFlagsEXT,
                                                           const VkDebugUtilsMessengerCallbackDataEXT* data, void* user)
@@ -3060,7 +3159,7 @@ namespace ame::xbox::d3d12
             p.bytes_per_word = 512;
             p.estimate_cap = 768 * kMiB;
             p.max_words = 0;
-            p.cache_min_words = kCompileGateWords;
+            p.cache_min_words = kRadvCacheMinWords;
             switch (tier)
             {
             case MachineTier::low: p.budget = 1536 * kMiB; break;
@@ -3090,8 +3189,10 @@ namespace ame::xbox::d3d12
             cached = shader_cache_dir_ / shaderCacheName(info);
             if (loadCachedShader(info, cached, out))
             {
+                noteShaderBinaryCacheResult(true);
                 return VK_SUCCESS;
             }
+            noteShaderBinaryCacheResult(false);
         }
         if (words * dispatch_blocks > kMaxCompileCost)
         {

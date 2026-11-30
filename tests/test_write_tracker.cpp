@@ -747,6 +747,256 @@ namespace
         tracker().unwatch(w_small_hi);
         vmRelease(p, kLargeTestSize);
     }
+
+    // watchBatch(): adjacent + non-adjacent ranges, multi-range items, write detection, takePending/takeWritten,
+    // unwatch, and per-item fallback when one range in a coalesced batch span cannot be armed.
+    void testWatchBatch()
+    {
+        auto* p = static_cast<uint8_t*>(vmReserve(nullptr, kSize));
+        CHECK(p && vmCommit(p, kSize, VmProt::read | VmProt::write));
+        if (!p)
+        {
+            return;
+        }
+        std::memset(p, 1, kSize);
+        settle();
+
+        std::vector<std::vector<WriteRange>> batch = {
+            {{addr(p), 4 * kPage}},                                                     // 0: adjacent to 1
+            {{addr(p + 4 * kPage), 4 * kPage}},                                         // 1: adjacent to 0
+            {{addr(p + 16 * kPage), 4 * kPage}},                                        // 2: non-adjacent
+            {{addr(p + 32 * kPage), 2 * kPage}, {addr(p + 40 * kPage), 2 * kPage}},     // 3: multi-range item
+            {},                                                                         // 4: empty -> 0
+        };
+        std::vector<WriteTracker::WatchId> ids(batch.size(), 999);
+        tracker().watchBatch(batch, ids);
+        CHECK(ids[0] != 0 && ids[1] != 0 && ids[2] != 0 && ids[3] != 0);
+        CHECK(ids[4] == 0);
+        CHECK(ids[0] != ids[1] && ids[1] != ids[2] && ids[2] != ids[3] && ids[0] != ids[3]);
+        CHECK(!written(ids[0]) && !written(ids[1]) && !written(ids[2]) && !written(ids[3]));
+
+        if (tracker().mode() == WriteTracking::uffd_wp)
+        {
+            std::vector<WriteTracker::WatchId> pending;
+            CHECK(tracker().harvest(pending));
+            // 0+1 coalesce into 1 span, 2 is 1 span, 3 has 2 non-adjacent sub-ranges -> 4 spans total.
+            CHECK(tracker().coalescedSpanCount() == 4);
+            CHECK(pending.empty());
+
+            p[kPage + 7] = 11;
+            p[41 * kPage + 3] = 22;
+            CHECK(tracker().harvest(pending));
+            CHECK(tracker().takePending(ids[0]));
+            CHECK(!tracker().takePending(ids[1]));
+            CHECK(!tracker().takePending(ids[2]));
+            CHECK(tracker().takePending(ids[3]));
+            CHECK(!tracker().takePending(ids[0]));
+            CHECK(!tracker().takePending(ids[3]));
+        }
+
+        // Write detection via takeWritten() across all active modes.
+        p[5 * kPage + 12] = 33;
+        p[18 * kPage + 99] = 44;
+        CHECK(!written(ids[0]));
+        CHECK(written(ids[1]));
+        CHECK(written(ids[2]));
+        CHECK(!written(ids[3]));
+        CHECK(!written(ids[1]));
+        CHECK(!written(ids[2]));
+
+        // markWritten() + takePending() on batch-created watch.
+        const WriteRange mark_r{addr(p + 32 * kPage), kPage};
+        tracker().markWritten(std::span(&mark_r, 1));
+        CHECK(!tracker().takePending(ids[0]));
+        CHECK(!tracker().takePending(ids[1]));
+        CHECK(!tracker().takePending(ids[2]));
+        CHECK(tracker().takePending(ids[3]));
+        CHECK(!tracker().takePending(ids[3]));
+
+        for (const WriteTracker::WatchId wid : ids)
+        {
+            tracker().unwatch(wid);
+        }
+        p[0] = 55;
+        CHECK(p[0] == 55);
+        vmRelease(p, kSize);
+
+#if !defined(_WIN32)
+        if (tracker().mode() == WriteTracking::uffd_wp)
+        {
+            // Fallback test: an unarmable file-backed MAP_SHARED mapping sits between two valid adjacent items so the
+            // merged span fails arm(), and watchBatch() must fall back to arming valid items individually while
+            // failing only items touching the invalid range.
+            auto* q = static_cast<uint8_t*>(
+                ::mmap(nullptr, 16 * kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+            CHECK(q != MAP_FAILED);
+            if (q != MAP_FAILED)
+            {
+                std::memset(q, 1, 16 * kPage);
+                const int ro_fd = ::open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+                CHECK(ro_fd >= 0);
+                if (ro_fd >= 0)
+                {
+                    void* mapped = ::mmap(q + 4 * kPage, 4 * kPage, PROT_READ, MAP_SHARED | MAP_FIXED, ro_fd, 0);
+                    ::close(ro_fd);
+                    CHECK(mapped == q + 4 * kPage);
+
+                    std::vector<std::vector<WriteRange>> fb_batch = {
+                        {{addr(q), 4 * kPage}},                                             // 0: valid, adjacent to bad
+                        {{addr(q + 4 * kPage), 4 * kPage}},                                 // 1: invalid -> 0
+                        {{addr(q + 8 * kPage), 4 * kPage}},                                 // 2: valid, adjacent to bad
+                        {{addr(q + 12 * kPage), 2 * kPage}, {addr(q + 4 * kPage), kPage}},  // 3: mixed -> 0
+                        {{addr(q + 14 * kPage), 2 * kPage}},                                // 4: valid, separate
+                    };
+                    std::vector<WriteTracker::WatchId> fb_ids(fb_batch.size(), 999);
+                    tracker().watchBatch(fb_batch, fb_ids);
+                    CHECK(fb_ids[0] != 0);
+                    CHECK(fb_ids[1] == 0);
+                    CHECK(fb_ids[2] != 0);
+                    CHECK(fb_ids[3] == 0);
+                    CHECK(fb_ids[4] != 0);
+
+                    std::vector<WriteTracker::WatchId> pending;
+                    CHECK(tracker().harvest(pending));
+                    CHECK(pending.empty());
+
+                    q[kPage] = 7;
+                    q[9 * kPage] = 8;
+                    q[15 * kPage] = 9;
+                    CHECK(tracker().harvest(pending));
+                    CHECK(tracker().takePending(fb_ids[0]));
+                    CHECK(tracker().takePending(fb_ids[2]));
+                    CHECK(tracker().takePending(fb_ids[4]));
+
+                    tracker().unwatch(fb_ids[0]);
+                    tracker().unwatch(fb_ids[2]);
+                    tracker().unwatch(fb_ids[4]);
+                }
+                ::munmap(q, 16 * kPage);
+            }
+        }
+#endif
+    }
+
+    // excludeBridgedRange(): on an unarmed pre-registered region (prevents bridging without issuing unnecessary WP
+    // clear) and on armed regions (both watch()-armed and bridged-harvest()-armed, verifying WP is actually cleared).
+    void testExcludeBridgedRange()
+    {
+#if !defined(_WIN32)
+        if (tracker().mode() != WriteTracking::uffd_wp)
+        {
+            return;
+        }
+        constexpr size_t kWatchCount = 16;
+        constexpr size_t kStride = 64 * 1024;
+        constexpr size_t kTotal = kWatchCount * kStride;
+        auto* p = static_cast<uint8_t*>(
+            ::mmap(nullptr, kTotal, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        CHECK(p != MAP_FAILED);
+        if (p == MAP_FAILED)
+        {
+            return;
+        }
+        for (size_t i = 0; i < kWatchCount; ++i)
+        {
+            p[i * kStride] = 1;
+        }
+        // Touch a gap page in stride 3 (excluded while unarmed), stride 9 (armed via watch+unwatch then excluded),
+        // and stride 12 (armed via bridged harvest then excluded).
+        const uint64_t unarmed_gap = addr(p + 3 * kStride + 4 * kPage);
+        const uint64_t armed_gap = addr(p + 9 * kStride + 4 * kPage);
+        const uint64_t harvest_gap = addr(p + 12 * kStride + 4 * kPage);
+        p[3 * kStride + 4 * kPage] = 1;
+        p[9 * kStride + 4 * kPage] = 1;
+        p[12 * kStride + 4 * kPage] = 1;
+
+        tracker().registerRegion(addr(p), kTotal);
+
+        // 1. Exclude unarmed pre-registered region before creating watches.
+        tracker().excludeBridgedRange(unarmed_gap, 4 * kPage);
+        // Repeat call on same region must be a clean no-op.
+        tracker().excludeBridgedRange(unarmed_gap, 4 * kPage);
+
+        std::vector<std::vector<WriteRange>> batch;
+        batch.reserve(kWatchCount);
+        for (size_t i = 0; i < kWatchCount; ++i)
+        {
+            batch.push_back({{addr(p + i * kStride), kPage}});
+        }
+        std::vector<WriteTracker::WatchId> watches(kWatchCount, 0);
+        tracker().watchBatch(batch, watches);
+        for (size_t i = 0; i < kWatchCount; ++i)
+        {
+            CHECK(watches[i] != 0);
+        }
+
+        // First harvest: adjacent watches must NOT bridge across unarmed_gap (2 spans), while harvest_gap inside
+        // span 2 is seen dirty once and gets write-protected by harvest().
+        std::vector<WriteTracker::WatchId> pending;
+        WriteTracker::HarvestStats stats{};
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(tracker().coalescedSpanCount() == 2);
+        CHECK(stats.spans_scanned == 2);
+        CHECK(stats.span_fallbacks == 0);
+        CHECK(pending.empty());
+
+        // Writing to the excluded unarmed gap causes zero unwatched runs and does not disturb neighbor watches.
+        p[3 * kStride + 4 * kPage] = 42;
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(stats.spans_scanned == 2);
+        CHECK(stats.unwatched_runs == 0);
+        CHECK(pending.empty());
+
+        // 2. Arm armed_gap via watch() + unwatch() (WP remains set), verify WP is active, then excludeBridgedRange()
+        //    and verify WP is cleared and span splits into 3.
+        const WriteRange armed_r{armed_gap, 4 * kPage};
+        const WriteTracker::WatchId w_tmp = tracker().watch(std::span(&armed_r, 1));
+        CHECK(w_tmp != 0);
+        tracker().unwatch(w_tmp);
+
+        std::vector<WriteRange> runs;
+        CHECK(write_tracker_os::collect(armed_gap, 4 * kPage, WriteTracking::uffd_wp, false, runs));
+        CHECK(runs.empty()); // WP is set -> PAGE_IS_WRITTEN is false
+
+        tracker().excludeBridgedRange(armed_gap, 4 * kPage);
+
+        runs.clear();
+        CHECK(write_tracker_os::collect(armed_gap, 4 * kPage, WriteTracking::uffd_wp, false, runs));
+        CHECK(runs.size() == 1 && runs[0].addr == armed_gap && runs[0].size == 4 * kPage); // WP cleared
+
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(tracker().coalescedSpanCount() == 3);
+        CHECK(stats.spans_scanned == 3);
+        CHECK(stats.unwatched_runs == 0);
+
+        // 3. harvest_gap was armed by bridged harvest() above; verify WP is active, then excludeBridgedRange()
+        //    must clear WP and split into 4 spans.
+        runs.clear();
+        CHECK(write_tracker_os::collect(harvest_gap, kPage, WriteTracking::uffd_wp, false, runs));
+        CHECK(runs.empty()); // WP is set from bridged harvest()
+
+        tracker().excludeBridgedRange(harvest_gap, kPage);
+
+        runs.clear();
+        CHECK(write_tracker_os::collect(harvest_gap, kPage, WriteTracking::uffd_wp, false, runs));
+        CHECK(runs.size() == 1 && runs[0].addr == harvest_gap && runs[0].size == kPage); // WP cleared
+
+        pending.clear();
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(tracker().coalescedSpanCount() == 4);
+        CHECK(stats.spans_scanned == 4);
+        CHECK(stats.unwatched_runs == 0);
+
+        for (const WriteTracker::WatchId wid : watches)
+        {
+            tracker().unwatch(wid);
+        }
+        tracker().unregisterRegion(addr(p), kTotal);
+        ::munmap(p, kTotal);
+#endif
+    }
 } // namespace
 
 int main()
@@ -759,6 +1009,10 @@ int main()
         uint8_t page[kPage]{};
         const WriteRange r{addr(page), sizeof(page)};
         CHECK(tracker().watch(std::span(&r, 1)) == 0);
+        std::vector<std::vector<WriteRange>> batch{{{addr(page), sizeof(page)}}};
+        std::vector<WriteTracker::WatchId> ids(1, 42);
+        tracker().watchBatch(batch, ids);
+        CHECK(ids[0] == 0);
     }
     else
     {
@@ -772,6 +1026,8 @@ int main()
         testGapBridgedCoalescingAndHotGapExclusion();
         testUnmappedBridgedGapNoFallbackStorm();
         testMarkWrittenSpatialBucketsAndLargeRanges();
+        testWatchBatch();
+        testExcludeBridgedRange();
         CHECK(tracker().watchCount() == 0);
     }
     if (g_failures != 0)

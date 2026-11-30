@@ -25,6 +25,8 @@ namespace ame::shader
             oracle_out_lo,
             oracle_out_hi,
             root_table_ptr, // descriptor table / heap address from user data (user_dword)
+            spill_ptr_lo,   // 64-bit compute parameter-spill table VA (s[0:1]) low / high dword (+ offset_bytes)
+            spill_ptr_hi,
             buffer_desc,
             image_desc,
             desc_tail,
@@ -547,6 +549,10 @@ namespace ame::shader
                         {
                             needed |= range(t.s, inst.sbase, inst.info().has(gfx10::op_flag::smem_buffer) ? 4u : 2u);
                         }
+                        else if (inst.enc == gfx10::Encoding::mubuf || inst.enc == gfx10::Encoding::mtbuf)
+                        {
+                            needed |= range(t.s, inst.srsrc, 4u);
+                        }
                         else if (inst.enc == gfx10::Encoding::mimg)
                         {
                             needed |= range(t.s, inst.srsrc, 4u);
@@ -662,6 +668,181 @@ namespace ame::shader
                 if ((needed >> bit) & 1u) out.push_back(off);
             }
             return out;
+        }
+
+        // Initial user-data SGPR dwords [0, inline_user_dwords) whose runtime value reaches any raw_address or
+        // loads_descriptor_words instruction (such as the compute parameter-spill pointer in s[0:1], table pointers
+        // whose descriptor words are loaded as data, or root descriptor VAs used in raw pointer arithmetic).
+        uint32_t userDataUsedByRawAddresses(std::span<const gfx10::Instruction> insts,
+                                            const std::vector<CfgBlock>& blocks, const ResourcePlan& plan,
+                                            uint8_t user_sgpr_base, uint32_t inline_user_dwords)
+        {
+            using Kind = gfx10::Operand::Kind;
+            using OpId = gfx10::OpId;
+            if (blocks.empty() || inline_user_dwords == 0u ||
+                std::none_of(plan.inst_map.begin(), plan.inst_map.end(), [](const auto& e) {
+                    return e.second.raw_address || e.second.loads_descriptor_words;
+                }))
+            {
+                return 0u;
+            }
+
+            struct Taint
+            {
+                std::array<uint32_t, kMaxSgprs> s{};
+                std::array<uint32_t, 256> v{};
+                bool operator==(const Taint&) const = default;
+            };
+
+            uint32_t needed = 0u;
+            auto read = [](const Taint& t, const gfx10::Operand& o) -> uint32_t {
+                uint32_t m = 0u;
+                for (uint32_t k = 0; k < std::max<uint8_t>(1u, o.dwords); ++k)
+                {
+                    if (o.type == Kind::sgpr && o.reg + k < kMaxSgprs) m |= t.s[o.reg + k];
+                    if (o.type == Kind::vgpr && o.reg + k < 256u) m |= t.v[o.reg + k];
+                }
+                return m;
+            };
+            auto range = [](const auto& regs, uint32_t first, uint32_t count) -> uint32_t {
+                uint32_t m = 0u;
+                for (uint32_t k = 0; k < count && first + k < regs.size(); ++k) m |= regs[first + k];
+                return m;
+            };
+
+            auto transfer = [&](const gfx10::Instruction& inst, Taint& t, bool record) {
+                if (record)
+                {
+                    const auto* info = plan.findInst(inst.offset_bytes);
+                    if (info != nullptr && (info->raw_address || info->loads_descriptor_words))
+                    {
+                        if (inst.enc == gfx10::Encoding::smem)
+                        {
+                            const uint32_t base_dw = inst.info().has(gfx10::op_flag::smem_buffer) ? 4u : 2u;
+                            needed |= range(t.s, inst.sbase, base_dw);
+                            if (inst.src_count >= 2u && inst.src[1].type == Kind::sgpr && inst.src[1].reg < kMaxSgprs)
+                            {
+                                needed |= t.s[inst.src[1].reg];
+                            }
+                        }
+                        else if (inst.enc == gfx10::Encoding::mubuf || inst.enc == gfx10::Encoding::mtbuf)
+                        {
+                            needed |= range(t.s, inst.srsrc, 4u);
+                            if (inst.src_count >= 3u && inst.src[2].type == Kind::sgpr && inst.src[2].reg < kMaxSgprs)
+                            {
+                                needed |= t.s[inst.src[2].reg];
+                            }
+                        }
+                        else if (inst.enc == gfx10::Encoding::mimg)
+                        {
+                            needed |= range(t.s, inst.srsrc, 4u);
+                        }
+                        else if (inst.enc == gfx10::Encoding::global)
+                        {
+                            if (inst.saddr < kMaxSgprs)
+                            {
+                                needed |= range(t.s, inst.saddr, 2u) | range(t.v, inst.vaddr, 1u);
+                            }
+                            else
+                            {
+                                needed |= range(t.v, inst.vaddr, 2u);
+                            }
+                        }
+                    }
+                }
+
+                uint32_t m = 0u;
+                const bool alu = isAluEncoding(inst.enc);
+                if (alu)
+                {
+                    for (uint8_t i = 0; i < inst.src_count && i < inst.src.size(); ++i)
+                    {
+                        m |= read(t, inst.src[i]);
+                    }
+                }
+                SgprSet written{};
+                forEachSgprWrite(inst, written);
+                for (size_t r = 0; r < kMaxSgprs; ++r)
+                {
+                    if (written.test(r)) t.s[r] = 0u;
+                }
+                if (inst.dst.type == Kind::vgpr)
+                {
+                    for (uint32_t k = 0; k < std::max<uint8_t>(1u, inst.dst.dwords) && inst.dst.reg + k < 256u; ++k)
+                    {
+                        t.v[inst.dst.reg + k] = alu ? m : 0u;
+                    }
+                }
+                else if (inst.id == OpId::v_swap_b32 || inst.id == OpId::v_movreld_b32 ||
+                         inst.id == OpId::v_movrels_b32 || inst.id == OpId::v_movrelsd_b32)
+                {
+                    t.v.fill(0u);
+                }
+                if (alu && inst.dst.type == Kind::sgpr)
+                {
+                    for (uint32_t k = 0; k < std::max<uint8_t>(1u, inst.dst.dwords) && inst.dst.reg + k < kMaxSgprs; ++k)
+                    {
+                        t.s[inst.dst.reg + k] = m;
+                    }
+                }
+            };
+
+            std::map<size_t, uint32_t> block_at;
+            for (size_t bi = 0; bi < blocks.size(); ++bi)
+            {
+                block_at.emplace(insts[blocks[bi].start_idx].offset_bytes, static_cast<uint32_t>(bi));
+            }
+            std::vector<Taint> in(blocks.size());
+            std::vector<bool> reached(blocks.size(), false);
+            const uint32_t limit = std::min<uint32_t>(inline_user_dwords, 32u);
+            for (uint32_t d = 0; d < limit && user_sgpr_base + d < kMaxSgprs; ++d)
+            {
+                in[0].s[user_sgpr_base + d] = uint32_t{1} << d;
+            }
+            reached[0] = true;
+            std::vector<uint32_t> work{0u};
+            while (!work.empty())
+            {
+                const uint32_t bi = work.back();
+                work.pop_back();
+                Taint cur = in[bi];
+                std::vector<uint32_t> succs = blocks[bi].succs;
+                for (size_t i = blocks[bi].start_idx; i < blocks[bi].end_idx; ++i)
+                {
+                    transfer(insts[i], cur, false);
+                    if (insts[i].far_jump_target)
+                    {
+                        if (const auto it = block_at.find(*insts[i].far_jump_target); it != block_at.end())
+                        {
+                            succs.push_back(it->second);
+                        }
+                    }
+                }
+                for (const uint32_t succ : succs)
+                {
+                    Taint merged = cur;
+                    if (reached[succ])
+                    {
+                        for (size_t r = 0; r < kMaxSgprs; ++r) merged.s[r] |= in[succ].s[r];
+                        for (size_t r = 0; r < 256u; ++r) merged.v[r] |= in[succ].v[r];
+                    }
+                    if (!reached[succ] || !(merged == in[succ]))
+                    {
+                        reached[succ] = true;
+                        in[succ] = merged;
+                        work.push_back(succ);
+                    }
+                }
+            }
+            for (size_t bi = 0; bi < blocks.size(); ++bi)
+            {
+                Taint cur = in[bi];
+                for (size_t i = blocks[bi].start_idx; reached[bi] && i < blocks[bi].end_idx; ++i)
+                {
+                    transfer(insts[i], cur, true);
+                }
+            }
+            return needed;
         }
 
         SgprValue mergeValue(const SgprValue& a, const SgprValue& b) noexcept
@@ -1260,6 +1441,13 @@ namespace ame::shader
         SgprState entry_weak{};
         bool has_root_descriptors = false;
         SgprSet root_constant_sgprs{};
+        // Compute has 16 inline user-data registers (COMPUTE_USER_DATA_0..15); dwords >= 16 live in the parameter
+        // spill table pointed to by s[0:1] (CommitParameterSpill). Graphics stages have 32 inline user-data dwords.
+        const uint32_t inline_user_dwords = compute_pgm_rsrc2 != 0u ? 16u : 32u;
+        const uint32_t user_dwords = compute_pgm_rsrc2 != 0u ? ((compute_pgm_rsrc2 >> 1) & 0x1Fu) : 32u;
+        bool has_spill = false;
+        std::map<uint32_t, SgprValue> spilled_user_data;
+
         if (plan.oracle_abi)
         {
             ResourceBinding in_b{};
@@ -1284,6 +1472,10 @@ namespace ame::shader
         else
         {
             auto seed = [&](uint32_t dword, SgprKind kind) {
+                if (dword >= inline_user_dwords)
+                {
+                    return;
+                }
                 const uint32_t sgpr = user_sgpr_base + dword;
                 SgprState& st = isWeak(kind) ? entry_weak : entry_state;
                 if (sgpr < kMaxSgprs && entry_state[sgpr].kind == SgprKind::unknown &&
@@ -1295,6 +1487,31 @@ namespace ame::shader
                     st[sgpr] = v;
                 }
             };
+            auto seed_spilled = [&](uint32_t dword, SgprKind kind, uint8_t root_dword) {
+                if (dword < inline_user_dwords)
+                {
+                    return;
+                }
+                SgprValue v{};
+                v.kind = kind;
+                v.user_dword = root_dword;
+                spilled_user_data.try_emplace(dword, v);
+            };
+
+            for (const auto& rl : root_layout)
+            {
+                if (rl.user_sgprs != 0u &&
+                    static_cast<uint32_t>(rl.first_user_data_dword) + rl.user_sgprs > inline_user_dwords)
+                {
+                    has_spill = true;
+                }
+            }
+            if (has_spill)
+            {
+                seed(0u, SgprKind::spill_ptr_lo);
+                seed(1u, SgprKind::spill_ptr_hi);
+            }
+
             for (const auto& rl : root_layout)
             {
                 switch (rl.root_type)
@@ -1302,17 +1519,38 @@ namespace ame::shader
                 case root_entry::table:
                 case root_entry::resource_heap:
                 case root_entry::sampler_heap:
-                    seed(rl.first_user_data_dword, SgprKind::root_table_ptr);
+                    if (rl.first_user_data_dword < inline_user_dwords)
+                    {
+                        seed(rl.first_user_data_dword, SgprKind::root_table_ptr);
+                    }
+                    else
+                    {
+                        seed_spilled(rl.first_user_data_dword, SgprKind::root_table_ptr, rl.first_user_data_dword);
+                    }
                     break;
                 case root_entry::descriptor:
-                    seed(rl.first_user_data_dword, SgprKind::root_va_lo);
-                    seed(rl.first_user_data_dword + 1u, SgprKind::root_va_hi);
+                    if (static_cast<uint32_t>(rl.first_user_data_dword) + 1u < inline_user_dwords)
+                    {
+                        seed(rl.first_user_data_dword, SgprKind::root_va_lo);
+                        seed(rl.first_user_data_dword + 1u, SgprKind::root_va_hi);
+                    }
+                    else
+                    {
+                        seed_spilled(rl.first_user_data_dword, SgprKind::root_va_lo, rl.first_user_data_dword);
+                        seed_spilled(static_cast<uint32_t>(rl.first_user_data_dword) + 1u, SgprKind::root_va_hi,
+                                     rl.first_user_data_dword);
+                    }
                     has_root_descriptors = true;
                     break;
                 case root_entry::constants:
                     for (uint32_t k = 0; k < rl.user_sgprs; ++k)
                     {
-                        const uint32_t sgpr = user_sgpr_base + rl.first_user_data_dword + k;
+                        const uint32_t ud = static_cast<uint32_t>(rl.first_user_data_dword) + k;
+                        if (ud >= inline_user_dwords)
+                        {
+                            break;
+                        }
+                        const uint32_t sgpr = user_sgpr_base + ud;
                         if (sgpr < kMaxSgprs)
                         {
                             root_constant_sgprs.set(sgpr);
@@ -1327,12 +1565,19 @@ namespace ame::shader
             {
                 if (ur.root_type == root_entry::table)
                 {
-                    seed(ur.first_user_data_dword, SgprKind::root_table_ptr);
+                    if (ur.first_user_data_dword < inline_user_dwords)
+                    {
+                        seed(ur.first_user_data_dword, SgprKind::root_table_ptr);
+                    }
+                    else
+                    {
+                        seed_spilled(ur.first_user_data_dword, SgprKind::root_table_ptr, ur.first_user_data_dword);
+                    }
                 }
             }
             // The rest of the user data (driver-internal tables, constants): classified for fallback reporting only.
-            const uint32_t user_dwords = compute_pgm_rsrc2 != 0u ? ((compute_pgm_rsrc2 >> 1) & 0x1Fu) : 32u;
-            for (uint32_t d = 0; d < user_dwords && user_sgpr_base + d < kMaxSgprs; ++d)
+            const uint32_t inline_dwords = std::min(user_dwords, inline_user_dwords);
+            for (uint32_t d = 0; d < inline_dwords && user_sgpr_base + d < kMaxSgprs; ++d)
             {
                 if (!root_constant_sgprs.test(user_sgpr_base + d))
                 {
@@ -1576,6 +1821,12 @@ namespace ame::shader
                         }
                         if (dw == 4u || dw == 8u)
                         {
+                            if (dynamic && st[base].user_dword >= inline_user_dwords)
+                            {
+                                // A bindless array table pointer from the spill table has no inline push-constant
+                                // dword; let the raw-address path below load the descriptor from guest memory.
+                                goto smem_data_load;
+                            }
                             uint32_t array_stride = 0u;
                             if (dynamic)
                             {
@@ -1627,6 +1878,59 @@ namespace ame::shader
                     }
 
                     // Scalar data load (s_load_* from data pointer OR s_buffer_load_* from V#).
+                    smem_data_load:
+                    if (!is_buf_load && base < kMaxSgprs && st[base].kind == SgprKind::spill_ptr_lo &&
+                        !spilled_user_data.empty())
+                    {
+                        uint32_t byte_off = st[base].offset_bytes;
+                        bool dynamic = false;
+                        if (inst.simm >= 0)
+                        {
+                            byte_off += static_cast<uint32_t>(inst.simm);
+                        }
+                        else
+                        {
+                            dynamic = true;
+                        }
+                        if (inst.src_count >= 2 && inst.src[1].type != gfx10::Operand::Kind::null_reg)
+                        {
+                            if (const auto so = evalConstOperand(inst.src[1], st))
+                            {
+                                byte_off += *so;
+                            }
+                            else
+                            {
+                                dynamic = true;
+                            }
+                        }
+
+                        // Always load the spill table bytes at runtime via the address table (for root constants and
+                        // any raw VA arithmetic), while also seeding known spilled root entries into destination SGPRs.
+                        for (uint8_t k = 0; k < dw; ++k)
+                        {
+                            SgprValue loaded{};
+                            loaded.kind = weak_run ? SgprKind::loaded_value : SgprKind::unknown;
+                            if (!dynamic && (byte_off & 3u) == 0u)
+                            {
+                                const uint32_t ud = inline_user_dwords + (byte_off / 4u) + k;
+                                if (const auto it = spilled_user_data.find(ud);
+                                    it != spilled_user_data.end() && (!isWeak(it->second.kind) || weak_run))
+                                {
+                                    loaded = it->second;
+                                }
+                            }
+                            writeSgpr(st, static_cast<uint32_t>(sdata) + k, loaded);
+                        }
+                        if (record)
+                        {
+                            InstResourceInfo info{};
+                            info.resolved = false;
+                            info.raw_address = true;
+                            plan.inst_map[inst.offset_bytes] = info;
+                        }
+                        return;
+                    }
+
                     uint32_t resolved_binding = 0u;
                     ResourceKind resolved_kind = ResourceKind::ssbo_ro;
                     uint32_t resolved_stride = 0u;
@@ -1743,6 +2047,28 @@ namespace ame::shader
                     }
                 }
 
+                // MUBUF typed access takes its format from V# word3; without a compile-time V# the view format
+                // is runtime state, so bind a texel buffer and let Vulkan do the conversion.
+                const bool mubuf_typed =
+                    inst.enc == gfx10::Encoding::mubuf && op_info.has(gfx10::op_flag::buffer_format);
+                const bool mubuf_via_table = !found && !plan.oracle_abi && inst.enc == gfx10::Encoding::mubuf &&
+                                             !mubuf_typed && sr + 3u < kMaxSgprs && !holdsDescriptorValue(st[sr]);
+                if (mubuf_via_table)
+                {
+                    // Untyped MUBUF through a runtime-constructed V# (e.g. BVH geometry/node buffers loaded from
+                    // memory or root VAs with dynamic offsets): translate the V# base + offset via the address table.
+                    if (record)
+                    {
+                        InstResourceInfo info{};
+                        info.kind = rk;
+                        info.stride_bytes = stride;
+                        info.resolved = false;
+                        info.raw_address = true;
+                        plan.inst_map[inst.offset_bytes] = info;
+                    }
+                    return;
+                }
+
                 if (!found)
                 {
                     if (plan.oracle_abi)
@@ -1756,10 +2082,6 @@ namespace ame::shader
                     }
                 }
 
-                // MUBUF typed access takes its format from V# word3; without a compile-time V# the view format
-                // is runtime state, so bind a texel buffer and let Vulkan do the conversion.
-                const bool mubuf_typed =
-                    inst.enc == gfx10::Encoding::mubuf && op_info.has(gfx10::op_flag::buffer_format);
                 std::optional<uint32_t> word3{};
                 if (mubuf_typed && sr + 3u < kMaxSgprs && st[sr + 3u].kind == SgprKind::const_u32)
                 {
@@ -2093,7 +2415,9 @@ namespace ame::shader
                     }
                     else if (s0_sgpr && c1 &&
                              (st[s0.reg].kind == SgprKind::oracle_in_hi ||
-                              st[s0.reg].kind == SgprKind::oracle_out_hi || st[s0.reg].kind == SgprKind::root_va_hi))
+                              st[s0.reg].kind == SgprKind::oracle_out_hi ||
+                              st[s0.reg].kind == SgprKind::root_va_hi ||
+                              (inst.id == OpId::s_and_b32 && st[s0.reg].kind == SgprKind::spill_ptr_hi)))
                     {
                         SgprValue v = st[s0.reg];
                         if (inst.id == OpId::s_or_b32)
@@ -2105,7 +2429,9 @@ namespace ame::shader
                     }
                     else if (s1_sgpr && c0 &&
                              (st[s1.reg].kind == SgprKind::oracle_in_hi ||
-                              st[s1.reg].kind == SgprKind::oracle_out_hi || st[s1.reg].kind == SgprKind::root_va_hi))
+                              st[s1.reg].kind == SgprKind::oracle_out_hi ||
+                              st[s1.reg].kind == SgprKind::root_va_hi ||
+                              (inst.id == OpId::s_and_b32 && st[s1.reg].kind == SgprKind::spill_ptr_hi)))
                     {
                         SgprValue v = st[s1.reg];
                         if (inst.id == OpId::s_or_b32)
@@ -2159,11 +2485,18 @@ namespace ame::shader
                     {
                         table_plus(st[s1.reg], s0, c0);
                     }
-                    else if ((s0_sgpr && st[s0.reg].kind == SgprKind::root_va_lo && c1) ||
-                             (s1_sgpr && st[s1.reg].kind == SgprKind::root_va_lo && c0))
+                    else if ((s0_sgpr && (st[s0.reg].kind == SgprKind::root_va_lo ||
+                                          st[s0.reg].kind == SgprKind::spill_ptr_lo) &&
+                              c1) ||
+                             (s1_sgpr && (st[s1.reg].kind == SgprKind::root_va_lo ||
+                                          st[s1.reg].kind == SgprKind::spill_ptr_lo) &&
+                              c0))
                     {
-                        // Constant offset from a root VA (the carry goes to the high dword with s_addc_u32).
-                        const bool va_first = s0_sgpr && st[s0.reg].kind == SgprKind::root_va_lo && c1;
+                        // Constant offset from a root VA or spill table pointer (carry goes via s_addc_u32).
+                        const bool va_first = s0_sgpr &&
+                                              (st[s0.reg].kind == SgprKind::root_va_lo ||
+                                               st[s0.reg].kind == SgprKind::spill_ptr_lo) &&
+                                              c1;
                         SgprValue v = va_first ? st[s0.reg] : st[s1.reg];
                         v.offset_bytes += va_first ? *c1 : *c0;
                         writeSgpr(st, d, v);
@@ -2181,7 +2514,9 @@ namespace ame::shader
                     }
                 }
                 else if (inst.id == OpId::s_addc_u32 && inst.src_count >= 2 && isSgprOperand(inst.src[0]) &&
-                         st[inst.src[0].reg].kind == SgprKind::root_va_hi && evalConstOperand(inst.src[1], st) == 0u)
+                         (st[inst.src[0].reg].kind == SgprKind::root_va_hi ||
+                          st[inst.src[0].reg].kind == SgprKind::spill_ptr_hi) &&
+                         evalConstOperand(inst.src[1], st) == 0u)
                 {
                     writeSgpr(st, d, st[inst.src[0].reg]);
                 }
@@ -2491,6 +2826,30 @@ namespace ame::shader
             {
                 it->second.raw_address = false;
                 it->second.code_address = true;
+            }
+        }
+        if (!plan.oracle_abi)
+        {
+            const uint32_t raw_user_mask = userDataUsedByRawAddresses(
+                insts, blocks, plan, user_sgpr_base, std::min(user_dwords, inline_user_dwords));
+            if (raw_user_mask != 0u)
+            {
+                for (uint32_t d = 0; d < inline_user_dwords && user_sgpr_base + d < kMaxSgprs; ++d)
+                {
+                    if (((raw_user_mask >> d) & 1u) == 0u)
+                    {
+                        continue;
+                    }
+                    const uint8_t sgpr = static_cast<uint8_t>(user_sgpr_base + d);
+                    const bool exists = std::any_of(plan.user_data.begin(), plan.user_data.end(),
+                                                    [sgpr](const UserDataRead& u) { return u.sgpr == sgpr; });
+                    if (!exists)
+                    {
+                        plan.user_data.push_back({sgpr, static_cast<uint8_t>(d)});
+                    }
+                }
+                std::sort(plan.user_data.begin(), plan.user_data.end(),
+                          [](const UserDataRead& a, const UserDataRead& b) { return a.sgpr < b.sgpr; });
             }
         }
         // An idxen access scales the index by the V# stride. For a V# read from a table or heap the stride is the

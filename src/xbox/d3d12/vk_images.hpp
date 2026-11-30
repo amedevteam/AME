@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -179,6 +180,9 @@ namespace ame::xbox::d3d12
         void setAliasSource(AliasSource source) { alias_source_ = std::move(source); }
         // xmem remapped [va, va + size): images there watch pages that no longer back them. Any thread, no lock.
         void mappingChanged(uint64_t va, uint64_t size);
+        // RADV imported [va, va + size) via amdgpu userptr: detach any uffd_wp watches overlapping that range so
+        // hmm_range_fault does not ping-pong with write-protection. Any thread, no lock.
+        void onHostPointerImported(uint64_t va, uint64_t size);
         // Since the last call: uploads after CPU writes, guest bytes hashed for fingerprints, write watch checks.
         struct WriteStats
         {
@@ -236,6 +240,14 @@ namespace ame::xbox::d3d12
             uint8_t* mapped{nullptr};
         };
 
+        struct PendingWatch
+        {
+            VkGuestImage* img{nullptr};
+            bool partial{false};
+            std::vector<platform::WriteRange> watch_ranges{};
+            std::vector<platform::WriteRange> partial_ranges{};
+        };
+
         struct ExtImageFmtKey
         {
             VkFormat format{VK_FORMAT_UNDEFINED};
@@ -281,19 +293,23 @@ namespace ame::xbox::d3d12
         void reapLocked();
         void trimDeviceLocalStaging();
         // Marks a loaded, CPU-written image for upload when its guest memory changed since (once per frame).
-        void checkGuestWrites(VkGuestImage& img) noexcept;
+        void checkGuestWrites(VkGuestImage& img, bool apply_changes = true) noexcept;
         // Watches the pages of an uploaded range, or fingerprints it when they cannot be watched (`watchable` false:
-        // the GPU's own use of the import would read as writes).
-        void trackGuestWrites(VkGuestImage& img, bool watchable);
+        // the GPU's own use of the import would read as writes). When `pending_watches` is non-null, defers new
+        // tracker.watch() registrations into `pending_watches` for batched flushing via WriteTracker::watchBatch().
+        void trackGuestWrites(VkGuestImage& img, bool watchable,
+                              std::vector<PendingWatch>* pending_watches = nullptr);
         // Watches mapped sub-ranges of a partially-mapped virtual texture without fingerprinting unmapped pages.
         void trackPartialGuestWrites(VkGuestImage& img, std::span<const platform::WriteRange> mapped_ranges,
-                                     bool watchable);
+                                     bool watchable, std::vector<PendingWatch>* pending_watches = nullptr);
         void applyMappingChangesLocked();
         bool detileReady();
         std::optional<StagingBuffer> acquireStaging(VkDeviceSize size);
         void releaseStaging(const StagingBuffer& s);
         void destroyStaging(const StagingBuffer& s) noexcept;
-        std::optional<CpuStagingBuffer> acquireCpuStaging(VkDeviceSize size, bool wait_if_busy);
+        std::optional<CpuStagingBuffer> acquireCpuStaging(VkDeviceSize size, std::chrono::milliseconds max_wait,
+                                                          double* wait_ms_out = nullptr,
+                                                          double* alloc_ms_out = nullptr);
         void releaseCpuStaging(const CpuStagingBuffer& s);
         void destroyCpuStaging(const CpuStagingBuffer& s) noexcept;
 
@@ -309,6 +325,10 @@ namespace ame::xbox::d3d12
         };
         std::vector<Retired> retired_{};
         std::vector<std::unique_ptr<VkImageSlab>> slabs_{};
+        VkDeviceSize slab_max_image_bytes_{4ull << 20};
+        VkDeviceSize slab_min_bytes_{4ull << 20};
+        VkDeviceSize slab_mid_bytes_{8ull << 20};
+        VkDeviceSize slab_max_bytes_{16ull << 20};
         uint32_t device_local_type_mask_{0};
         std::unordered_map<VkFormat, std::vector<VkDrmFormatModifierPropertiesEXT>> drm_mod_cache_{};
         std::unordered_map<ExtImageFmtKey, std::optional<VkImageFormatProperties>, ExtImageFmtKeyHash>
@@ -333,6 +353,8 @@ namespace ame::xbox::d3d12
         std::vector<CpuStagingBuffer> cpu_staging_free_{};
         VkDeviceSize cpu_staging_free_bytes_{0};
         VkDeviceSize cpu_staging_in_flight_{0};
+        VkDeviceSize cpu_staging_pool_cap_{256ull << 20};
+        VkDeviceSize cpu_staging_in_flight_cap_{512ull << 20};
         std::atomic<uint64_t> detiled_levels_{0};
         std::atomic<uint64_t> undetiled_levels_{0};
         std::atomic<uint64_t> zero_copy_images_{0};
@@ -360,6 +382,7 @@ namespace ame::xbox::d3d12
         std::deque<RetiredImageRange> retired_image_ranges_{};
         std::mutex changes_mutex_{};
         std::vector<platform::WriteRange> mapping_changes_{};
+        std::vector<platform::WriteRange> host_pointer_imports_{};
         std::atomic<bool> mapping_changes_pending_{false};
         std::unordered_map<platform::WriteTracker::WatchId, VkGuestImage*> by_watch_{};
         std::unordered_set<VkGuestImage*> dirty_images_{};

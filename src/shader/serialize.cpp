@@ -41,7 +41,7 @@ namespace ame::shader
         static_assert(fieldCount<RenderTargetOutput>() == 3, "update io(render_target_output)");
         static_assert(fieldCount<GraphicsInterface>() == 25, "update io(graphics_interface)");
         static_assert(fieldCount<CompiledGraphicsStage>() == 7, "update io(compiled_graphics_stage)");
-        static_assert(fieldCount<CompiledSpirv>() == 11, "update io(compiled_spirv)");
+        static_assert(fieldCount<CompiledSpirv>() == 13, "update io(compiled_spirv)");
 
         struct Writer
         {
@@ -247,7 +247,8 @@ namespace ame::shader
         void io(A& a, CompiledSpirv& s)
         {
             fields(a, s.words, s.dispatch_blocks, s.cfg, s.cfg_fallback, s.address_table_binding,
-                   s.typed_buffer_table_binding, s.subgroup_size, s.local_size, s.dual_bank, s.half_wave);
+                   s.typed_buffer_table_binding, s.subgroup_size, s.local_size, s.dual_bank, s.half_wave,
+                   s.thread_blockers, s.per_thread);
         }
 
         template <class A>

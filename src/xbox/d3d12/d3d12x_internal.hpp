@@ -22,10 +22,12 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -298,7 +300,89 @@ namespace ame::xbox::d3d12
     void guestFree(void* p, uint64_t size, bool low_4gb = false, uint32_t object_type = 4,
                    uint32_t memory_type = 1) noexcept;
 
-    struct TranslatedStage; // GraphicsPipeline.cpp
+    struct Md5DigestHash
+    {
+        size_t operator()(const Md5Digest& d) const noexcept
+        {
+            uint64_t lo = 0;
+            uint64_t hi = 0;
+            std::memcpy(&lo, d.data(), sizeof(lo));
+            std::memcpy(&hi, d.data() + sizeof(lo), sizeof(hi));
+            return static_cast<size_t>(lo ^ (hi * 0x9e3779b97f4a7c15ull));
+        }
+    };
+
+    // Concurrent single-flight cache: fast shared-lock reads on hits, and at most one thread runs `create()` per
+    // missing key while other threads requesting the same key wait without holding any lock during creation.
+    template <class Key, class Value, class Hash = std::hash<Key>>
+    class SingleFlightCache
+    {
+      public:
+        template <class Create>
+        Value getOrCreate(const Key& key, Create&& create)
+        {
+            {
+                std::shared_lock lock(mutex_);
+                if (auto it = entries_.find(key); it != entries_.end())
+                {
+                    return it->second;
+                }
+            }
+
+            {
+                std::unique_lock lock(mutex_);
+                for (;;)
+                {
+                    if (auto it = entries_.find(key); it != entries_.end())
+                    {
+                        return it->second;
+                    }
+                    if (in_flight_.insert(key).second)
+                    {
+                        break;
+                    }
+                    cv_.wait(lock);
+                }
+            }
+
+            struct InFlightGuard
+            {
+                SingleFlightCache& self;
+                const Key& key;
+                bool committed{false};
+                ~InFlightGuard()
+                {
+                    if (!committed)
+                    {
+                        std::unique_lock lock(self.mutex_);
+                        self.in_flight_.erase(key);
+                        lock.unlock();
+                        self.cv_.notify_all();
+                    }
+                }
+            } guard{*this, key};
+
+            Value value = create();
+
+            std::unique_lock lock(mutex_);
+            auto [it, inserted] = entries_.emplace(key, std::move(value));
+            in_flight_.erase(key);
+            guard.committed = true;
+            Value result = it->second;
+            lock.unlock();
+            cv_.notify_all();
+            return result;
+        }
+
+      private:
+        std::shared_mutex mutex_{};
+        std::condition_variable_any cv_{};
+        std::unordered_map<Key, Value, Hash> entries_{};
+        std::unordered_set<Key, Hash> in_flight_{};
+    };
+
+    struct TranslatedStage;   // graphics_pipeline.cpp
+    struct TranslatedCompute; // device.cpp
     struct TextureDescriptor;
     struct GraphicsShader;
     struct ComputeShaderObject;
@@ -337,6 +421,7 @@ namespace ame::xbox::d3d12
             uint8_t* base{nullptr};
             uint64_t size{0};
             uint64_t used{0};
+            bool low_4gb{false};
         };
         std::mutex spill_mutex{};
         std::vector<std::unique_ptr<SpillChunk>> spill_free{};
@@ -389,11 +474,16 @@ namespace ame::xbox::d3d12
         uint64_t bufferSubrangesOverlapping(uint64_t va, uint64_t size,
                                             std::vector<std::pair<uint64_t, uint64_t>>& out);
         uint64_t memoryGeneration() noexcept;
-        // Graphics shader caches (GraphicsPipeline.cpp): translations by bytecode, shader objects by link key.
-        std::mutex shader_mutex{};
-        std::unordered_map<uint64_t, std::shared_ptr<const TranslatedStage>> translations{};
+        // Graphics & compute shader caches: single-flight with shared-lock fast paths so concurrent PSO workers
+        // never duplicate translation or vkCreateShadersEXT for the same bytecode, extracted program, or shader key.
+        SingleFlightCache<uint64_t, std::shared_ptr<const TranslatedStage>> translations{};
+        SingleFlightCache<Md5Digest, std::shared_ptr<const TranslatedStage>, Md5DigestHash> program_translations{};
+        SingleFlightCache<uint64_t, std::shared_ptr<const TranslatedCompute>> compute_translations{};
+        SingleFlightCache<Md5Digest, std::shared_ptr<const TranslatedCompute>, Md5DigestHash>
+            compute_program_translations{};
         TranslationCache translation_store{}; // translation results across runs (graphics and compute)
-        std::unordered_map<uint64_t, std::shared_ptr<GraphicsShader>> shader_objects{};
+        SingleFlightCache<uint64_t, std::shared_ptr<GraphicsShader>> shader_objects{};
+        std::mutex shader_mutex{};
         std::unordered_map<uint64_t, VkDescriptorSetLayout> set_layouts{}; // by binding definitions, never destroyed
         // Pipeline layouts by their set layouts' definitions, never destroyed. NVIDIA keeps 20-100 KB of host heap
         // per pipeline layout (more for larger set layouts), and GTA 6 creates 84K PSOs.
@@ -401,8 +491,13 @@ namespace ame::xbox::d3d12
         // Compute shader objects by SPIR-V and bindings: titles create the same compute PSO many times, and NVIDIA
         // keeps about 0.7 MB of host heap per shader object.
         std::unordered_map<uint64_t, std::weak_ptr<ComputeShaderObject>> compute_shaders{};
+        std::condition_variable compute_shaders_cv{};
+        std::unordered_set<uint64_t> compute_shaders_in_flight{};
         VkDescriptorSetLayout empty_set_layout{VK_NULL_HANDLE};
-        VkDescriptorSetLayout shared_set_layout{VK_NULL_HANDLE}; // graphics stages' common layout, never destroyed
+        std::atomic<VkDescriptorSetLayout> shared_set_layout{VK_NULL_HANDLE}; // graphics stages' common layout
+        VkDescriptorSetLayout bindless_res_set_layout{VK_NULL_HANDLE};        // cached from BindlessHeapSystem
+        VkDescriptorSetLayout bindless_smp_set_layout{VK_NULL_HANDLE};        // cached from BindlessHeapSystem
+        std::atomic<VkPipelineLayout> shared_graphics_pipeline_layout{VK_NULL_HANDLE};
         VkQueryPool timestamps{VK_NULL_HANDLE}; // ring shared by all queues (timestampPool())
         std::atomic<uint32_t> next_timestamp{0};
         // Translation counters, logged with the PresentX rate.
@@ -592,7 +687,10 @@ namespace ame::xbox::d3d12
         ~PipelineStateObj();
     };
 
-    constexpr uint32_t kUserDataDwords = 16; // compute user SGPRs (COMPUTE_USER_DATA_0..15)
+    constexpr uint32_t kUserDataDwords = shader::kComputeUserDataDwords; // compute user SGPRs (COMPUTE_USER_DATA_0..15)
+    constexpr uint32_t kComputePushDwords = shader::kComputePushDwords;  // user data + DispatchX thread limits + pad
+    // RDNA2 COMPUTE_DISPATCH_INITIATOR::USE_THREAD_DIMENSIONS: DispatchX x/y/z are thread counts, not group counts.
+    constexpr uint32_t kDispatchFlagUseThreadDimensions = 0x20u;
 
     struct FenceObj : Object<PlainFields>
     {
@@ -661,7 +759,7 @@ namespace ame::xbox::d3d12
             set_root_constants,
             set_root_va,
             set_descriptor_heaps, // a = CBV/SRV/UAV heap base, b = sampler heap base (0 = not set)
-            dispatch,
+            dispatch,             // xyz = groups (or threads when index & kDispatchFlagUseThreadDimensions), index = flags
             copy_buffer,
             barrier,
             // graphics state (payload in CommandListObj::data unless noted)

@@ -90,7 +90,7 @@ namespace ame::rdna2_oracle
             return result;
         }
 
-        result.wave_layout = compiled->dual_bank ? "dual-bank" : compiled->half_wave ? "half-wave" : "";
+        result.wave_layout = compiled->per_thread ? "per-thread" : compiled->dual_bank ? "dual-bank" : compiled->half_wave ? "half-wave" : "";
 
         // 3. Execute translated SPIR-V via Vulkan compute runner.
         {

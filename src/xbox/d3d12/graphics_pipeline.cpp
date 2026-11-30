@@ -15,16 +15,22 @@
 
 namespace ame::xbox::d3d12
 {
-    // Result of translating one DXBC stage (shared by all PSOs using the bytecode with the same options).
+    // Result of translating one DXBC stage (shared by all PSOs using the same bytecode or extracted program).
     struct TranslatedStage
     {
         shader::NativeProgram program{};
         shader::CompiledGraphicsStage compiled{};
+        uint64_t spirv_hash{0};
+        std::optional<std::vector<uint32_t>> shared_bindings{};
+        bool has_bindless_resources{false};
+        bool has_bindless_samplers{false};
+        bool has_bindless_storage_images{false};
         std::vector<uint8_t> bytecode{}; // kept for AME_SHADER_DUMP only
     };
 
     namespace
     {
+        std::optional<std::vector<uint32_t>> sharedSetBindings(const shader::ResourcePlan& plan);
         // Both stages read a root table through the same address and are normally compiled for the same shape.
         // Some GTA 6 Scaleform programs have a VS built for a smaller table than the PS. Its reads move to the
         // PS entry with the same register, if that entry is not another resource type.
@@ -254,81 +260,91 @@ namespace ame::xbox::d3d12
                                                           const shader::GraphicsCompileOptions& options)
         {
             const auto* bytes = reinterpret_cast<const uint8_t*>(code.bytecode);
-            uint64_t key = fnv1a(bytes, code.length);
+            uint64_t bc_key = fnv1a(bytes, code.length);
             for (shader::HwStage want : stages)
             {
-                key = fnv1a(&want, sizeof(want), key);
+                bc_key = fnv1a(&want, sizeof(want), bc_key);
             }
-            key = fnv1a(&options.render_target_types, sizeof(options.render_target_types), key);
-            key = fnv1a(&options.vertex_id_includes_base, sizeof(options.vertex_id_includes_base), key);
-            key = fnv1a(&options.render_target_alpha_only, sizeof(options.render_target_alpha_only), key);
-            {
-                std::lock_guard lock(dev.shader_mutex);
-                if (auto it = dev.translations.find(key); it != dev.translations.end())
+            bc_key = fnv1a(&options.render_target_types, sizeof(options.render_target_types), bc_key);
+            bc_key = fnv1a(&options.vertex_id_includes_base, sizeof(options.vertex_id_includes_base), bc_key);
+            bc_key = fnv1a(&options.render_target_alpha_only, sizeof(options.render_target_alpha_only), bc_key);
+
+            return dev.translations.getOrCreate(bc_key, [&]() -> std::shared_ptr<const TranslatedStage> {
+                std::string err;
+                const std::span<const uint8_t> bytecode(bytes, code.length);
+                auto container = shader::DxbcContainer::parse(bytecode, &err);
+                auto programs = container ? shader::extractXboxPrograms(*container, &err) : std::nullopt;
+                const shader::NativeProgram* program = nullptr;
+                for (shader::HwStage want : stages)
                 {
-                    return it->second;
-                }
-            }
-            std::shared_ptr<TranslatedStage> out;
-            std::string err;
-            auto container = shader::DxbcContainer::parse(std::span<const uint8_t>(bytes, code.length), &err);
-            auto programs = container ? shader::extractXboxPrograms(*container, &err) : std::nullopt;
-            const shader::NativeProgram* program = nullptr;
-            for (shader::HwStage want : stages)
-            {
-                for (size_t i = 0; programs && i < programs->size(); ++i)
-                {
-                    if (!program && (*programs)[i].stage == want)
+                    for (size_t i = 0; programs && i < programs->size(); ++i)
                     {
-                        program = &(*programs)[i];
+                        if (!program && (*programs)[i].stage == want)
+                        {
+                            program = &(*programs)[i];
+                        }
                     }
                 }
-            }
-            if (!program)
-            {
-                AME_LOG_WARN("d3d12_xs", "graphics PSO: no supported native program in the bytecode (%s)",
-                             err.empty() ? "legacy ES/GS or HS/DS pipeline" : err.c_str());
-            }
-            else
-            {
+                if (!program)
+                {
+                    AME_LOG_WARN("d3d12_xs", "graphics PSO: no supported native program in the bytecode (%s)",
+                                 err.empty() ? "legacy ES/GS or HS/DS pipeline" : err.c_str());
+                    return nullptr;
+                }
+
                 shader::GraphicsCompileOptions stage_options = options;
                 stage_options.features = dev.vk->shaderFeatures();
                 const VkShaderStageFlags vk_stage = vkStageFor(program->stage);
                 stage_options.features.subgroup64 =
                     stage_options.features.subgroup64 && ((dev.vk->subgroupSizeStages() & vk_stage) != 0);
-                const std::span<const uint8_t> bytecode(bytes, code.length);
-                // The program is the first of `stages` the bytecode has, and the options hold the features.
+
+                // Canonical extracted-program key: identical shaders wrapped in distinct DXBC containers share one
+                // in-memory translation and one on-disk `.xlat` entry.
                 static_assert(std::has_unique_object_representations_v<shader::GraphicsCompileOptions>);
                 Md5 h = TranslationCache::keyBase("graphics", stage_options.features);
-                for (shader::HwStage want : stages)
-                {
-                    h.updateValue(want);
-                }
-                const Md5Digest disk_key = h.updateValue(stage_options).update(bytecode).finish();
-                if (auto compiled = dev.translation_store.getOrTranslate<shader::CompiledGraphicsStage>(
-                        disk_key, [&] { return shader::compileGraphicsStage(*program, stage_options, &err); },
-                        program->code.size()))
-                {
-                    out = std::make_shared<TranslatedStage>();
+                h.updateValue(stage_options);
+                TranslationCache::hashProgram(h, *program);
+                const Md5Digest prog_key = h.finish();
+
+                return dev.program_translations.getOrCreate(prog_key, [&]() -> std::shared_ptr<const TranslatedStage> {
+                    noteUniqueTranslation();
+                    std::string compile_err;
+                    const size_t code_bytes = program->code.size() * sizeof(uint32_t);
+                    auto compiled = dev.translation_store.getOrTranslate<shader::CompiledGraphicsStage>(
+                        prog_key, [&] { return shader::compileGraphicsStage(*program, stage_options, &compile_err); },
+                        code_bytes);
+                    if (!compiled)
+                    {
+                        AME_LOG_WARN("d3d12_xs", "graphics PSO: %s translation failed (%016llx): %s",
+                                     shader::hwStageName(program->stage),
+                                     static_cast<unsigned long long>(shader::programCodeHash(program->code)),
+                                     compile_err.c_str());
+                        shaderDumpRecord(*program, bytecode, {},
+                                           compile_err.empty() ? "translation failed" : compile_err);
+                        return nullptr;
+                    }
+
+                    auto out = std::make_shared<TranslatedStage>();
                     out->program = *program;
                     out->compiled = std::move(*compiled);
+                    out->spirv_hash =
+                        fnv1a(out->compiled.spirv.data(), out->compiled.spirv.size() * sizeof(uint32_t));
+                    out->shared_bindings = sharedSetBindings(out->compiled.resources);
+                    out->has_bindless_resources = out->compiled.resources.hasBindlessResources();
+                    out->has_bindless_samplers = out->compiled.resources.hasBindlessSamplers();
+                    out->has_bindless_storage_images =
+                        std::any_of(out->compiled.resources.bindings.begin(), out->compiled.resources.bindings.end(),
+                                    [](const auto& b) {
+                                        return b.is_array && b.kind == shader::ResourceKind::storage_image;
+                                    });
                     if (shaderDumpEnabled())
                     {
                         out->bytecode.assign(bytecode.begin(), bytecode.end());
                         shaderDumpRecord(out->program, bytecode, out->compiled.spirv, {});
                     }
-                }
-                else
-                {
-                    AME_LOG_WARN("d3d12_xs", "graphics PSO: %s translation failed (%016llx): %s",
-                                 shader::hwStageName(program->stage),
-                                 static_cast<unsigned long long>(shader::programCodeHash(program->code)), err.c_str());
-                    shaderDumpRecord(*program, bytecode, {}, err.empty() ? "translation failed" : err);
-                }
-            }
-            std::lock_guard lock(dev.shader_mutex);
-            dev.translations.emplace(key, out);
-            return out;
+                    return out;
+                });
+            });
         }
 
         // Rewrites Set 0 DescriptorSet decorations to `set` (the stage's slot), and maps bindless heap sets (1/2)
@@ -418,8 +434,9 @@ namespace ame::xbox::d3d12
             return true;
         }
 
-        // VS/MS output locations -> the PS input location with the same semantic; outputs the PS does not read move
-        // to locations the PS leaves free.
+        // VS/MS output locations -> the PS input location with the same semantic; outputs the PS does not read keep
+        // their original location when unoccupied, otherwise move to a free location. Identity mappings are omitted
+        // and the result is sorted by `from` so equivalent relinks produce identical shader-object cache keys.
         std::vector<shader::LocationRemap> linkLocations(const shader::GraphicsInterface& producer,
                                                            const shader::GraphicsInterface* consumer)
         {
@@ -456,15 +473,30 @@ namespace ame::xbox::d3d12
                 }
                 if (match)
                 {
-                    remap.push_back({out.location, match->location});
+                    if (out.location != match->location)
+                    {
+                        remap.push_back({out.location, match->location});
+                    }
                 }
                 else
                 {
                     unmatched.push_back(&out);
                 }
             }
-            uint32_t next = 0;
+            std::vector<const shader::InterfaceLocation*> relocate;
             for (const auto* out : unmatched)
+            {
+                if (out->location < 64 && !((used >> out->location) & 1u))
+                {
+                    used |= 1ull << out->location;
+                }
+                else
+                {
+                    relocate.push_back(out);
+                }
+            }
+            uint32_t next = 0;
+            for (const auto* out : relocate)
             {
                 while (next < 64 && (used >> next) & 1u)
                 {
@@ -475,8 +507,13 @@ namespace ame::xbox::d3d12
                     break;
                 }
                 used |= 1ull << next;
-                remap.push_back({out->location, next});
+                if (out->location != next)
+                {
+                    remap.push_back({out->location, next});
+                }
             }
+            std::sort(remap.begin(), remap.end(),
+                      [](const shader::LocationRemap& a, const shader::LocationRemap& b) { return a.from < b.from; });
             return remap;
         }
 
@@ -492,7 +529,7 @@ namespace ame::xbox::d3d12
         {
             std::array<VkDescriptorSetLayout, kGraphicsSets> sets{};
             uint64_t key{0};
-            std::array<std::vector<uint32_t>, kGraphicsStageSets> bindings{};
+            std::array<std::span<const uint32_t>, kGraphicsStageSets> bindings{};
         };
 
         // Per-PSO arrays need one shader object per set-layout pairing, which roughly doubled GTA 6's graphics
@@ -542,12 +579,18 @@ namespace ame::xbox::d3d12
             return out;
         }
 
-        // Requires dev.shader_mutex.
         VkDescriptorSetLayout sharedSetLayout(Device& dev)
         {
-            if (dev.shared_set_layout != VK_NULL_HANDLE)
+            if (VkDescriptorSetLayout layout = dev.shared_set_layout.load(std::memory_order_acquire);
+                layout != VK_NULL_HANDLE)
             {
-                return dev.shared_set_layout;
+                return layout;
+            }
+            std::lock_guard lock(dev.shader_mutex);
+            if (VkDescriptorSetLayout layout = dev.shared_set_layout.load(std::memory_order_relaxed);
+                layout != VK_NULL_HANDLE)
+            {
+                return layout;
             }
             std::vector<VkDescriptorSetLayoutBinding> bindings;
             uint32_t binding = 0;
@@ -568,11 +611,13 @@ namespace ame::xbox::d3d12
             dl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
             dl.bindingCount = static_cast<uint32_t>(bindings.size());
             dl.pBindings = bindings.data();
-            if (vkCreateDescriptorSetLayout(dev.vk->device(), &dl, nullptr, &dev.shared_set_layout) != VK_SUCCESS)
+            VkDescriptorSetLayout created = VK_NULL_HANDLE;
+            if (vkCreateDescriptorSetLayout(dev.vk->device(), &dl, nullptr, &created) != VK_SUCCESS)
             {
-                dev.shared_set_layout = VK_NULL_HANDLE;
+                return VK_NULL_HANDLE;
             }
-            return dev.shared_set_layout;
+            dev.shared_set_layout.store(created, std::memory_order_release);
+            return created;
         }
 
         // Rewrites the Binding decorations on variables belonging to `stage_set` from the plan's numbers to `to`
@@ -669,125 +714,120 @@ namespace ame::xbox::d3d12
                                                             uint32_t set, std::span<const shader::LocationRemap> remap,
                                                             const PsoSetLayouts& layouts)
         {
-            uint64_t key = fnv1a(t.compiled.spirv.data(), t.compiled.spirv.size() * 4);
+            uint64_t key = t.spirv_hash;
             key = fnv1a(remap.data(), remap.size_bytes(), key);
             key = fnv1a(&set, sizeof(set), key);
             key = fnv1a(&next, sizeof(next), key);
             key = fnv1a(&layouts.key, sizeof(layouts.key), key);
-            {
-                std::lock_guard lock(dev.shader_mutex);
-                if (auto it = dev.shader_objects.find(key); it != dev.shader_objects.end())
-                {
-                    return it->second;
-                }
-            }
-            VkBackend& vk = *dev.vk;
-            auto sh = std::make_shared<GraphicsShader>();
-            sh->stage = stage;
-            sh->set = set;
-            sh->program = t.program;
-            sh->plan = t.compiled.resources;
-            sh->iface = t.compiled.interface;
 
-            std::vector<uint32_t> spirv = t.compiled.spirv;
-            std::string err;
-            if (!remap.empty() && !shader::remapLocations(spirv, remap, &err))
-            {
-                AME_LOG_WARN("d3d12_xs", "graphics PSO: location relink failed: %s", err.c_str());
-                return nullptr;
-            }
-            setDescriptorSet(spirv, set);
-            const std::vector<uint32_t>& shared = layouts.bindings[set];
-            if (!shared.empty())
-            {
-                renumberBindings(spirv, sh->plan, shared, set);
-            }
-            if (stage == VK_SHADER_STAGE_FRAGMENT_BIT && vk.helperInvocationWorkaround())
-            {
-                dropHelperInvocationReads(spirv);
-            }
+            return dev.shader_objects.getOrCreate(key, [&]() -> std::shared_ptr<GraphicsShader> {
+                noteUniqueShaderObject();
+                VkBackend& vk = *dev.vk;
+                auto sh = std::make_shared<GraphicsShader>();
+                sh->stage = stage;
+                sh->set = set;
+                sh->program = t.program;
+                sh->plan = t.compiled.resources;
+                sh->iface = t.compiled.interface;
 
-            sh->set_layout = layouts.sets[set];
-            vk.vkGetDescriptorSetLayoutSizeEXT(vk.device(), sh->set_layout, &sh->set_layout_size);
-            for (size_t i = 0; i < sh->plan.bindings.size(); ++i)
-            {
-                const auto& b = sh->plan.bindings[i];
-                if (b.is_array)
+                std::vector<uint32_t> spirv = t.compiled.spirv;
+                std::string err;
+                if (!remap.empty() && !shader::remapLocations(spirv, remap, &err))
                 {
-                    sh->binding_offsets.push_back(0u);
-                    sh->binding_counts.push_back(0u);
-                    continue;
+                    AME_LOG_WARN("d3d12_xs", "graphics PSO: location relink failed: %s", err.c_str());
+                    return nullptr;
                 }
-                VkDeviceSize off = 0;
-                vk.vkGetDescriptorSetLayoutBindingOffsetEXT(vk.device(), sh->set_layout,
-                                                            shared.empty() ? b.binding : shared[i], &off);
-                sh->binding_offsets.push_back(off);
-                sh->binding_counts.push_back(1u);
-                sh->set_extent = std::max<VkDeviceSize>(
-                    sh->set_extent, off + vk.descriptorSizes().of(vkDescriptorType(b.kind)));
-            }
-            if (shared.empty())
-            {
-                sh->set_extent = sh->set_layout_size;
-            }
+                setDescriptorSet(spirv, set);
+                const std::span<const uint32_t> shared = layouts.bindings[set];
+                if (!shared.empty())
+                {
+                    renumberBindings(spirv, sh->plan, shared, set);
+                }
+                if (stage == VK_SHADER_STAGE_FRAGMENT_BIT && vk.helperInvocationWorkaround())
+                {
+                    dropHelperInvocationReads(spirv);
+                }
 
-            const VkPushConstantRange pc{kAllStages, 0, kGraphicsPushBytes};
-            VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg{};
-            sg.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
-            sg.requiredSubgroupSize = sh->iface.subgroup_size;
-            VkShaderCreateInfoEXT si{};
-            si.sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT;
-            // Translated code maps wave lane i to subgroup invocation i.
-            if (vk.supportsSubgroupSize(sh->iface.subgroup_size) && (vk.subgroupSizeStages() & stage))
-            {
-                si.pNext = &sg;
-            }
-            else if (sh->iface.subgroup_size > 32u || !vk.supportsSubgroupSize(sh->iface.subgroup_size))
-            {
-                static std::atomic<bool> logged{false};
-                logOnce(logged, "graphics PSO: wave%u subgroups cannot be pinned for this stage; cross-lane ops may "
-                                 "be wrong",
-                         sh->iface.subgroup_size);
-            }
-            else
-            {
-                static std::atomic<bool> logged_unpinned{false};
-                if (!logged_unpinned.exchange(true))
+                sh->set_layout = layouts.sets[set];
+                vk.vkGetDescriptorSetLayoutSizeEXT(vk.device(), sh->set_layout, &sh->set_layout_size);
+                for (size_t i = 0; i < sh->plan.bindings.size(); ++i)
                 {
-                    AME_LOG_DEBUG("d3d12_xs",
-                                  "graphics PSO: stage 0x%X cannot pin subgroup size; compiled for wave%u",
-                                  static_cast<uint32_t>(stage), sh->iface.subgroup_size);
+                    const auto& b = sh->plan.bindings[i];
+                    if (b.is_array)
+                    {
+                        sh->binding_offsets.push_back(0u);
+                        sh->binding_counts.push_back(0u);
+                        continue;
+                    }
+                    VkDeviceSize off = 0;
+                    vk.vkGetDescriptorSetLayoutBindingOffsetEXT(vk.device(), sh->set_layout,
+                                                                shared.empty() ? b.binding : shared[i], &off);
+                    sh->binding_offsets.push_back(off);
+                    sh->binding_counts.push_back(1u);
+                    sh->set_extent = std::max<VkDeviceSize>(
+                        sh->set_extent, off + vk.descriptorSizes().of(vkDescriptorType(b.kind)));
                 }
-            }
-            if (stage == VK_SHADER_STAGE_MESH_BIT_EXT)
-            {
-                si.flags |= VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT;
-                if (sh->iface.mesh_workgroup_size % sh->iface.subgroup_size == 0)
+                if (shared.empty())
                 {
-                    si.flags |= VK_SHADER_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
+                    sh->set_extent = sh->set_layout_size;
                 }
-            }
-            si.stage = stage;
-            si.nextStage = next;
-            si.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
-            si.codeSize = spirv.size() * sizeof(uint32_t);
-            si.pCode = spirv.data();
-            si.pName = "main";
-            si.setLayoutCount = kGraphicsSets;
-            si.pSetLayouts = layouts.sets.data();
-            si.pushConstantRangeCount = 1;
-            si.pPushConstantRanges = &pc;
-            if (VkResult r = vk.createShader(si, t.compiled.dispatch_blocks, &sh->shader); r != VK_SUCCESS)
-            {
-                AME_LOG_WARN("d3d12_xs", "graphics PSO: vkCreateShadersEXT failed (%d) for stage 0x%X (%016llx)", r, stage,
-                             static_cast<unsigned long long>(shader::programCodeHash(t.program.code)));
-                shaderDumpRecord(t.program, t.bytecode, t.compiled.spirv,
-                                   "vkCreateShadersEXT failed (" + std::to_string(r) + ")");
-                return nullptr;
-            }
-            std::lock_guard lock(dev.shader_mutex);
-            dev.shader_objects.emplace(key, sh);
-            return sh;
+
+                const VkPushConstantRange pc{kAllStages, 0, kGraphicsPushBytes};
+                VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg{};
+                sg.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+                sg.requiredSubgroupSize = sh->iface.subgroup_size;
+                VkShaderCreateInfoEXT si{};
+                si.sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT;
+                // Translated code maps wave lane i to subgroup invocation i.
+                if (vk.supportsSubgroupSize(sh->iface.subgroup_size) && (vk.subgroupSizeStages() & stage))
+                {
+                    si.pNext = &sg;
+                }
+                else if (sh->iface.subgroup_size > 32u || !vk.supportsSubgroupSize(sh->iface.subgroup_size))
+                {
+                    static std::atomic<bool> logged{false};
+                    logOnce(logged, "graphics PSO: wave%u subgroups cannot be pinned for this stage; cross-lane ops "
+                                    "may be wrong",
+                            sh->iface.subgroup_size);
+                }
+                else
+                {
+                    static std::atomic<bool> logged_unpinned{false};
+                    if (!logged_unpinned.exchange(true))
+                    {
+                        AME_LOG_DEBUG("d3d12_xs",
+                                      "graphics PSO: stage 0x%X cannot pin subgroup size; compiled for wave%u",
+                                      static_cast<uint32_t>(stage), sh->iface.subgroup_size);
+                    }
+                }
+                if (stage == VK_SHADER_STAGE_MESH_BIT_EXT)
+                {
+                    si.flags |= VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT;
+                    if (sh->iface.mesh_workgroup_size % sh->iface.subgroup_size == 0)
+                    {
+                        si.flags |= VK_SHADER_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
+                    }
+                }
+                si.stage = stage;
+                si.nextStage = next;
+                si.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
+                si.codeSize = spirv.size() * sizeof(uint32_t);
+                si.pCode = spirv.data();
+                si.pName = "main";
+                si.setLayoutCount = kGraphicsSets;
+                si.pSetLayouts = layouts.sets.data();
+                si.pushConstantRangeCount = 1;
+                si.pPushConstantRanges = &pc;
+                if (VkResult r = vk.createShader(si, t.compiled.dispatch_blocks, &sh->shader); r != VK_SUCCESS)
+                {
+                    AME_LOG_WARN("d3d12_xs", "graphics PSO: vkCreateShadersEXT failed (%d) for stage 0x%X (%016llx)", r,
+                                 stage, static_cast<unsigned long long>(shader::programCodeHash(t.program.code)));
+                    shaderDumpRecord(t.program, t.bytecode, t.compiled.spirv,
+                                       "vkCreateShadersEXT failed (" + std::to_string(r) + ")");
+                    return nullptr;
+                }
+                return sh;
+            });
         }
 
         // The RECTLIST geometry shader for a VS's outputs after relinking (shader::rectListGeometryShader). It has
@@ -813,37 +853,33 @@ namespace ame::xbox::d3d12
             const std::vector<uint32_t> spirv =
                 shader::rectListGeometryShader(locations, vs.clip_distances, vs.cull_distances);
             const uint64_t key = fnv1a(&layouts.key, sizeof(layouts.key), fnv1a(spirv.data(), spirv.size() * 4));
-            {
-                std::lock_guard lock(dev.shader_mutex);
-                if (auto it = dev.shader_objects.find(key); it != dev.shader_objects.end())
+
+            return dev.shader_objects.getOrCreate(key, [&]() -> std::shared_ptr<GraphicsShader> {
+                noteUniqueShaderObject();
+                auto sh = std::make_shared<GraphicsShader>();
+                sh->stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+                sh->set = kGraphicsSetGeometry;
+                const VkPushConstantRange pc{kAllStages, 0, kGraphicsPushBytes};
+                VkShaderCreateInfoEXT si{};
+                si.sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT;
+                si.stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+                si.nextStage = VK_SHADER_STAGE_FRAGMENT_BIT;
+                si.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
+                si.codeSize = spirv.size() * sizeof(uint32_t);
+                si.pCode = spirv.data();
+                si.pName = "main";
+                si.setLayoutCount = kGraphicsSets;
+                si.pSetLayouts = layouts.sets.data();
+                si.pushConstantRangeCount = 1;
+                si.pPushConstantRanges = &pc;
+                if (VkResult r = dev.vk->createShader(si, 0, &sh->shader); r != VK_SUCCESS)
                 {
-                    return it->second;
+                    AME_LOG_WARN("d3d12_xs",
+                                 "graphics PSO: vkCreateShadersEXT failed (%d) for the RECTLIST geometry shader", r);
+                    return nullptr;
                 }
-            }
-            auto sh = std::make_shared<GraphicsShader>();
-            sh->stage = VK_SHADER_STAGE_GEOMETRY_BIT;
-            sh->set = kGraphicsSetGeometry;
-            const VkPushConstantRange pc{kAllStages, 0, kGraphicsPushBytes};
-            VkShaderCreateInfoEXT si{};
-            si.sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT;
-            si.stage = VK_SHADER_STAGE_GEOMETRY_BIT;
-            si.nextStage = VK_SHADER_STAGE_FRAGMENT_BIT;
-            si.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
-            si.codeSize = spirv.size() * sizeof(uint32_t);
-            si.pCode = spirv.data();
-            si.pName = "main";
-            si.setLayoutCount = kGraphicsSets;
-            si.pSetLayouts = layouts.sets.data();
-            si.pushConstantRangeCount = 1;
-            si.pPushConstantRanges = &pc;
-            if (VkResult r = dev.vk->createShader(si, 0, &sh->shader); r != VK_SUCCESS)
-            {
-                AME_LOG_WARN("d3d12_xs", "graphics PSO: vkCreateShadersEXT failed (%d) for the RECTLIST geometry shader",
-                             r);
-                return nullptr;
-            }
-            std::lock_guard lock(dev.shader_mutex);
-            return dev.shader_objects.emplace(key, sh).first->second;
+                return sh;
+            });
         }
 
         FormatClass rtClass(uint32_t dxgi) noexcept
@@ -887,6 +923,7 @@ namespace ame::xbox::d3d12
                          dev.vk->deviceName().c_str());
                 return;
             }
+            if (dev.empty_set_layout == VK_NULL_HANDLE)
             {
                 std::lock_guard lock(dev.shader_mutex);
                 if (dev.empty_set_layout == VK_NULL_HANDLE)
@@ -899,12 +936,22 @@ namespace ame::xbox::d3d12
             }
 
             shader::GraphicsCompileOptions ps_options{};
-            for (uint32_t i = 0; i < kMaxRenderTargets; ++i)
+            const uint32_t rt_count = std::min(d.rt_formats.num_render_targets, kMaxRenderTargets);
+            for (uint32_t i = 0; i < rt_count; ++i)
             {
                 const FormatClass c = rtClass(d.rt_formats.formats[i]);
-                ps_options.render_target_types[i] = c == FormatClass::uint   ? shader::IoType::u32
-                                                     : c == FormatClass::sint ? shader::IoType::i32
-                                                                               : shader::IoType::f32;
+                if (c == FormatClass::uint)
+                {
+                    ps_options.render_target_types[i] = shader::IoType::u32;
+                }
+                else if (c == FormatClass::sint)
+                {
+                    ps_options.render_target_types[i] = shader::IoType::i32;
+                }
+                else
+                {
+                    ps_options.render_target_types[i] = shader::IoType::f32;
+                }
                 if (d.rt_formats.formats[i] == kDxgiFormatA8Unorm)
                 {
                     ps_options.render_target_alpha_only |= uint8_t(1u << i);
@@ -947,32 +994,23 @@ namespace ame::xbox::d3d12
                 return;
             }
             const auto remap = linkLocations(geo->compiled.interface, ps ? &ps->compiled.interface : nullptr);
-            auto stage_has_storage_images = [](const shader::ResourcePlan& pl) {
-                return std::any_of(pl.bindings.begin(), pl.bindings.end(), [](const auto& b) {
-                    return b.is_array && b.kind == shader::ResourceKind::storage_image;
-                });
-            };
-            g.has_bindless_resources =
-                geo->compiled.resources.hasBindlessResources() || (ps && ps->compiled.resources.hasBindlessResources());
-            g.has_bindless_samplers =
-                geo->compiled.resources.hasBindlessSamplers() || (ps && ps->compiled.resources.hasBindlessSamplers());
-            g.has_bindless_storage_images = stage_has_storage_images(geo->compiled.resources) ||
-                                            (ps && stage_has_storage_images(ps->compiled.resources));
+            g.has_bindless_resources = geo->has_bindless_resources || (ps && ps->has_bindless_resources);
+            g.has_bindless_samplers = geo->has_bindless_samplers || (ps && ps->has_bindless_samplers);
+            g.has_bindless_storage_images =
+                geo->has_bindless_storage_images || (ps && ps->has_bindless_storage_images);
 
             PsoSetLayouts layouts{};
             layouts.sets.fill(dev.empty_set_layout);
-            auto geo_shared = sharedSetBindings(geo->compiled.resources);
-            auto ps_shared = ps ? sharedSetBindings(ps->compiled.resources) : std::vector<uint32_t>{};
-            if (geo_shared && ps_shared)
+            if (geo->shared_bindings && (!ps || ps->shared_bindings))
             {
-                {
-                    std::lock_guard lock(dev.shader_mutex);
-                    layouts.sets[kGraphicsSetVertex] = sharedSetLayout(dev);
-                }
+                layouts.sets[kGraphicsSetVertex] = sharedSetLayout(dev);
                 layouts.sets[kGraphicsSetFragment] = layouts.sets[kGraphicsSetVertex];
                 layouts.key = kSharedLayoutsKey;
-                layouts.bindings[kGraphicsSetVertex] = std::move(*geo_shared);
-                layouts.bindings[kGraphicsSetFragment] = std::move(*ps_shared);
+                layouts.bindings[kGraphicsSetVertex] = *geo->shared_bindings;
+                if (ps)
+                {
+                    layouts.bindings[kGraphicsSetFragment] = *ps->shared_bindings;
+                }
             }
             else
             {
@@ -985,18 +1023,15 @@ namespace ame::xbox::d3d12
                 }
                 layouts.key = fnv1a(&ps_key, sizeof(ps_key), fnv1a(&geo_key, sizeof(geo_key)));
             }
-            if (g.has_bindless_resources)
+            // Always place the device-wide bindless set layouts in Sets 3 and 4 so every graphics stage shares one
+            // compatible layout array regardless of whether its partner stage uses bindless descriptors.
+            if (dev.bindless_res_set_layout != VK_NULL_HANDLE)
             {
-                layouts.sets[kGraphicsSetResourceHeap] = dev.bindless->resourceSetLayout();
+                layouts.sets[kGraphicsSetResourceHeap] = dev.bindless_res_set_layout;
             }
-            if (g.has_bindless_samplers)
+            if (dev.bindless_smp_set_layout != VK_NULL_HANDLE)
             {
-                layouts.sets[kGraphicsSetSamplerHeap] = dev.bindless->samplerSetLayout();
-            }
-            const uint8_t bl_flags = (g.has_bindless_resources ? 1u : 0u) | (g.has_bindless_samplers ? 2u : 0u);
-            if (bl_flags != 0u)
-            {
-                layouts.key = fnv1a(&bl_flags, sizeof(bl_flags), layouts.key);
+                layouts.sets[kGraphicsSetSamplerHeap] = dev.bindless_smp_set_layout;
             }
             if (layouts.sets[kGraphicsSetVertex] == VK_NULL_HANDLE ||
                 layouts.sets[kGraphicsSetFragment] == VK_NULL_HANDLE ||
@@ -1104,13 +1139,24 @@ namespace ame::xbox::d3d12
             {
                 g.shaders.push_back(ps_obj);
             }
+            if (layouts.key == kSharedLayoutsKey)
+            {
+                if (VkPipelineLayout shared_pl = dev.shared_graphics_pipeline_layout.load(std::memory_order_acquire);
+                    shared_pl != VK_NULL_HANDLE)
+                {
+                    g.layout = shared_pl;
+                    return;
+                }
+            }
+
             std::lock_guard lock(dev.shader_mutex);
             if (auto it = dev.pipeline_layouts.find(layouts.key); it != dev.pipeline_layouts.end())
             {
                 g.layout = it->second;
                 return;
             }
-            const VkPushConstantRange pc{VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_MESH_BIT_EXT, 0, kGraphicsPushBytes};
+            const VkPushConstantRange pc{VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_MESH_BIT_EXT, 0,
+                                         kGraphicsPushBytes};
             VkPipelineLayoutCreateInfo pl{};
             pl.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
             pl.setLayoutCount = kGraphicsSets;
@@ -1124,6 +1170,10 @@ namespace ame::xbox::d3d12
                 return;
             }
             dev.pipeline_layouts.emplace(layouts.key, g.layout);
+            if (layouts.key == kSharedLayoutsKey)
+            {
+                dev.shared_graphics_pipeline_layout.store(g.layout, std::memory_order_release);
+            }
         }
 
         Hresult createFromDescription(Device* self, const PsoDescription& d, const Guid* riid, void** out)

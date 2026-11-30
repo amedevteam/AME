@@ -48,6 +48,10 @@ namespace ame::platform
         // Starts tracking writes to `ranges` (widened to whole pages); writes before the call are not reported. 0
         // when a range cannot be tracked, and the caller compares contents instead.
         WatchId watch(std::span<const WriteRange> ranges);
+        // Batched form of watch(): registers multiple watches under a single lock acquisition and coalesces
+        // touching/overlapping uffd_wp arm() ioctls across the batch. Writes 0 to out_ids[i] when item i cannot
+        // be tracked.
+        void watchBatch(std::span<const std::vector<WriteRange>> batch_ranges, std::span<WatchId> out_ids);
         void unwatch(WatchId id) noexcept;
 
         // Pre-registers a freshly mapped VMA [addr, addr + size) with userfaultfd WP mode without write-protecting
@@ -60,6 +64,14 @@ namespace ame::platform
         // kernel ioctl (for ranges that were unmapped or replaced with unregistered mappings). No-op outside
         // uffd_wp mode.
         void unregisterRegion(uint64_t addr, uint64_t size) noexcept;
+
+        // Clears uffd_wp write protection on [addr, addr + size) and prevents harvest() from bridging gaps across it
+        // (e.g. ranges imported via amdgpu userptr where write-protection would ping-pong with hmm_range_fault).
+        // No-op outside uffd_wp mode.
+        void excludeBridgedRange(uint64_t addr, uint64_t size) noexcept;
+
+        // Appends every unique WatchId whose watched ranges (including aliases) overlap `ranges`.
+        void watchesOverlapping(std::span<const WriteRange> ranges, std::vector<WatchId>& out) const;
 
         // True when `id` is live and none of its ranges were dropped after becoming unmapped/un-rearmable.
         bool isWatchIntact(WatchId id) const;
@@ -144,10 +156,14 @@ namespace ame::platform
         static constexpr size_t kMaxHotUnwatchedGaps = 4096;
         static constexpr size_t kMaxSeenUnwatchedGaps = 16384;
 
+        static std::vector<WriteRange> normalizeRanges(std::span<const WriteRange> ranges, uint64_t page,
+                                                       bool merge_adjacent);
         static bool insertInterval(std::vector<Interval>& list, uint64_t start, uint64_t end);
         static bool subtractInterval(std::vector<Interval>& list, uint64_t start, uint64_t end);
         static bool containsInterval(const std::vector<Interval>& list, uint64_t start, uint64_t end) noexcept;
         static bool intersectsInterval(const std::vector<Interval>& list, uint64_t start, uint64_t end) noexcept;
+        static void intersectIntervals(const std::vector<Interval>& list, uint64_t start, uint64_t end,
+                                       std::vector<Interval>& out);
 
         template <typename Fn>
         void forEachOverlappingEntryLocked(uint64_t start, uint64_t end, Fn&& fn) const;
@@ -171,6 +187,7 @@ namespace ame::platform
         std::unordered_map<uint64_t, std::vector<BucketEntry>> buckets_{};
         std::vector<BucketEntry> large_entries_{};
         std::vector<Interval> registered_regions_{};
+        std::vector<Interval> armed_intervals_{};
         std::vector<Interval> hot_unwatched_gaps_{};
         std::vector<Interval> seen_unwatched_gaps_{};
         std::vector<UffdSpan> merged_uffd_spans_{};

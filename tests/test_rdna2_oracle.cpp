@@ -1116,6 +1116,75 @@ namespace
         return verifyCase(spec, expected, preferred_vk);
     }
 
+    // Wave64 32-bit half-mask writes (exec_lo / exec_hi via s_mov_b32, s_not_b32, s_and_saveexec_b32) plus
+    // 32-bit SGPR mask pair updates: mirrors XboxBvhBuilder's 64-lane inclusive prefix sum.
+    bool testWave64HalfMaskPrefixSum(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "wave64_half_mask_prefix_sum";
+        spec.compile_opts.wave32 = false;
+        spec.compile_opts.workgroup_size = {64u, 1u, 1u};
+        spec.sgpr_count = 48u;
+        spec.gfx10_code = {
+            0x34020082u,              // v_lshlrev_b32_e32 v1, 2, v0
+            0xDC308000u, 0x02000001u, // global_load_dword v2, v1, s[0:1]
+            0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+            // Intra-row 16-lane inclusive scan via DPP16 row_shr:{1,2,4,8}
+            0x4A0404FAu, 0xFF011102u, // v_add_nc_u32_dpp v2, v2, v2 row_shr:1 row_mask:0xf bank_mask:0xf
+            0x4A0404FAu, 0xFF011202u, // v_add_nc_u32_dpp v2, v2, v2 row_shr:2 row_mask:0xf bank_mask:0xf
+            0x4A0404FAu, 0xFF011402u, // v_add_nc_u32_dpp v2, v2, v2 row_shr:4 row_mask:0xf bank_mask:0xf
+            0x4A0404FAu, 0xFF011802u, // v_add_nc_u32_dpp v2, v2, v2 row_shr:8 row_mask:0xf bank_mask:0xf
+            // Cross-16-lane scan within each 32-lane half using 32-bit exec_lo / exec_hi writes
+            0xBE9403C1u,              // s_mov_b32 s20, -1 (0xffffffff -> all nibbles select lane 15)
+            0xBEFE03FFu, 0xFFFF0000u, // s_mov_b32 exec_lo, 0xffff0000
+            0xBEFF03FFu, 0xFFFF0000u, // s_mov_b32 exec_hi, 0xffff0000
+            0xD7780803u, 0x00502902u, // v_permlanex16_b32 v3, v2, s20, s20 fi:1
+            0x4A040503u,              // v_add_nc_u32_e32 v2, v3, v2
+            // Cross-32-lane scan: broadcast lane 31 to lanes 32..63 via exec_lo=0, exec_hi=-1
+            0xBEFE0380u,              // s_mov_b32 exec_lo, 0
+            0xBEFF03C1u,              // s_mov_b32 exec_hi, -1
+            0xD7600015u, 0x00013F02u, // v_readlane_b32 s21, v2, 31
+            0x4A040415u,              // v_add_nc_u32_e32 v2, s21, v2
+            0xBEFE03C1u,              // s_mov_b32 exec_lo, -1
+            // 32-bit SGPR mask pair refresh + s_not_b32 exec_hi + s_and_saveexec_b32 (must preserve exec_hi)
+            0xBE9803FFu, 0xA5A55A5Au, // s_mov_b32 s24, 0xa5a55a5a
+            0xBE9903FFu, 0x3C3CC3C3u, // s_mov_b32 s25, 0x3c3cc3c3
+            0x7E0802FFu, 0x11111111u, // v_mov_b32_e32 v4, 0x11111111
+            0x7E0A02FFu, 0x22222222u, // v_mov_b32_e32 v5, 0x22222222
+            0xD5010006u, 0x00620B04u, // v_cndmask_b32_e64 v6, v4, v5, s[24:25]
+            0x7E0E02FFu, 0xDEAD0000u, // v_mov_b32_e32 v7, 0xdead0000
+            0xBEFF0719u,              // s_not_b32 exec_hi, s25
+            0xBE9A3C18u,              // s_and_saveexec_b32 s26, s24
+            0x7E0E02FFu, 0xCAFEBABEu, // v_mov_b32_e32 v7, 0xcafebabe
+            0xBEFE04C1u,              // s_mov_b64 exec, -1
+            0x7E10021Au,              // v_mov_b32_e32 v8, s26
+            0xDC708000u, 0x00020201u, // global_store_dword v1, v2, s[2:3]
+            0xDC708100u, 0x00020601u, // global_store_dword v1, v6, s[2:3] offset:256
+            0xDC708200u, 0x00020701u, // global_store_dword v1, v7, s[2:3] offset:512
+            0xDC708300u, 0x00020801u, // global_store_dword v1, v8, s[2:3] offset:768
+            0xBF810000u,              // s_endpgm
+        };
+        spec.input_dwords.resize(64);
+        spec.output_dword_count = 256;
+        for (uint32_t i = 0; i < 64; ++i)
+        {
+            spec.input_dwords[i] = (i * 3u + 1u) & 0x3Fu;
+        }
+        std::vector<uint32_t> expected(256, 0u);
+        uint32_t running = 0u;
+        const uint64_t pair_mask = (static_cast<uint64_t>(0x3C3CC3C3u) << 32) | 0xA5A55A5Au;
+        const uint64_t half_exec = (static_cast<uint64_t>(~0x3C3CC3C3u) << 32) | 0xA5A55A5Au;
+        for (uint32_t i = 0; i < 64; ++i)
+        {
+            running += spec.input_dwords[i];
+            expected[i] = running;
+            expected[64 + i] = laneOn(pair_mask, i) ? 0x22222222u : 0x11111111u;
+            expected[128 + i] = laneOn(half_exec, i) ? 0xCAFEBABEu : 0xDEAD0000u;
+            expected[192 + i] = 0xFFFFFFFFu;
+        }
+        return verifyCase(spec, expected, preferred_vk);
+    }
+
     // Wave64 sweep masks: empty, full and lone halves, lanes around 31/32, alternating and random.
     std::vector<uint64_t> wave64SweepMasks(size_t count)
     {
@@ -5260,6 +5329,7 @@ namespace
         bool ok = true;
         ok &= testWave64ExecAndMbcnt(preferred_vk);
         ok &= testWave64LaneAndMaskOps(preferred_vk);
+        ok &= testWave64HalfMaskPrefixSum(preferred_vk);
         ok &= testWave64BfmExec(preferred_vk);
         ok &= testWave64CrossLaneSweep(preferred_vk);
         ok &= testWave64WaterfallLoops(preferred_vk);

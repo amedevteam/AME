@@ -752,6 +752,18 @@ namespace ame::shader::ir
             case OpId::s_wait_idle:
             case OpId::s_inst_prefetch:
             case OpId::s_waitcnt_vscnt:
+            {
+                // s_waitcnt_vscnt null, 0 orders prior vector stores before subsequent cross-workgroup atomics.
+                if ((static_cast<uint32_t>(g.simm) & 0x3Fu) == 0u)
+                {
+                    out.op = OpKind::wait_vscnt;
+                }
+                else
+                {
+                    out.op = OpKind::nop;
+                }
+                return true;
+            }
             case OpId::s_waitcnt_vmcnt:
             case OpId::s_waitcnt_expcnt:
             case OpId::s_waitcnt_lgkmcnt:
@@ -2017,6 +2029,400 @@ namespace ame::shader::ir
         return v;
     }
 
+    namespace
+    {
+        struct ScalarLive
+        {
+            uint64_t lo{0};
+            uint64_t hi{0};
+            bool scc{false};
+
+            void setSgpr(uint32_t r, uint32_t count = 1u) noexcept
+            {
+                for (uint32_t i = 0; i < count && r + i < 128u; ++i)
+                {
+                    const uint32_t idx = r + i;
+                    if (idx < 64u) lo |= (1ull << idx);
+                    else hi |= (1ull << (idx - 64u));
+                }
+            }
+
+            bool hasSgpr(uint32_t r) const noexcept
+            {
+                if (r >= 128u) return false;
+                return (r < 64u) ? ((lo & (1ull << r)) != 0u) : ((hi & (1ull << (r - 64u))) != 0u);
+            }
+        };
+
+        bool opWritesScc(OpKind op) noexcept
+        {
+            switch (op)
+            {
+            case OpKind::s_cmp:
+            case OpKind::s_bitcmp0_b32:
+            case OpKind::s_bitcmp1_b32:
+            case OpKind::s_add_u32:
+            case OpKind::s_add_i32:
+            case OpKind::s_sub_u32:
+            case OpKind::s_sub_i32:
+            case OpKind::s_addc_u32:
+            case OpKind::s_subb_u32:
+            case OpKind::s_min_i32:
+            case OpKind::s_min_u32:
+            case OpKind::s_max_i32:
+            case OpKind::s_max_u32:
+            case OpKind::s_not:
+            case OpKind::s_abs_i32:
+            case OpKind::s_and:
+            case OpKind::s_or:
+            case OpKind::s_xor:
+            case OpKind::s_andn2:
+            case OpKind::s_orn2:
+            case OpKind::s_nand:
+            case OpKind::s_nor:
+            case OpKind::s_xnor:
+            case OpKind::s_and_saveexec:
+            case OpKind::s_or_saveexec:
+            case OpKind::s_xor_saveexec:
+            case OpKind::s_andn2_saveexec:
+            case OpKind::s_orn2_saveexec:
+            case OpKind::s_nand_saveexec:
+            case OpKind::s_nor_saveexec:
+            case OpKind::s_xnor_saveexec:
+            case OpKind::s_andn1_saveexec:
+            case OpKind::s_orn1_saveexec:
+            case OpKind::s_andn2_wrexec:
+            case OpKind::s_andn1_wrexec:
+            case OpKind::s_lshl:
+            case OpKind::s_lshr:
+            case OpKind::s_ashr:
+            case OpKind::s_lshl1_add_u32:
+            case OpKind::s_lshl2_add_u32:
+            case OpKind::s_lshl3_add_u32:
+            case OpKind::s_lshl4_add_u32:
+            case OpKind::s_bfe_u32:
+            case OpKind::s_bfe_i32:
+            case OpKind::s_lshl_b64:
+            case OpKind::s_lshr_b64:
+            case OpKind::s_bcnt1_i32_b32:
+            case OpKind::s_bcnt1_i32_b64:
+            case OpKind::s_wqm:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        // Far jumps in >128 KiB shaders use a 3-instruction address trampoline (s_getpc_b64 + s_add_u32 +
+        // s_addc_u32 + s_setpc_b64). When the scratch SGPR pair and SCC are dead at the jump target, strip the dead
+        // setup and thread empty jump blocks directly into their predecessors so the structurizer sees plain branches
+        // instead of synthetic conditional trampoline blocks.
+        void collapseFarJumpTrampolines(Program& prog, const std::set<size_t>& jump_only_getpc)
+        {
+            if (jump_only_getpc.empty() || !prog.has_branches || prog.blocks.empty()) return;
+
+            const size_t nb = prog.blocks.size();
+            std::vector<ScalarLive> use(nb);
+            std::vector<ScalarLive> def(nb);
+
+            for (size_t bi = 0; bi < nb; ++bi)
+            {
+                auto& u = use[bi];
+                auto& d = def[bi];
+                auto markUseSgpr = [&](uint32_t r, uint32_t count = 1u) {
+                    for (uint32_t i = 0; i < count && r + i < 128u; ++i)
+                    {
+                        if (!d.hasSgpr(r + i)) u.setSgpr(r + i);
+                    }
+                };
+                auto markUseScc = [&]() {
+                    if (!d.scc) u.scc = true;
+                };
+
+                for (const auto& ins : prog.blocks[bi].insts)
+                {
+                    if (ins.op == OpKind::s_swappc_b64 || ins.op == OpKind::s_setpc_b64 ||
+                        ins.op == OpKind::s_sendmsg)
+                    {
+                        u.lo |= ~d.lo;
+                        u.hi |= ~d.hi;
+                        if (!d.scc) u.scc = true;
+                        continue;
+                    }
+
+                    const bool wide_mask_src =
+                        ins.op == OpKind::s_mov_b64 || ins.op == OpKind::s_cmov || ins.op == OpKind::s_cselect ||
+                        ins.op == OpKind::s_not || (ins.op >= OpKind::s_and && ins.op <= OpKind::s_orn1_saveexec) ||
+                        ins.op == OpKind::s_wqm || ins.op == OpKind::s_bcnt1_i32_b64 ||
+                        ins.op == OpKind::s_ff1_i32_b64 || ins.op == OpKind::s_andn2_wrexec ||
+                        ins.op == OpKind::s_andn1_wrexec || ins.op == OpKind::s_lshl_b64 ||
+                        ins.op == OpKind::s_lshr_b64 || ins.op == OpKind::v_cndmask ||
+                        ins.op == OpKind::v_add_co_ci_u32 || ins.op == OpKind::v_sub_co_ci_u32 ||
+                        ins.op == OpKind::v_subrev_co_ci_u32;
+                    for (uint8_t k = 0; k < ins.src_count; ++k)
+                    {
+                        const auto& s = ins.src[k];
+                        if (s.type == ValueRef::Kind::sgpr)
+                        {
+                            const uint32_t cnt = std::max<uint32_t>(wide_mask_src ? 2u : 1u, s.dwords);
+                            markUseSgpr(s.reg, cnt);
+                        }
+                        else if (s.type == ValueRef::Kind::scc)
+                        {
+                            markUseScc();
+                        }
+                    }
+                    if (ins.op == OpKind::s_cmov)
+                    {
+                        if (ins.dst.type == ValueRef::Kind::sgpr)
+                        {
+                            markUseSgpr(ins.dst.reg, std::max<uint32_t>(2u, ins.dst.dwords));
+                        }
+                        markUseScc();
+                    }
+                    else if (ins.op == OpKind::s_cselect || ins.op == OpKind::s_addc_u32 ||
+                             ins.op == OpKind::s_subb_u32 || ins.op == OpKind::cbranch_scc0 ||
+                             ins.op == OpKind::cbranch_scc1)
+                    {
+                        markUseScc();
+                    }
+                    else if (ins.op == OpKind::s_bitset0_b32 || ins.op == OpKind::s_bitset1_b32)
+                    {
+                        if (ins.dst.type == ValueRef::Kind::sgpr) markUseSgpr(ins.dst.reg, 1u);
+                    }
+
+                    if (ins.op == OpKind::s_load)
+                    {
+                        markUseSgpr(ins.sbase, 2u);
+                        if (ins.saddr < 124u) markUseSgpr(ins.saddr, 1u);
+                    }
+                    else if (ins.op == OpKind::s_buffer_load)
+                    {
+                        markUseSgpr(ins.sbase, 4u);
+                        if (ins.saddr < 124u) markUseSgpr(ins.saddr, 1u);
+                    }
+                    else if (ins.op >= OpKind::global_load && ins.op <= OpKind::global_atomic)
+                    {
+                        if (ins.saddr < 124u) markUseSgpr(ins.saddr, 2u);
+                    }
+                    else if (ins.op >= OpKind::buffer_load && ins.op <= OpKind::buffer_store_format)
+                    {
+                        markUseSgpr(ins.srsrc, 4u);
+                        if (ins.saddr < 124u) markUseSgpr(ins.saddr, 1u);
+                    }
+                    else if (ins.op >= OpKind::image_load && ins.op <= OpKind::image_bvh_intersect_ray)
+                    {
+                        markUseSgpr(ins.srsrc, 8u);
+                        if (ins.op == OpKind::image_sample || ins.op == OpKind::image_gather4 ||
+                            ins.op == OpKind::image_get_lod)
+                        {
+                            markUseSgpr(ins.mimg_ssamp, 4u);
+                        }
+                    }
+
+                    // Unconditional kills
+                    if (ins.op == OpKind::s_load || ins.op == OpKind::s_buffer_load)
+                    {
+                        d.setSgpr(ins.sdata, std::max<uint32_t>(1u, ins.data_dwords));
+                    }
+                    if (ins.sdst.type == ValueRef::Kind::sgpr)
+                    {
+                        d.setSgpr(ins.sdst.reg, std::max<uint32_t>(1u, ins.sdst.dwords));
+                    }
+                    if (ins.dst.type == ValueRef::Kind::sgpr && ins.op != OpKind::s_cmov &&
+                        ins.op != OpKind::s_bitset0_b32 && ins.op != OpKind::s_bitset1_b32)
+                    {
+                        const bool scalar_dst_op =
+                            (ins.op >= OpKind::s_mov && ins.op <= OpKind::s_bfm_b64) ||
+                            ins.op == OpKind::s_getpc_b64 || ins.op == OpKind::v_readfirstlane_b32 ||
+                            ins.op == OpKind::v_readlane_b32;
+                        if (scalar_dst_op)
+                        {
+                            const uint32_t cnt = (ins.op == OpKind::s_mov_b64 || ins.op == OpKind::s_getpc_b64)
+                                                     ? 2u
+                                                     : std::max<uint32_t>(1u, ins.dst.dwords);
+                            d.setSgpr(ins.dst.reg, cnt);
+                        }
+                    }
+                    if (opWritesScc(ins.op)) d.scc = true;
+                }
+            }
+
+            std::vector<ScalarLive> live_in(nb);
+            for (bool changed = true; changed;)
+            {
+                changed = false;
+                for (size_t bi = nb; bi-- > 0;)
+                {
+                    ScalarLive out{};
+                    const auto& bb = prog.blocks[bi];
+                    for (const auto succ : {bb.fallthrough_block, bb.branch_target_block})
+                    {
+                        if (!succ || *succ >= nb) continue;
+                        out.lo |= live_in[*succ].lo;
+                        out.hi |= live_in[*succ].hi;
+                        out.scc = out.scc || live_in[*succ].scc;
+                    }
+                    ScalarLive in{};
+                    in.lo = use[bi].lo | (out.lo & ~def[bi].lo);
+                    in.hi = use[bi].hi | (out.hi & ~def[bi].hi);
+                    in.scc = use[bi].scc || (out.scc && !def[bi].scc);
+                    if (in.lo != live_in[bi].lo || in.hi != live_in[bi].hi || in.scc != live_in[bi].scc)
+                    {
+                        live_in[bi] = in;
+                        changed = true;
+                    }
+                }
+            }
+
+            // Strip dead s_getpc_b64 + s_add_u32 + s_addc_u32 setup sequences immediately before resolved far jumps.
+            bool stripped_any = false;
+            for (size_t bi = 0; bi < nb; ++bi)
+            {
+                auto& insts = prog.blocks[bi].insts;
+                if (insts.size() < 3u || insts.back().op != OpKind::branch ||
+                    !prog.blocks[bi].branch_target_block.has_value())
+                {
+                    continue;
+                }
+                const uint32_t target = *prog.blocks[bi].branch_target_block;
+                if (target >= nb) continue;
+
+                size_t getpc_idx = insts.size();
+                const size_t min_scan = (insts.size() > 5u) ? (insts.size() - 5u) : 0u;
+                for (size_t k = insts.size() - 1u; k-- > min_scan;)
+                {
+                    if (insts[k].op == OpKind::s_getpc_b64 &&
+                        jump_only_getpc.count(insts[k].source_offset) != 0u)
+                    {
+                        getpc_idx = k;
+                        break;
+                    }
+                }
+                if (getpc_idx == insts.size()) continue;
+                const auto& gp = insts[getpc_idx];
+                if (gp.dst.type != ValueRef::Kind::sgpr || gp.dst.reg + 1u >= 128u) continue;
+                const uint16_t reg = gp.dst.reg;
+                if (live_in[target].hasSgpr(reg) || live_in[target].hasSgpr(reg + 1u) || live_in[target].scc)
+                {
+                    continue;
+                }
+
+                bool pure_setup = true;
+                for (size_t k = getpc_idx + 1u; k + 1u < insts.size(); ++k)
+                {
+                    const auto& s = insts[k];
+                    const bool lo_adj =
+                        (s.op == OpKind::s_add_u32 || s.op == OpKind::s_sub_u32) &&
+                        s.dst.type == ValueRef::Kind::sgpr && s.dst.reg == reg &&
+                        s.src_count >= 2u && s.src[0].type == ValueRef::Kind::sgpr && s.src[0].reg == reg &&
+                        s.src[1].type == ValueRef::Kind::imm_u32;
+                    const bool hi_adj =
+                        (s.op == OpKind::s_addc_u32 || s.op == OpKind::s_subb_u32) &&
+                        s.dst.type == ValueRef::Kind::sgpr && s.dst.reg == reg + 1u &&
+                        s.src_count >= 2u && s.src[0].type == ValueRef::Kind::sgpr && s.src[0].reg == reg + 1u &&
+                        s.src[1].type == ValueRef::Kind::imm_u32;
+                    if (!lo_adj && !hi_adj && s.op != OpKind::nop)
+                    {
+                        pure_setup = false;
+                        break;
+                    }
+                }
+                if (!pure_setup) continue;
+
+                insts.erase(insts.begin() + static_cast<std::ptrdiff_t>(getpc_idx), insts.end() - 1);
+                stripped_any = true;
+            }
+            if (!stripped_any) return;
+
+            // Thread pure empty unconditional jump blocks (excluding block 0) into their predecessors.
+            auto is_empty_jump = [&](uint32_t b) {
+                if (b == 0u || b >= nb) return false;
+                const auto& bb = prog.blocks[b];
+                return bb.insts.size() == 1u && bb.insts[0].op == OpKind::branch &&
+                       bb.branch_target_block.has_value() && *bb.branch_target_block != b;
+            };
+            auto resolve_target = [&](uint32_t b) {
+                uint32_t cur = b;
+                for (uint32_t hops = 0; hops < 64u && is_empty_jump(cur); ++hops)
+                {
+                    const uint32_t next = *prog.blocks[cur].branch_target_block;
+                    if (next == cur || next == b) break;
+                    cur = next;
+                }
+                return cur;
+            };
+
+            for (size_t bi = 0; bi < nb; ++bi)
+            {
+                auto& bb = prog.blocks[bi];
+                if (bb.branch_target_block.has_value())
+                {
+                    const uint32_t t = resolve_target(*bb.branch_target_block);
+                    bb.branch_target_block = t;
+                    if (!bb.insts.empty()) bb.insts.back().target_block = t;
+                }
+                if (bb.fallthrough_block.has_value())
+                {
+                    bb.fallthrough_block = resolve_target(*bb.fallthrough_block);
+                }
+                if (bb.branch_target_block.has_value() && bb.fallthrough_block.has_value() &&
+                    *bb.branch_target_block == *bb.fallthrough_block && !bb.insts.empty() &&
+                    isBranchOp(bb.insts.back().op) && bb.insts.back().op != OpKind::branch)
+                {
+                    bb.insts.back().op = OpKind::branch;
+                    bb.fallthrough_block.reset();
+                }
+            }
+
+            // Compact away unreachable blocks so dispatch-loop fallbacks and reports only see live blocks.
+            std::vector<uint8_t> vis(nb, 0u);
+            std::vector<uint32_t> work{0u};
+            vis[0] = 1u;
+            while (!work.empty())
+            {
+                const uint32_t b = work.back();
+                work.pop_back();
+                for (const auto succ : {prog.blocks[b].fallthrough_block, prog.blocks[b].branch_target_block})
+                {
+                    if (succ && *succ < nb && !vis[*succ])
+                    {
+                        vis[*succ] = 1u;
+                        work.push_back(*succ);
+                    }
+                }
+            }
+
+            std::vector<uint32_t> remap(nb, UINT32_MAX);
+            std::vector<BasicBlock> live_blocks;
+            live_blocks.reserve(nb);
+            for (size_t bi = 0; bi < nb; ++bi)
+            {
+                if (!vis[bi]) continue;
+                remap[bi] = static_cast<uint32_t>(live_blocks.size());
+                live_blocks.push_back(std::move(prog.blocks[bi]));
+            }
+            for (size_t ni = 0; ni < live_blocks.size(); ++ni)
+            {
+                auto& bb = live_blocks[ni];
+                bb.id = static_cast<uint32_t>(ni);
+                if (bb.branch_target_block.has_value())
+                {
+                    bb.branch_target_block = remap[*bb.branch_target_block];
+                    if (!bb.insts.empty() && isBranchOp(bb.insts.back().op))
+                    {
+                        bb.insts.back().target_block = *bb.branch_target_block;
+                    }
+                }
+                if (bb.fallthrough_block.has_value())
+                {
+                    bb.fallthrough_block = remap[*bb.fallthrough_block];
+                }
+            }
+            prog.blocks = std::move(live_blocks);
+        }
+    } // namespace
+
     std::optional<Program> liftProgram(std::span<const gfx10::Instruction> insts, std::string* error)
     {
         if (insts.empty())
@@ -2165,6 +2571,7 @@ namespace ame::shader::ir
             }
         }
 
+        collapseFarJumpTrampolines(prog, jump_only_getpc);
         return prog;
     }
 } // namespace ame::shader::ir

@@ -159,11 +159,28 @@ namespace ame::shader
         bool subgroup64{true};
         // Without subgroup64: lane-local wave64 compute programs may run as half waves instead of dual-banked.
         bool half_waves{true};
+        // Compute programs whose lanes cannot observe each other or the wave run one lane per invocation with
+        // per-thread control flow and no subgroup operations (AME_SHADER_PER_THREAD=0 also disables it).
+        bool per_thread{true};
+        // Also run per thread the programs that use wave operations with a value for a lane alone in its wave:
+        // reductions, readlane / readfirstlane, the lane index, lane counts and "any lane" tests each see only
+        // their own thread, as on a wave with one lane launched. Lane shuffles still need the wave. Off where the
+        // translation must match full waves bit for bit (the hardware oracle).
+        bool per_thread_wave_ops{false};
         // Typed buffer accesses whose format comes from the V# at run time as uniform / storage texel buffers.
         // Without it they become storage buffers and the conversion is done in the shader, from the V# words the
         // runtime copies into the typed buffer table (lowerTypedBuffersToStorage, typed_buffer_table_layout).
         bool texel_buffers{true};
     };
+
+    // Compute push-constant layout:
+    //   dwords 0..15:  COMPUTE_USER_DATA_0..15
+    //   dwords 16..18: DispatchX thread-dimension bounds (tx, ty, tz); UINT32_MAX when Dispatch/DispatchX uses
+    //                  threadgroup dimensions so every lane in the launched workgroup stays active.
+    //   dword  19:     reserved (0)
+    constexpr uint32_t kComputeUserDataDwords = 16u;
+    constexpr uint32_t kComputeDispatchLimitOffsetDwords = 16u;
+    constexpr uint32_t kComputePushDwords = 20u;
 
     struct CompileOptions
     {
@@ -180,6 +197,9 @@ namespace ame::shader
         const GraphicsEmitConfig* graphics{nullptr}; // required unless stage == compute
         // false: always emit the dispatch loop (AME_SHADER_CFG=dispatch forces this globally).
         bool structured_cfg{true};
+        // Compute runtime ABI: mask initial EXEC with global_id < user_data[16..18] so DispatchX with
+        // COMPUTE_DISPATCH_INITIATOR::USE_THREAD_DIMENSIONS (0x20) runs partial trailing waves accurately.
+        bool compute_dispatch_thread_limits{false};
     };
 
     struct CompiledSpirv
@@ -203,6 +223,10 @@ namespace ame::shader
         // How a wave64 program was laid out on 32-wide subgroups (both false when it runs natively).
         bool dual_bank{false}; // lanes i and i + 32 in one invocation
         bool half_wave{false}; // lane-local program, one half wave per subgroup
+        uint32_t thread_blockers{0}; // lane_blocker bits (spirv_emit.hpp): what ties the lanes to their wave
+        // The module runs each invocation as a lane alone in its wave and uses no subgroup operation, so it does not
+        // depend on subgroup_size or on full subgroups (any wave size, both false above).
+        bool per_thread{false};
     };
 
     std::optional<CompiledSpirv> compileGfx10Compute(std::span<const uint32_t> code,

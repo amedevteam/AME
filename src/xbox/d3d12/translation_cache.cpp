@@ -3,6 +3,7 @@
 #include "common/file_util.hpp"
 #include "common/log.hpp"
 #include "shader/compiler.hpp"
+#include "xbox/d3d12/compile_counts.hpp"
 
 #include <zlib.h>
 
@@ -56,6 +57,130 @@ namespace ame::xbox::d3d12
         const uint64_t sizes[2] = {kind.size(), env.size()};
         h.updateValue(sizes).update(kind).update(env).updateValue(features);
         return h;
+    }
+
+    void TranslationCache::hashProgram(Md5& h, const shader::NativeProgram& p)
+    {
+        const uint32_t header[10] = {
+            static_cast<uint32_t>(p.stage),
+            p.wave32 ? 1u : 0u,
+            p.vgpr_count,
+            p.sgpr_count,
+            p.lds_bytes,
+            p.compute_pgm_rsrc2,
+            p.threadgroup_size[0],
+            p.threadgroup_size[1],
+            p.threadgroup_size[2],
+            static_cast<uint32_t>(p.code.size()),
+        };
+        h.updateValue(header);
+        if (!p.code.empty())
+        {
+            h.update(p.code.data(), p.code.size() * sizeof(uint32_t));
+        }
+
+        const uint32_t rl_count = static_cast<uint32_t>(p.root_layout.size());
+        h.updateValue(rl_count);
+        for (const shader::RootLayoutEntry& rl : p.root_layout)
+        {
+            const uint32_t fields[6] = {
+                rl.root_type, rl.table_offset_dwords, rl.user_sgprs, rl.base_register, rl.first_user_data_dword,
+                rl.root_slot,
+            };
+            h.updateValue(fields);
+        }
+
+        const uint32_t ur_count = static_cast<uint32_t>(p.used_resources.size());
+        h.updateValue(ur_count);
+        for (const shader::UsedResourceEntry& ur : p.used_resources)
+        {
+            const uint32_t fields[8] = {
+                ur.resource_type, ur.root_type, ur.table_offset_dwords, ur.lower_bound, ur.stride,
+                ur.descriptor_dwords, ur.first_user_data_dword, ur.root_slot,
+            };
+            h.updateValue(fields);
+        }
+
+        const shader::GraphicsMetadata& g = p.graphics;
+        const uint32_t g_hdr[21] = {
+            g.d3d_shader_kind,
+            g.spi_ps_input_addr,
+            g.db_shader_control,
+            g.cb_shader_mask,
+            g.export_patch_dwords,
+            g.spi_vs_out_config,
+            g.spi_shader_pos_format,
+            g.pa_cl_vs_out_cntl,
+            g.mesh_group_lanes,
+            g.mesh_max_vertices,
+            g.mesh_max_primitives,
+            g.mesh_output_topology,
+            g.esgs_item_dwords,
+            g.gsvs_vertex_dwords,
+            g.gsvs_prim_dwords,
+            g.gs_max_vertices,
+            g.gs_instances,
+            g.gs_input_primitive,
+            g.gs_output_topology,
+            g.gs_output_stream_mask,
+            g.gs_max_vertex_count,
+        };
+        h.updateValue(g_hdr);
+
+        const uint32_t ps_in_count = static_cast<uint32_t>(g.ps_inputs.size());
+        h.updateValue(ps_in_count);
+        for (const shader::PsInputEntry& e : g.ps_inputs)
+        {
+            const uint8_t fields[8] = {e.usage, e.sig_row, e.mask, e.attr, e.default_value, e.sig_row2, e.param, e.flags};
+            h.updateValue(fields);
+        }
+
+        for (const shader::PsExportPatch& mp : g.mrt_patches)
+        {
+            h.updateValue(mp.offset_dwords);
+            if (mp.offset_dwords != 0xFFFFFFFFu)
+            {
+                h.updateValue(mp.variants);
+            }
+        }
+
+        const uint32_t vs_in_count = static_cast<uint32_t>(g.vs_inputs.size());
+        h.updateValue(vs_in_count);
+        for (const shader::VsInputEntry& e : g.vs_inputs)
+        {
+            const uint8_t fields[5] = {e.usage, e.sig_row, e.mask, e.vgpr, e.last_channel};
+            h.updateValue(fields);
+        }
+
+        const uint32_t out_count = static_cast<uint32_t>(g.outputs.size());
+        h.updateValue(out_count);
+        for (const shader::VsOutputEntry& e : g.outputs)
+        {
+            const uint8_t fields[6] = {e.usage, e.sig_row, e.param, e.sig_row2, e.slot, e.flags};
+            h.updateValue(fields);
+        }
+
+        auto hash_sig = [&](const std::vector<shader::SignatureElement>& sig) {
+            const uint32_t n = static_cast<uint32_t>(sig.size());
+            h.updateValue(n);
+            for (const shader::SignatureElement& s : sig)
+            {
+                const uint32_t name_len = static_cast<uint32_t>(s.semantic_name.size());
+                h.updateValue(name_len);
+                if (name_len != 0)
+                {
+                    h.update(s.semantic_name.data(), name_len);
+                }
+                const uint32_t fields[8] = {
+                    s.semantic_index, s.stream, s.system_value, s.component_type, s.register_index,
+                    s.mask, s.rw_mask, s.min_precision,
+                };
+                h.updateValue(fields);
+            }
+        };
+        hash_sig(g.input_signature);
+        hash_sig(g.output_signature);
+        hash_sig(g.primitive_signature);
     }
 
     std::filesystem::path TranslationCache::pathOf(const Md5Digest& key) const
@@ -128,6 +253,7 @@ namespace ame::xbox::d3d12
 
     void TranslationCache::count(bool hit) const
     {
+        noteTranslationCacheResult(hit);
         (hit ? hits_ : misses_).fetch_add(1, std::memory_order_relaxed);
         if (lookups_.fetch_add(1, std::memory_order_relaxed) % 5000 == 4999)
         {

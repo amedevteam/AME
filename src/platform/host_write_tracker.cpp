@@ -32,6 +32,62 @@ namespace ame::platform
 
     WriteTracker::WriteTracker() : mode_(write_tracker_os::init()) {}
 
+    std::vector<WriteRange> WriteTracker::normalizeRanges(std::span<const WriteRange> ranges, uint64_t page,
+                                                          bool merge_adjacent)
+    {
+        std::vector<WriteRange> out;
+        out.reserve(ranges.size());
+        for (const WriteRange& r : ranges)
+        {
+            if (r.size == 0 || r.addr > UINT64_MAX - r.size)
+            {
+                continue;
+            }
+            const uint64_t raw_end = r.addr + r.size;
+            if (raw_end > UINT64_MAX - (page - 1))
+            {
+                continue;
+            }
+            const uint64_t begin = r.addr & ~(page - 1);
+            const uint64_t end = (raw_end + page - 1) & ~(page - 1);
+            if (end <= begin)
+            {
+                continue;
+            }
+            out.push_back({begin, end - begin});
+        }
+        if (out.empty())
+        {
+            return out;
+        }
+        // Sort and coalesce overlapping ranges (and adjacent ranges in uffd_wp mode) so multi-mip and physical
+        // alias watches execute minimal ioctls and produce minimal entries in the spatial index.
+        std::sort(out.begin(), out.end(),
+                  [](const WriteRange& a, const WriteRange& b) { return a.addr < b.addr; });
+        size_t out_n = 0;
+        for (size_t i = 0; i < out.size(); ++i)
+        {
+            const WriteRange& cur = out[i];
+            if (out_n > 0)
+            {
+                WriteRange& prev = out[out_n - 1];
+                const uint64_t prev_end = prev.addr + prev.size;
+                if (merge_adjacent ? (cur.addr <= prev_end) : (cur.addr < prev_end))
+                {
+                    const uint64_t cur_end = cur.addr + cur.size;
+                    if (cur_end > prev_end)
+                    {
+                        prev.size = cur_end - prev.addr;
+                    }
+                    continue;
+                }
+            }
+            out[out_n++] = cur;
+        }
+        out.resize(out_n);
+        return out;
+    }
+
     bool WriteTracker::insertInterval(std::vector<Interval>& list, uint64_t start, uint64_t end)
     {
         if (end <= start)
@@ -122,6 +178,27 @@ namespace ame::platform
         const auto it = std::lower_bound(list.begin(), list.end(), start,
                                          [](const Interval& iv, uint64_t val) { return iv.end <= val; });
         return it != list.end() && it->start < end;
+    }
+
+    void WriteTracker::intersectIntervals(const std::vector<Interval>& list, uint64_t start, uint64_t end,
+                                          std::vector<Interval>& out)
+    {
+        if (end <= start)
+        {
+            return;
+        }
+        auto it = std::lower_bound(list.begin(), list.end(), start,
+                                   [](const Interval& iv, uint64_t val) { return iv.end <= val; });
+        while (it != list.end() && it->start < end)
+        {
+            const uint64_t lo = std::max(it->start, start);
+            const uint64_t hi = std::min(it->end, end);
+            if (hi > lo)
+            {
+                out.push_back({lo, hi});
+            }
+            ++it;
+        }
     }
 
     template <typename Fn>
@@ -235,11 +312,88 @@ namespace ame::platform
 
         std::lock_guard lock(mutex_);
         const bool removed_reg = subtractInterval(registered_regions_, begin, end);
+        subtractInterval(armed_intervals_, begin, end);
         subtractInterval(hot_unwatched_gaps_, begin, end);
         subtractInterval(seen_unwatched_gaps_, begin, end);
         if (removed_reg && !watches_.empty())
         {
             spans_dirty_ = true;
+        }
+    }
+
+    void WriteTracker::excludeBridgedRange(uint64_t addr, uint64_t size) noexcept
+    {
+        if (mode_ != WriteTracking::uffd_wp || size == 0 || addr > UINT64_MAX - size)
+        {
+            return;
+        }
+
+        const uint64_t page = write_tracker_os::pageSize();
+        const uint64_t raw_end = addr + size;
+        const uint64_t begin = addr & ~(page - 1);
+        uint64_t end = 0;
+        if (raw_end > UINT64_MAX - (page - 1))
+        {
+            end = UINT64_MAX & ~(page - 1);
+        }
+        else
+        {
+            end = (raw_end + page - 1) & ~(page - 1);
+        }
+        if (end <= begin)
+        {
+            return;
+        }
+
+        std::vector<Interval> to_unprotect;
+        {
+            std::lock_guard lock(mutex_);
+            intersectIntervals(armed_intervals_, begin, end, to_unprotect);
+            subtractInterval(armed_intervals_, begin, end);
+            subtractInterval(seen_unwatched_gaps_, begin, end);
+            if (insertInterval(hot_unwatched_gaps_, begin, end) && !watches_.empty())
+            {
+                spans_dirty_ = true;
+            }
+        }
+        for (const Interval& sub : to_unprotect)
+        {
+            write_tracker_os::unprotect(sub.start, sub.end - sub.start);
+        }
+    }
+
+    void WriteTracker::watchesOverlapping(std::span<const WriteRange> ranges, std::vector<WatchId>& out) const
+    {
+        out.clear();
+        if (ranges.empty())
+        {
+            return;
+        }
+
+        std::lock_guard lock(mutex_);
+        if (watches_.empty())
+        {
+            return;
+        }
+
+        std::unordered_set<WatchId> seen;
+        for (const WriteRange& r : ranges)
+        {
+            if (r.size == 0)
+            {
+                continue;
+            }
+            uint64_t end = UINT64_MAX;
+            if (r.addr <= UINT64_MAX - r.size)
+            {
+                end = r.addr + r.size;
+            }
+            forEachOverlappingEntryLocked(r.addr, end, [&](const BucketEntry& e) {
+                if (seen.insert(e.watch).second)
+                {
+                    out.push_back(e.watch);
+                }
+            });
         }
     }
 
@@ -317,51 +471,11 @@ namespace ame::platform
         }
         const uint64_t page = write_tracker_os::pageSize();
         WatchState w{};
-        w.ranges.reserve(ranges.size());
-        for (const WriteRange& r : ranges)
-        {
-            if (r.size == 0 || r.addr > UINT64_MAX - r.size)
-            {
-                continue;
-            }
-            const uint64_t begin = r.addr & ~(page - 1);
-            const uint64_t end = (r.addr + r.size + page - 1) & ~(page - 1);
-            if (end <= begin)
-            {
-                continue;
-            }
-            w.ranges.push_back({begin, end - begin});
-        }
+        w.ranges = normalizeRanges(ranges, page, mode_ == WriteTracking::uffd_wp);
         if (w.ranges.empty())
         {
             return 0;
         }
-        // Sort and coalesce overlapping ranges (and adjacent ranges in uffd_wp mode) so multi-mip and physical
-        // alias watches execute minimal ioctls and produce minimal entries in the spatial index.
-        std::sort(w.ranges.begin(), w.ranges.end(),
-                  [](const WriteRange& a, const WriteRange& b) { return a.addr < b.addr; });
-        const bool merge_adjacent = (mode_ == WriteTracking::uffd_wp);
-        size_t out_n = 0;
-        for (size_t i = 0; i < w.ranges.size(); ++i)
-        {
-            const WriteRange& cur = w.ranges[i];
-            if (out_n > 0)
-            {
-                WriteRange& prev = w.ranges[out_n - 1];
-                const uint64_t prev_end = prev.addr + prev.size;
-                if (merge_adjacent ? (cur.addr <= prev_end) : (cur.addr < prev_end))
-                {
-                    const uint64_t cur_end = cur.addr + cur.size;
-                    if (cur_end > prev_end)
-                    {
-                        prev.size = cur_end - prev.addr;
-                    }
-                    continue;
-                }
-            }
-            w.ranges[out_n++] = cur;
-        }
-        w.ranges.resize(out_n);
 
         std::lock_guard lock(mutex_);
         w.modes.reserve(w.ranges.size());
@@ -375,6 +489,10 @@ namespace ame::platform
                     write_tracker_os::disarm(w.ranges[i].addr, w.ranges[i].size, w.modes[i]);
                 }
                 return 0;
+            }
+            if (m == WriteTracking::uffd_wp)
+            {
+                insertInterval(armed_intervals_, r.addr, r.addr + r.size);
             }
             w.modes.push_back(m);
         }
@@ -390,6 +508,174 @@ namespace ame::platform
         spans_dirty_ = true;
         watches_.emplace(id, std::move(w));
         return id;
+    }
+
+    void WriteTracker::watchBatch(std::span<const std::vector<WriteRange>> batch_ranges, std::span<WatchId> out_ids)
+    {
+        std::fill(out_ids.begin(), out_ids.end(), WatchId{0});
+        const size_t count = std::min(batch_ranges.size(), out_ids.size());
+        if (count == 0 || mode_ == WriteTracking::none)
+        {
+            return;
+        }
+
+        const uint64_t page = write_tracker_os::pageSize();
+        const bool uffd_mode = (mode_ == WriteTracking::uffd_wp);
+        std::vector<WatchState> states(count);
+        size_t total_ranges = 0;
+        for (size_t i = 0; i < count; ++i)
+        {
+            states[i].ranges = normalizeRanges(batch_ranges[i], page, uffd_mode);
+            total_ranges += states[i].ranges.size();
+        }
+        if (total_ranges == 0)
+        {
+            return;
+        }
+
+        std::vector<Interval> merged_spans;
+        if (uffd_mode)
+        {
+            merged_spans.reserve(total_ranges);
+            for (const WatchState& s : states)
+            {
+                for (const WriteRange& r : s.ranges)
+                {
+                    merged_spans.push_back({r.addr, r.addr + r.size});
+                }
+            }
+            std::sort(merged_spans.begin(), merged_spans.end(), [](const Interval& a, const Interval& b) {
+                return a.start < b.start || (a.start == b.start && a.end < b.end);
+            });
+            size_t merged_n = 0;
+            for (const Interval& iv : merged_spans)
+            {
+                if (merged_n > 0 && iv.start <= merged_spans[merged_n - 1].end)
+                {
+                    merged_spans[merged_n - 1].end = std::max(merged_spans[merged_n - 1].end, iv.end);
+                }
+                else
+                {
+                    merged_spans[merged_n++] = iv;
+                }
+            }
+            merged_spans.resize(merged_n);
+        }
+
+        std::lock_guard lock(mutex_);
+        if (uffd_mode)
+        {
+            std::vector<Interval> failed_spans;
+            for (const Interval& span : merged_spans)
+            {
+                if (write_tracker_os::arm(span.start, span.end - span.start) == WriteTracking::uffd_wp)
+                {
+                    insertInterval(armed_intervals_, span.start, span.end);
+                }
+                else
+                {
+                    failed_spans.push_back(span);
+                }
+            }
+
+            for (size_t i = 0; i < count; ++i)
+            {
+                WatchState& s = states[i];
+                if (s.ranges.empty())
+                {
+                    continue;
+                }
+                if (failed_spans.empty())
+                {
+                    s.modes.assign(s.ranges.size(), WriteTracking::uffd_wp);
+                    continue;
+                }
+                bool ok = true;
+                s.modes.reserve(s.ranges.size());
+                for (const WriteRange& r : s.ranges)
+                {
+                    const uint64_t r_end = r.addr + r.size;
+                    if (!intersectsInterval(failed_spans, r.addr, r_end))
+                    {
+                        s.modes.push_back(WriteTracking::uffd_wp);
+                        continue;
+                    }
+                    const WriteTracking m = write_tracker_os::arm(r.addr, r.size);
+                    if (m == WriteTracking::none)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    if (m == WriteTracking::uffd_wp)
+                    {
+                        insertInterval(armed_intervals_, r.addr, r_end);
+                    }
+                    s.modes.push_back(m);
+                }
+                if (!ok)
+                {
+                    s.modes.clear();
+                }
+            }
+        }
+        else
+        {
+            for (size_t i = 0; i < count; ++i)
+            {
+                WatchState& s = states[i];
+                if (s.ranges.empty())
+                {
+                    continue;
+                }
+                s.modes.reserve(s.ranges.size());
+                bool ok = true;
+                for (const WriteRange& r : s.ranges)
+                {
+                    const WriteTracking m = write_tracker_os::arm(r.addr, r.size);
+                    if (m == WriteTracking::none)
+                    {
+                        for (size_t k = 0; k < s.modes.size(); ++k)
+                        {
+                            write_tracker_os::disarm(s.ranges[k].addr, s.ranges[k].size, s.modes[k]);
+                        }
+                        s.modes.clear();
+                        ok = false;
+                        break;
+                    }
+                    s.modes.push_back(m);
+                }
+                if (!ok)
+                {
+                    continue;
+                }
+            }
+        }
+
+        bool any_added = false;
+        for (size_t i = 0; i < count; ++i)
+        {
+            WatchState& s = states[i];
+            if (s.ranges.empty() || s.modes.size() != s.ranges.size())
+            {
+                continue;
+            }
+            s.live_epoch = epoch_;
+            const WatchId id = next_id_++;
+            for (const WriteRange& r : s.ranges)
+            {
+                const uint64_t r_end = r.addr + r.size;
+                insertIndexEntryLocked(r.addr, r_end, id);
+                subtractInterval(hot_unwatched_gaps_, r.addr, r_end);
+                subtractInterval(seen_unwatched_gaps_, r.addr, r_end);
+            }
+            watches_.emplace(id, std::move(s));
+            out_ids[i] = id;
+            any_added = true;
+        }
+        if (any_added)
+        {
+            spans_dirty_ = true;
+        }
     }
 
     void WriteTracker::unwatch(WatchId id) noexcept
@@ -465,6 +751,7 @@ namespace ame::platform
             // This unwatched gap range showed up dirty at least twice, so it is an actively written CPU buffer.
             // Remove WP immediately so future CPU writes take zero faults, and exclude it from gap bridging.
             write_tracker_os::unprotect(start, end - start);
+            subtractInterval(armed_intervals_, start, end);
             subtractInterval(seen_unwatched_gaps_, start, end);
             const uint64_t touch_lo = start > 0 ? start - 1 : 0;
             const uint64_t touch_hi = end < UINT64_MAX ? end + 1 : UINT64_MAX;
@@ -550,6 +837,7 @@ namespace ame::platform
         for (const Interval& g : bad_gaps)
         {
             subtractInterval(registered_regions_, g.start, g.end);
+            subtractInterval(armed_intervals_, g.start, g.end);
             subtractInterval(hot_unwatched_gaps_, g.start, g.end);
             subtractInterval(seen_unwatched_gaps_, g.start, g.end);
             spans_dirty_ = true;
@@ -658,13 +946,21 @@ namespace ame::platform
                 }
                 written = true;
                 markOverlappingLocked(id, r.addr, r.size);
-                if (!rearmed)
+                const uint64_t r_end = r.addr + r.size;
+                if (rearmed)
+                {
+                    if (w.modes[i] == WriteTracking::uffd_wp)
+                    {
+                        insertInterval(armed_intervals_, r.addr, r_end);
+                    }
+                }
+                else
                 {
                     // The underlying VMA was unmapped or cannot be re-registered: detach the dead range from
                     // the index and registered_regions_ so it cannot poison coalesced harvest() spans.
-                    const uint64_t r_end = r.addr + r.size;
                     eraseIndexEntryLocked(r.addr, r_end, id);
                     subtractInterval(registered_regions_, r.addr, r_end);
+                    subtractInterval(armed_intervals_, r.addr, r_end);
                     subtractInterval(hot_unwatched_gaps_, r.addr, r_end);
                     subtractInterval(seen_unwatched_gaps_, r.addr, r_end);
                     w.modes[i] = WriteTracking::none;
@@ -679,6 +975,10 @@ namespace ame::platform
             }
             for (const WriteRange& run : runs)
             {
+                if (w.modes[i] == WriteTracking::uffd_wp)
+                {
+                    insertInterval(armed_intervals_, run.addr, run.addr + run.size);
+                }
                 written = true;
                 markOverlappingLocked(id, run.addr, run.size);
             }
@@ -747,6 +1047,7 @@ namespace ame::platform
             }
             for (const WriteRange& run : runs)
             {
+                insertInterval(armed_intervals_, run.addr, run.addr + run.size);
                 if (!markOverlappingLocked(0, run.addr, run.size))
                 {
                     if (stats)

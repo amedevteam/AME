@@ -10,6 +10,7 @@
 #include <cstring>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ame::shader
 {
@@ -189,6 +190,8 @@ namespace ame::shader
                 phi_of_id_.assign(bound_, kNone);
                 def_inst_.assign(bound_, kNone);
                 in_function_.assign(m.insts.size(), 0u);
+                dead_store_.assign(m.insts.size(), 0u);
+                std::unordered_set<uint32_t> int32_types;
                 bool inside = false;
                 for (uint32_t i = 0; i < m.insts.size(); ++i)
                 {
@@ -198,6 +201,27 @@ namespace ame::shader
                     else if (ins.opcode == spv::OpFunctionEnd) inside = false;
                     else if (inside) in_function_[i] = 1u;
                     if (ins.opcode == spv::OpTypePointer) pointer_class_.emplace(ins.result_id, word(ins, 2));
+                    else if (ins.opcode == spv::OpTypeBool && bool_type_id_ == 0u)
+                    {
+                        bool_type_id_ = ins.result_id;
+                    }
+                    else if (ins.opcode == spv::OpTypeInt && ins.num_words >= 4u && word(ins, 2) == 32u)
+                    {
+                        int32_types.insert(ins.result_id);
+                    }
+                    else if (ins.opcode == spv::OpConstantTrue && const_true_id_ == 0u)
+                    {
+                        const_true_id_ = ins.result_id;
+                    }
+                    else if (ins.opcode == spv::OpConstantFalse && const_false_id_ == 0u)
+                    {
+                        const_false_id_ = ins.result_id;
+                    }
+                    else if (ins.opcode == spv::OpConstant && ins.num_words == 4u &&
+                             int32_types.count(ins.type_id) != 0u)
+                    {
+                        const_u32_.emplace(ins.result_id, word(ins, 3));
+                    }
                 }
                 // Decorations such as NonUniform belong to one instruction, so decorated values are never shared.
                 decorated_.assign(bound_, 0u);
@@ -263,7 +287,8 @@ namespace ame::shader
                 uint32_t type{0}; // pointee
                 uint32_t init{0}; // 0 without an initializer
                 bool promoted{true};
-                bool global{false}; // loaded in some block before being stored there
+                bool scalar_mem{true}; // only plain OpLoad/OpStore (no address-taking), safe for local forwarding
+                bool global{false};    // loaded in some block before being stored there
             };
 
             struct Phi
@@ -291,6 +316,8 @@ namespace ame::shader
                 repl_.push_back(0u);
                 var_of_id_.push_back(kNone);
                 phi_of_id_.push_back(kNone);
+                def_inst_.push_back(kNone);
+                decorated_.push_back(0u);
                 return id;
             }
 
@@ -360,6 +387,7 @@ namespace ame::shader
                         if (v != kNone && !isPointerUse(ins, pos) && !isAnnotation(ins.opcode))
                         {
                             vars_[v].promoted = false;
+                            vars_[v].scalar_mem = false;
                         }
                     }
                 }
@@ -369,6 +397,12 @@ namespace ame::shader
             {
                 const uint32_t v = var_of_id_[ptr];
                 return (v != kNone && vars_[v].promoted) ? v : kNone;
+            }
+
+            uint32_t keptScalarVar(uint32_t ptr) const
+            {
+                const uint32_t v = var_of_id_[ptr];
+                return (v != kNone && !vars_[v].promoted && vars_[v].scalar_mem) ? v : kNone;
             }
 
             // Per function: blocks, CFG, dominators, phi placement and renaming.
@@ -621,6 +655,12 @@ namespace ame::shader
                     undo.emplace_back(v, cur[v]);
                     cur[v] = value;
                 };
+                std::vector<uint32_t> local_val(vars_.size(), 0u);
+                std::vector<uint32_t> local_last_store(vars_.size(), kNone);
+                std::vector<uint32_t> local_touched;
+                const auto touch_local = [&](uint32_t v) {
+                    if (local_val[v] == 0u && local_last_store[v] == kNone) local_touched.push_back(v);
+                };
                 vn_.clear();
                 vn_undo_.clear();
                 while (!stack.empty())
@@ -640,6 +680,23 @@ namespace ame::shader
                     }
                     stack.push_back({b, true, undo.size(), vn_undo_.size()});
                     block_vn_.clear();
+                    for (const uint32_t v : local_touched)
+                    {
+                        local_val[v] = 0u;
+                        local_last_store[v] = kNone;
+                    }
+                    local_touched.clear();
+                    if (b == 0u)
+                    {
+                        for (uint32_t v : fn_vars)
+                        {
+                            if (!vars_[v].promoted && vars_[v].scalar_mem && vars_[v].init != 0u)
+                            {
+                                touch_local(v);
+                                local_val[v] = vars_[v].init;
+                            }
+                        }
+                    }
                     for (uint32_t k = 0; k < block_phis.size(b); ++k)
                     {
                         const Phi& p = phis_[block_phis.at(b)[k]];
@@ -648,21 +705,54 @@ namespace ame::shader
                     for (uint32_t j = block_first[b]; j <= block_last[b]; ++j)
                     {
                         const auto& ins = m_.insts[j];
-                        if (ins.opcode == spv::OpLoad)
+                        if (ins.opcode == spv::OpLoad && ins.num_words == 4u)
                         {
                             if (const uint32_t v = promotedVar(word(ins, 3)); v != kNone)
                             {
                                 repl_[ins.result_id] = cur[v];
                             }
+                            else if (const uint32_t kv = keptScalarVar(word(ins, 3)); kv != kNone)
+                            {
+                                if (local_val[kv] != 0u)
+                                {
+                                    repl_[ins.result_id] = local_val[kv];
+                                }
+                                else
+                                {
+                                    touch_local(kv);
+                                    local_val[kv] = ins.result_id;
+                                }
+                            }
                         }
-                        else if (ins.opcode == spv::OpStore)
+                        else if (ins.opcode == spv::OpStore && ins.num_words == 3u)
                         {
                             if (const uint32_t v = promotedVar(word(ins, 1)); v != kNone)
                             {
                                 set_cur(v, resolve(word(ins, 2)));
                             }
+                            else if (const uint32_t kv = keptScalarVar(word(ins, 1)); kv != kNone)
+                            {
+                                const uint32_t val = resolve(word(ins, 2));
+                                if (local_val[kv] == val)
+                                {
+                                    dead_store_[j] = 1u;
+                                }
+                                else
+                                {
+                                    if (local_last_store[kv] != kNone)
+                                    {
+                                        dead_store_[local_last_store[kv]] = 1u;
+                                    }
+                                    touch_local(kv);
+                                    local_val[kv] = val;
+                                    local_last_store[kv] = j;
+                                }
+                            }
                         }
-                        if (ins.result_id != 0u && repl_[ins.result_id] == 0u) valueNumber(j);
+                        if (ins.result_id != 0u && repl_[ins.result_id] == 0u)
+                        {
+                            if (!simplifyInst(j)) valueNumber(j);
+                        }
                     }
                     for (const auto& e : block_vn_) vnErase(e);
                     const uint32_t label = m_.insts[block_first[b]].result_id;
@@ -798,6 +888,129 @@ namespace ame::shader
                 key[ins.type_id != 0u ? 2u : 1u] = 0u;
             }
 
+            bool simplifyInst(uint32_t j)
+            {
+                const auto& ins = m_.insts[j];
+                if (decorated_[ins.result_id]) return false;
+                uint32_t r = 0u;
+                switch (ins.opcode)
+                {
+                case spv::OpSelect:
+                {
+                    if (ins.num_words != 6u) break;
+                    const uint32_t c = resolve(word(ins, 3));
+                    const uint32_t t = resolve(word(ins, 4));
+                    const uint32_t f = resolve(word(ins, 5));
+                    if (c == const_true_id_ && const_true_id_ != 0u) r = t;
+                    else if (c == const_false_id_ && const_false_id_ != 0u) r = f;
+                    else if (t == f) r = t;
+                    break;
+                }
+                case spv::OpLogicalNot:
+                {
+                    if (ins.num_words != 4u) break;
+                    const uint32_t x = resolve(word(ins, 3));
+                    if (x == const_true_id_ && const_false_id_ != 0u) r = const_false_id_;
+                    else if (x == const_false_id_ && const_true_id_ != 0u) r = const_true_id_;
+                    else if (def_inst_[x] != kNone && m_.insts[def_inst_[x]].opcode == spv::OpLogicalNot &&
+                             m_.insts[def_inst_[x]].num_words == 4u)
+                    {
+                        r = resolve(word(m_.insts[def_inst_[x]], 3));
+                    }
+                    break;
+                }
+                case spv::OpLogicalAnd:
+                {
+                    if (ins.num_words != 5u) break;
+                    const uint32_t a = resolve(word(ins, 3));
+                    const uint32_t b = resolve(word(ins, 4));
+                    if (a == const_true_id_ && const_true_id_ != 0u) r = b;
+                    else if (b == const_true_id_ && const_true_id_ != 0u) r = a;
+                    else if ((a == const_false_id_ || b == const_false_id_) && const_false_id_ != 0u)
+                    {
+                        r = const_false_id_;
+                    }
+                    else if (a == b) r = a;
+                    break;
+                }
+                case spv::OpLogicalOr:
+                {
+                    if (ins.num_words != 5u) break;
+                    const uint32_t a = resolve(word(ins, 3));
+                    const uint32_t b = resolve(word(ins, 4));
+                    if (a == const_false_id_ && const_false_id_ != 0u) r = b;
+                    else if (b == const_false_id_ && const_false_id_ != 0u) r = a;
+                    else if ((a == const_true_id_ || b == const_true_id_) && const_true_id_ != 0u) r = const_true_id_;
+                    else if (a == b) r = a;
+                    break;
+                }
+                case spv::OpIEqual:
+                case spv::OpINotEqual:
+                {
+                    if (ins.num_words != 5u || ins.type_id != bool_type_id_ || const_true_id_ == 0u ||
+                        const_false_id_ == 0u)
+                    {
+                        break;
+                    }
+                    const uint32_t a = resolve(word(ins, 3));
+                    const uint32_t b = resolve(word(ins, 4));
+                    const bool is_eq = (ins.opcode == spv::OpIEqual);
+                    if (a == b)
+                    {
+                        r = is_eq ? const_true_id_ : const_false_id_;
+                    }
+                    else
+                    {
+                        const auto ca = const_u32_.find(a);
+                        const auto cb = const_u32_.find(b);
+                        if (ca != const_u32_.end() && cb != const_u32_.end())
+                        {
+                            const bool eq = (ca->second == cb->second);
+                            r = (eq == is_eq) ? const_true_id_ : const_false_id_;
+                        }
+                    }
+                    break;
+                }
+                case spv::OpBitcast:
+                {
+                    if (ins.num_words != 4u) break;
+                    const uint32_t x = resolve(word(ins, 3));
+                    const uint32_t dx = def_inst_[x];
+                    if (dx != kNone)
+                    {
+                        const auto& di = m_.insts[dx];
+                        if (di.type_id == ins.type_id)
+                        {
+                            r = x;
+                        }
+                        else if (di.opcode == spv::OpBitcast && di.num_words == 4u)
+                        {
+                            const uint32_t orig = resolve(word(di, 3));
+                            if (def_inst_[orig] != kNone && m_.insts[def_inst_[orig]].type_id == ins.type_id)
+                            {
+                                r = orig;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case spv::OpGroupNonUniformAny:
+                {
+                    if (ins.num_words != 5u) break;
+                    const uint32_t pred = resolve(word(ins, 4));
+                    if (pred == const_true_id_ && const_true_id_ != 0u) r = const_true_id_;
+                    else if (pred == const_false_id_ && const_false_id_ != 0u) r = const_false_id_;
+                    break;
+                }
+                default:
+                    break;
+                }
+                if (r == 0u) return false;
+                repl_[ins.result_id] = r;
+                ++shared_;
+                return true;
+            }
+
             void valueNumber(uint32_t j)
             {
                 const auto& ins = m_.insts[j];
@@ -888,12 +1101,16 @@ namespace ame::shader
                 const auto replaced = [&](const Instruction& ins) {
                     return ins.result_id != 0u && repl_[ins.result_id] != 0u;
                 };
+                const auto kept_scalar_load = [&](const Instruction& ins) {
+                    return ins.opcode == spv::OpLoad && ins.num_words == 4u && keptScalarVar(word(ins, 3)) != kNone;
+                };
                 for (uint32_t i = 0; i < m_.insts.size(); ++i)
                 {
                     const auto& ins = m_.insts[i];
-                    if (!in_function_[i] || promotedAccess(ins) || replaced(ins)) continue;
+                    if (!in_function_[i] || promotedAccess(ins) || dead_store_[i] != 0u || replaced(ins)) continue;
                     if (ins.opcode == spv::OpLabel || ins.opcode == spv::OpFunctionParameter ||
-                        ins.opcode == spv::OpVariable || purity(ins) == PureKind::effect)
+                        ins.opcode == spv::OpVariable ||
+                        (purity(ins) == PureKind::effect && !kept_scalar_load(ins)))
                     {
                         live_[i] = 1u;
                         work.push_back(i);
@@ -974,9 +1191,14 @@ namespace ame::shader
             std::vector<uint32_t> phi_of_id_{}; // id -> index into phis_
             std::vector<uint32_t> def_inst_{};   // id -> defining instruction
             std::vector<uint8_t> in_function_{}; // instruction inside a function body
+            std::vector<uint8_t> dead_store_{};  // overwritten/redundant stores on unpromoted Function variables
             std::vector<uint8_t> live_{};
             std::vector<uint8_t> decorated_{};
             std::vector<uint32_t> volatile_{}; // ids decorated Volatile
+            uint32_t bool_type_id_{0};
+            uint32_t const_true_id_{0};
+            uint32_t const_false_id_{0};
+            std::unordered_map<uint32_t, uint32_t> const_u32_{};
             std::unordered_map<uint32_t, uint32_t> pointer_class_{}; // pointer type -> storage class
             std::unordered_multimap<uint64_t, uint32_t> vn_{};      // value key hash -> instruction
             std::vector<VnEntry> vn_undo_{};

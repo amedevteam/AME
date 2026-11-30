@@ -302,6 +302,7 @@ namespace ame::xbox::d3d12
             f.subgroup64 = !force_subgroup32_ && supportsSubgroupSize(64) &&
                            (subgroup_size_stages_ & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
             f.texel_buffers = texel_buffers_;
+            f.per_thread_wave_ops = true;
             return f;
         }
         // RADV: fragment shaders must not read gl_HelperInvocation up front (GraphicsPipeline.cpp).
@@ -371,6 +372,10 @@ namespace ame::xbox::d3d12
         // one host mapping (xmem's per-chunk views). Ranges remapped page by page are imported through it.
         using PageSource = std::function<bool(uint64_t va, size_t pages, VkHostPage* host_pages)>;
         void setPageSource(PageSource source) { page_source_ = std::move(source); }
+        // Called outside import_mutex_ whenever RADV creates a new amdgpu userptr (HOST_ALLOCATION_BIT_EXT) import
+        // over [va, va + size), so uffd_wp watchers can detach before hmm_range_fault ping-pongs with write-protect.
+        using HostImportHook = std::function<void(uint64_t va, uint64_t size)>;
+        void setHostImportHook(HostImportHook hook) { host_import_hook_ = std::move(hook); }
         // The physical page at `host` was freed: its import goes once the work submitted so far completes.
         void releaseHostPage(uint64_t host);
 
@@ -391,6 +396,7 @@ namespace ame::xbox::d3d12
         // Waits until `queue` has finished the work submitted to it so far (no external synchronization needed).
         bool waitSubmitted(VkQueueState& queue, uint64_t timeout_ns);
         bool waitValue(VkQueueState& queue, uint64_t value, uint64_t timeout_ns);
+        bool waitSemaphores(std::span<const std::pair<VkSemaphore, uint64_t>> waits, uint64_t timeout_ns);
         // For a queue whose work has not completed for a long time: some drivers (NVIDIA) report a GPU fault only to
         // the next submission, so an empty one asks. True when the device is lost.
         bool probeDeviceLost(VkQueueState& queue);
@@ -675,6 +681,7 @@ namespace ame::xbox::d3d12
         const volatile uint32_t* markers_{nullptr}; // mapped, one per queue
         std::atomic<bool> lost_{false};
         std::function<void()> lost_hook_{};
+        HostImportHook host_import_hook_{};
         uint32_t resolves_since_reap_{0};
         std::map<uint64_t, FailedImport> failed_{}; // keyed by base
         ImportFailure last_failure_{ImportFailure::none};

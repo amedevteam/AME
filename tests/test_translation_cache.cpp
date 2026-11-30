@@ -388,6 +388,52 @@ namespace
         const std::string_view id = sh::translatorBuildId();
         CHECK(id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string_view::npos);
     }
+
+    void testHashProgram()
+    {
+        auto digest_of = [](const sh::NativeProgram& p) {
+            ame::Md5 h;
+            d3d::TranslationCache::hashProgram(h, p);
+            return h.finish();
+        };
+
+        sh::NativeProgram a{};
+        a.stage = sh::HwStage::ps;
+        a.wave32 = false;
+        a.vgpr_count = 16;
+        a.sgpr_count = 32;
+        a.code = {0xBF810000u, 0xBF800000u};
+        a.root_layout.push_back({1u, 0u, 2u, 0u, 4u, 0u});
+        a.used_resources.push_back({2u, 1u, 4u, 0u, 8u, 8u, 4u, 0u});
+        a.graphics.cb_shader_mask = 0xFu;
+        a.graphics.ps_inputs.push_back({1u, 0u, 0xFu, 0u, 0u, 0u, 0u, 0u});
+        a.graphics.input_signature.push_back({"TEXCOORD", 0u, 0u, 3u, 0u, 0xFu, 0xFu, 0u});
+
+        sh::NativeProgram b = a;
+        CHECK(digest_of(a) == digest_of(b));
+
+        // Every semantic field affecting translation must change the digest.
+        sh::NativeProgram diff_stage = a;
+        diff_stage.stage = sh::HwStage::vs;
+        CHECK(digest_of(a) != digest_of(diff_stage));
+
+        sh::NativeProgram diff_code = a;
+        diff_code.code[1] ^= 1u;
+        CHECK(digest_of(a) != digest_of(diff_code));
+
+        sh::NativeProgram diff_root = a;
+        diff_root.root_layout[0].table_offset_dwords = 4u;
+        CHECK(digest_of(a) != digest_of(diff_root));
+
+        sh::NativeProgram diff_sig = a;
+        diff_sig.graphics.input_signature[0].semantic_name = "COLOR";
+        CHECK(digest_of(a) != digest_of(diff_sig));
+
+        sh::NativeProgram diff_mrt = a;
+        diff_mrt.graphics.mrt_patches[0].offset_dwords = 1u;
+        diff_mrt.graphics.mrt_patches[0].variants[0][0] = 0x12345678u;
+        CHECK(digest_of(a) != digest_of(diff_mrt));
+    }
 } // namespace
 
 int main()
@@ -396,6 +442,7 @@ int main()
     testSerialize();
     testCache();
     testEnvironmentListed();
+    testHashProgram();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

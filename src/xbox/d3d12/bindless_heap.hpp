@@ -70,6 +70,9 @@ namespace ame::xbox::d3d12
         // Marks pool slots overlapping [va, va + size) stale after physical-page remapping (CopyPageMappingsX /
         // XMemMapPhysicalPages) so live virtual textures refresh on the next sync.
         void onMappingChanged(uint64_t va, uint64_t size);
+        // Detaches uffd_wp heap-chunk watches overlapping a newly created RADV host-pointer (userptr) BO so
+        // PAGEMAP_SCAN never trips amdgpu_mn_invalidate_node() on shader-visible descriptor heaps.
+        void onHostPointerImported(uint64_t va, uint64_t size);
 
         // Allocates a unique per-submission token so each heap scans page write-tracking at most once per submission.
         uint64_t nextSyncToken() noexcept;
@@ -192,6 +195,7 @@ namespace ame::xbox::d3d12
         void indexResourceSlotVaLocked(uint32_t pool_slot, uint64_t va, uint64_t end);
         void unindexResourceSlotVaLocked(uint32_t pool_slot);
         void refreshExcludedRangesLocked(HeapMirror& m, std::vector<uint32_t>& retired);
+        void applyHostPointerImportsLocked();
         void scanHeapWritesLocked(HeapMirror& m, bool use_harvested);
         void refreshStaleResourceSlotsLocked(std::vector<uint32_t>& touched_image_slots,
                                              uint32_t* refreshed_buffers_out = nullptr);
@@ -261,5 +265,10 @@ namespace ame::xbox::d3d12
 
         // Registered shader-visible heaps keyed by guest base VA.
         std::map<uint64_t, std::unique_ptr<HeapMirror>> heaps_{};
+
+        // Pending host-pointer (userptr) import notifications queued outside mutex_ from VkBackend::resolve().
+        std::mutex host_imports_mutex_{};
+        std::vector<platform::WriteRange> pending_host_imports_{};
+        std::atomic<bool> host_imports_pending_{false};
     };
 } // namespace ame::xbox::d3d12

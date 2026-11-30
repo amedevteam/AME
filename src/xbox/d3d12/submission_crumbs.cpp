@@ -84,7 +84,20 @@ namespace ame::xbox::d3d12
                 const size_t end = sub.marks[i].programs_end;
                 const size_t first = std::min<size_t>(i == 0 ? 0 : sub.marks[i - 1].programs_end, end > 0 ? end - 1 : 0);
                 const GpuMark& m = sub.marks[i];
-                AME_LOG_ERROR("d3d12_xs", "    command %zu: op %u (counts %u %u %u), programs:%s", i + 1,
+                size_t piece_lo = i;
+                while (piece_lo > 0 && sub.marks[piece_lo - 1].piece_index == m.piece_index)
+                {
+                    --piece_lo;
+                }
+                size_t piece_hi = i;
+                while (piece_hi + 1 < sub.marks.size() && sub.marks[piece_hi + 1].piece_index == m.piece_index)
+                {
+                    ++piece_hi;
+                }
+                AME_LOG_ERROR("d3d12_xs",
+                              "    command %zu (piece %u, cmds %zu..%zu, open_queries %u): op %u (counts %u %u %u), "
+                              "programs:%s",
+                              i + 1, m.piece_index, piece_lo + 1, piece_hi + 1, m.open_queries,
                               static_cast<unsigned>(m.op), m.args[0], m.args[1], m.args[2],
                               programHashes(sub.programs, first, end).c_str());
                 if (m.indirect_snapshot != 0)

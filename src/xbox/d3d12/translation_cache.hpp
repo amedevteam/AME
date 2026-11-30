@@ -20,8 +20,8 @@ namespace ame::xbox::d3d12
     class TranslationCache
     {
       public:
-        // Small RDNA2 programs translate in microseconds — faster than flat-directory stat/open/zlib I/O.
-        static constexpr size_t kDefaultMinCodeBytes = 4096;
+        // Tiny RDNA2 programs (< 256 instructions) translate in microseconds — faster than disk I/O.
+        static constexpr size_t kDefaultMinCodeBytes = 1024;
 
         // Until opened (or with an empty directory) nothing is loaded or stored.
         void open(std::filesystem::path dir, std::string_view build_id);
@@ -33,6 +33,9 @@ namespace ame::xbox::d3d12
         // bytes and the stage's options): the kind of translation, the translator's environment switches and the
         // target features. The translator build is checked separately, so a rebuild replaces entries in place.
         static Md5 keyBase(std::string_view kind, const shader::TargetFeatures& features);
+        // Canonical lossless hash of an extracted NativeProgram (machine code + FSSM metadata + D3D signatures),
+        // independent of DXBC container headers/names so duplicate shaders across containers share one translation.
+        static void hashProgram(Md5& h, const shader::NativeProgram& program);
 
         // The cached result for `key`, else translate()'s (std::optional<T>), which is stored when it succeeds.
         // Programs smaller than `min_code_bytes_` bypass disk reads and writes completely.

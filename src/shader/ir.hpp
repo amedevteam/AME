@@ -83,6 +83,7 @@ namespace ame::shader::ir
         nop,
         endpgm,
         barrier,
+        wait_vscnt,
         branch,
         cbranch_scc0,
         cbranch_scc1,

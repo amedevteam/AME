@@ -1324,6 +1324,61 @@ namespace ame::xbox::d3d12
         }
     }
 
+    void BindlessHeapSystem::onHostPointerImported(uint64_t va, uint64_t size)
+    {
+        if (va == 0 || size == 0)
+        {
+            return;
+        }
+        std::lock_guard lock(host_imports_mutex_);
+        pending_host_imports_.push_back({va, size});
+        host_imports_pending_.store(true, std::memory_order_release);
+    }
+
+    void BindlessHeapSystem::applyHostPointerImportsLocked()
+    {
+        if (!host_imports_pending_.load(std::memory_order_acquire))
+        {
+            return;
+        }
+
+        std::vector<platform::WriteRange> host_imports;
+        {
+            std::lock_guard lock(host_imports_mutex_);
+            host_imports.swap(pending_host_imports_);
+            host_imports_pending_.store(false, std::memory_order_relaxed);
+        }
+        if (host_imports.empty())
+        {
+            return;
+        }
+
+        platform::WriteTracker& tracker = platform::WriteTracker::instance();
+        std::vector<platform::WriteTracker::WatchId> overlapping;
+        tracker.watchesOverlapping(host_imports, overlapping);
+        if (!overlapping.empty())
+        {
+            std::unordered_set<platform::WriteTracker::WatchId> hit(overlapping.begin(), overlapping.end());
+            for (auto& [base_va, mirror_ptr] : heaps_)
+            {
+                HeapMirror& m = *mirror_ptr;
+                for (HeapChunk& ch : m.chunks)
+                {
+                    if (ch.watch != 0 && hit.contains(ch.watch))
+                    {
+                        tracker.unwatch(ch.watch);
+                        ch.watch = 0;
+                    }
+                }
+            }
+        }
+
+        for (const platform::WriteRange& hi : host_imports)
+        {
+            tracker.excludeBridgedRange(hi.addr, hi.size);
+        }
+    }
+
     void BindlessHeapSystem::refreshExcludedRangesLocked(HeapMirror& m, std::vector<uint32_t>& retired)
     {
         if (m.is_sampler || m.increment == 0u)
@@ -1602,6 +1657,7 @@ namespace ame::xbox::d3d12
         const size_t pending_before = pending_images.size();
         uint32_t dirty_slots_synced = 0;
         HeapMirror& m = *it->second;
+        applyHostPointerImportsLocked();
         std::vector<uint32_t> retired;
         refreshExcludedRangesLocked(m, retired);
         const auto t_excl = std::chrono::steady_clock::now();
@@ -1915,6 +1971,7 @@ namespace ame::xbox::d3d12
             return res;
         }
         HeapMirror& m = *it->second;
+        applyHostPointerImportsLocked();
         if (m.last_scanned_token != sync_token)
         {
             m.last_scanned_token = sync_token;

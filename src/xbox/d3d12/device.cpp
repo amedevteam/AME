@@ -22,6 +22,15 @@
 
 namespace ame::xbox::d3d12
 {
+    // Result of translating one compute DXBC program (shared by all compute PSOs using the same bytecode or program).
+    struct TranslatedCompute
+    {
+        shader::NativeProgram program{};
+        shader::CompiledCompute compiled{};
+        uint64_t spirv_hash{0};
+        std::vector<uint8_t> bytecode{}; // kept for AME_SHADER_DUMP only
+    };
+
     namespace
     {
         constexpr uint64_t kAllocGranularity = 64 * 1024;
@@ -361,8 +370,18 @@ namespace ame::xbox::d3d12
                 }
             }
         }
-        // Allocate outside dev.mutex / spill_mutex so XMem hooks cannot deadlock (R12).
-        auto* base = static_cast<uint8_t*>(guestAlloc(need));
+        // Allocate via xmemAllocDefault outside dev.mutex / spill_mutex: Translation::dispatch() can run on a
+        // host command-queue executor thread with no guest TEB, so spill chunks must never invoke title XMem hooks
+        // (R12). Prefer low_4gb so the spill VA fits within the 40-bit mask emitted by title compute shaders.
+        bool low_4gb = true;
+        uint64_t attrs = d3dAllocAttributes(need, true, 4u, 1u);
+        auto* base = static_cast<uint8_t*>(xmemAllocDefault(need, attrs));
+        if (!base)
+        {
+            low_4gb = false;
+            attrs = d3dAllocAttributes(need, false, 4u, 1u);
+            base = static_cast<uint8_t*>(xmemAllocDefault(need, attrs));
+        }
         if (!base)
         {
             return nullptr;
@@ -377,12 +396,21 @@ namespace ame::xbox::d3d12
         chunk->base = base;
         chunk->size = need;
         chunk->used = 0;
+        chunk->low_4gb = low_4gb;
         return chunk;
     }
 
     void Device::releaseSpillChunks(std::vector<std::unique_ptr<SpillChunk>> chunks)
     {
         constexpr size_t kMaxFreeSpillChunks = 64u;
+        for (auto& c : chunks)
+        {
+            if (c && c->used != 0)
+            {
+                std::memset(c->base, 0, c->used);
+                c->used = 0;
+            }
+        }
         std::vector<std::unique_ptr<SpillChunk>> excess;
         {
             std::lock_guard lock(spill_mutex);
@@ -392,7 +420,6 @@ namespace ame::xbox::d3d12
                 {
                     continue;
                 }
-                c->used = 0;
                 if (spill_free.size() < kMaxFreeSpillChunks)
                 {
                     spill_free.push_back(std::move(c));
@@ -405,12 +432,24 @@ namespace ame::xbox::d3d12
         }
         for (const auto& c : excess)
         {
+            const uint64_t va = reinterpret_cast<uint64_t>(c->base);
+            const uint64_t size = c->size;
+            const uint64_t attrs = d3dAllocAttributes(size, c->low_4gb, 4u, 1u);
+            void* ptr = c->base;
             {
                 std::lock_guard lock(mutex);
-                buffers.erase(reinterpret_cast<uint64_t>(c->base));
+                buffers.erase(va);
                 ++memory_generation;
             }
-            guestFree(c->base, c->size);
+            if (vk)
+            {
+                vk->forget(va, size);
+                vk->retireAfterQueues([ptr, attrs]() { xmemFreeDefault(ptr, attrs); });
+            }
+            else
+            {
+                xmemFreeDefault(ptr, attrs);
+            }
         }
     }
 
@@ -2340,59 +2379,96 @@ namespace ame::xbox::d3d12
             out->hardware_version = series_x ? kHardwareVersionScarlettAnaconda : kHardwareVersionScarlettLockhart;
         }
 
+        std::shared_ptr<const TranslatedCompute> translateCompute(Device& dev, const uint8_t* bytecode, size_t size)
+        {
+            const uint64_t bc_key = fnv1a(bytecode, size);
+            return dev.compute_translations.getOrCreate(bc_key, [&]() -> std::shared_ptr<const TranslatedCompute> {
+                std::string err;
+                const std::span<const uint8_t> bytecode_span(bytecode, size);
+                auto container = shader::DxbcContainer::parse(bytecode_span, &err);
+                auto programs = container ? shader::extractXboxPrograms(*container, &err) : std::nullopt;
+                const shader::NativeProgram* cs = nullptr;
+                if (programs)
+                {
+                    for (const auto& p : *programs)
+                    {
+                        if (p.stage == shader::HwStage::cs)
+                        {
+                            cs = &p;
+                            break;
+                        }
+                    }
+                }
+                if (!cs)
+                {
+                    AME_LOG_WARN("d3d12_xs", "CreateComputePipelineState: no native CS program (%s)", err.c_str());
+                    return nullptr;
+                }
+
+                const shader::TargetFeatures features = dev.vk->shaderFeatures();
+                Md5 h = TranslationCache::keyBase("compute", features);
+                TranslationCache::hashProgram(h, *cs);
+                const Md5Digest prog_key = h.finish();
+
+                return dev.compute_program_translations.getOrCreate(
+                    prog_key, [&]() -> std::shared_ptr<const TranslatedCompute> {
+                        noteUniqueTranslation();
+                        std::string compile_err;
+                        const size_t code_bytes = cs->code.size() * sizeof(uint32_t);
+                        auto compiled = dev.translation_store.getOrTranslate<shader::CompiledCompute>(
+                            prog_key, [&] { return shader::compileXboxCompute(*cs, &compile_err, features); },
+                            code_bytes);
+                        if (!compiled)
+                        {
+                            AME_LOG_WARN("d3d12_xs",
+                                         "CreateComputePipelineState: shader translation failed (CS %016llx): %s",
+                                         static_cast<unsigned long long>(shader::programCodeHash(cs->code)),
+                                         compile_err.c_str());
+                            shaderDumpRecord(*cs, bytecode_span, {},
+                                               compile_err.empty() ? "translation failed" : compile_err);
+                            return nullptr;
+                        }
+
+                        auto out = std::make_shared<TranslatedCompute>();
+                        out->program = *cs;
+                        out->compiled = std::move(*compiled);
+                        out->spirv_hash = fnv1a(out->compiled.spirv.words.data(),
+                                                out->compiled.spirv.words.size() * sizeof(uint32_t));
+                        if (shaderDumpEnabled())
+                        {
+                            out->bytecode.assign(bytecode_span.begin(), bytecode_span.end());
+                            shaderDumpRecord(out->program, bytecode_span, out->compiled.spirv.words, {});
+                        }
+                        return out;
+                    });
+            });
+        }
+
         // Builds the Vulkan side of a compute PSO. A program that does not translate yet still yields a PSO
         // (logged) whose dispatches are skipped, so titles keep booting.
         void buildComputePipeline(Device& dev, PipelineStateObj& pso, const uint8_t* bytecode, size_t size)
         {
-            std::string err;
-            auto container = shader::DxbcContainer::parse(std::span<const uint8_t>(bytecode, size), &err);
-            auto programs = container ? shader::extractXboxPrograms(*container, &err) : std::nullopt;
-            const shader::NativeProgram* cs = nullptr;
-            if (programs)
+            auto tc = translateCompute(dev, bytecode, size);
+            if (!tc)
             {
-                for (const auto& p : *programs)
-                {
-                    if (p.stage == shader::HwStage::cs)
-                    {
-                        cs = &p;
-                        break;
-                    }
-                }
-            }
-            if (!cs)
-            {
-                AME_LOG_WARN("d3d12_xs", "CreateComputePipelineState: no native CS program (%s)", err.c_str());
                 return;
             }
-            pso.program = *cs;
-            pso.wave_size = cs->wave32 ? 32 : 64;
-            if (cs->wave32)
+            pso.program = tc->program;
+            pso.wave_size = tc->program.wave32 ? 32 : 64;
+            if (tc->program.wave32)
             {
                 pso.g.packet[4] |= kComputePsoWave32Flag;
             }
-            const shader::TargetFeatures features = dev.vk->shaderFeatures();
-            const std::span<const uint8_t> bytecode_span(bytecode, size);
-            const Md5Digest key = TranslationCache::keyBase("compute", features).update(bytecode_span).finish();
-            auto compiled = dev.translation_store.getOrTranslate<shader::CompiledCompute>(
-                key, [&] { return shader::compileXboxCompute(*cs, &err, features); }, cs->code.size());
-            if (!compiled)
-            {
-                AME_LOG_WARN("d3d12_xs", "CreateComputePipelineState: shader translation failed (CS %016llx): %s",
-                             static_cast<unsigned long long>(shader::programCodeHash(cs->code)), err.c_str());
-                shaderDumpRecord(*cs, bytecode_span, {}, err.empty() ? "translation failed" : err);
-                return;
-            }
-            const shader::CompiledSpirv* spirv = &compiled->spirv;
-            shaderDumpRecord(*cs, bytecode_span, spirv->words, {});
-            pso.plan = std::move(compiled->plan);
+            const shader::CompiledSpirv* spirv = &tc->compiled.spirv;
+            pso.plan = tc->compiled.plan;
 
             VkBackend& vk = *dev.vk;
             // Without 64-wide subgroups wave64 programs come out dual-banked for 32-wide ones.
             pso.wave_size = spirv->subgroup_size;
             if (!vk.supportsSubgroupSize(pso.wave_size))
             {
-                AME_LOG_WARN("d3d12_xs", "CreateComputePipelineState: %s cannot run wave%u code", vk.deviceName().c_str(),
-                             pso.wave_size);
+                AME_LOG_WARN("d3d12_xs", "CreateComputePipelineState: %s cannot run wave%u code",
+                             vk.deviceName().c_str(), pso.wave_size);
                 return;
             }
 
@@ -2431,11 +2507,11 @@ namespace ame::xbox::d3d12
                 layout_key = fnv1a(&bindless_flags, sizeof(bindless_flags), layout_key);
             }
             const VkDescriptorSetLayout res_heap_layout =
-                pso.has_bindless_resources ? dev.bindless->resourceSetLayout() : VK_NULL_HANDLE;
+                pso.has_bindless_resources ? dev.bindless_res_set_layout : VK_NULL_HANDLE;
             const VkDescriptorSetLayout smp_heap_layout =
-                pso.has_bindless_samplers ? dev.bindless->samplerSetLayout() : VK_NULL_HANDLE;
-            // User SGPR values (root tables, constants) are pushed for every dispatch; see command_list.cpp.
-            VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, kUserDataDwords * 4};
+                pso.has_bindless_samplers ? dev.bindless_smp_set_layout : VK_NULL_HANDLE;
+            // User SGPR values (root tables, constants) plus DispatchX thread-dimension bounds; see command_execute.cpp.
+            VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, kComputePushDwords * 4};
             std::array<VkDescriptorSetLayout, kComputeSets> pipeline_sets{};
             const uint32_t pipeline_set_count = any_bindless ? kComputeSets : 1u;
             {
@@ -2524,7 +2600,7 @@ namespace ame::xbox::d3d12
             si.pPushConstantRanges = &pc;
 
             // Identically defined set layouts are interchangeable, so the binding definitions stand in for the layout.
-            uint64_t shader_key = fnv1a(spirv->words.data(), spirv->words.size() * sizeof(uint32_t));
+            uint64_t shader_key = tc->spirv_hash;
             shader_key = fnv1a(&si.flags, sizeof(si.flags), shader_key);
             shader_key = fnv1a(&pso.wave_size, sizeof(pso.wave_size), shader_key);
             shader_key = fnv1a(&bindless_flags, sizeof(bindless_flags), shader_key);
@@ -2533,30 +2609,63 @@ namespace ame::xbox::d3d12
                 const uint32_t def[3] = {lb.binding, static_cast<uint32_t>(lb.descriptorType), lb.descriptorCount};
                 shader_key = fnv1a(def, sizeof(def), shader_key);
             }
+
             {
-                std::lock_guard lock(dev.shader_mutex);
-                if (auto it = dev.compute_shaders.find(shader_key); it != dev.compute_shaders.end())
+                std::unique_lock lock(dev.shader_mutex);
+                for (;;)
                 {
-                    if (auto shared = it->second.lock())
+                    if (auto it = dev.compute_shaders.find(shader_key); it != dev.compute_shaders.end())
                     {
-                        pso.compute_shader = std::move(shared);
-                        pso.shader = pso.compute_shader->shader;
-                        return;
+                        if (auto shared = it->second.lock())
+                        {
+                            pso.compute_shader = std::move(shared);
+                            pso.shader = pso.compute_shader->shader;
+                            return;
+                        }
                     }
+                    if (dev.compute_shaders_in_flight.insert(shader_key).second)
+                    {
+                        break;
+                    }
+                    dev.compute_shaders_cv.wait(lock);
                 }
             }
+
+            struct ComputeInFlightGuard
+            {
+                Device& dev;
+                uint64_t key;
+                bool done{false};
+                ~ComputeInFlightGuard()
+                {
+                    if (!done)
+                    {
+                        std::lock_guard lock(dev.shader_mutex);
+                        dev.compute_shaders_in_flight.erase(key);
+                        dev.compute_shaders_cv.notify_all();
+                    }
+                }
+            } in_flight_guard{dev, shader_key};
+
+            noteUniqueShaderObject();
             auto object = std::make_shared<ComputeShaderObject>();
             object->vk = &vk;
             if (VkResult r = vk.createShader(si, spirv->dispatch_blocks, &object->shader); r != VK_SUCCESS)
             {
                 AME_LOG_WARN("d3d12_xs", "CreateComputePipelineState: vkCreateShadersEXT failed (%d) (CS %016llx)", r,
-                             static_cast<unsigned long long>(shader::programCodeHash(cs->code)));
-                shaderDumpRecord(*cs, bytecode_span, spirv->words, "vkCreateShadersEXT failed (" + std::to_string(r) + ")");
+                             static_cast<unsigned long long>(shader::programCodeHash(tc->program.code)));
+                shaderDumpRecord(tc->program, tc->bytecode, spirv->words,
+                                   "vkCreateShadersEXT failed (" + std::to_string(r) + ")");
                 return;
             }
             pso.shader = object->shader;
-            std::lock_guard lock(dev.shader_mutex);
-            dev.compute_shaders[shader_key] = object;
+            {
+                std::lock_guard lock(dev.shader_mutex);
+                dev.compute_shaders[shader_key] = object;
+                dev.compute_shaders_in_flight.erase(shader_key);
+                in_flight_guard.done = true;
+            }
+            dev.compute_shaders_cv.notify_all();
             pso.compute_shader = std::move(object);
         }
 
@@ -2808,6 +2917,14 @@ namespace ame::xbox::d3d12
         }
         dev->images = std::make_unique<VkImageCache>(*dev->vk);
         dev->bindless = std::make_unique<BindlessHeapSystem>(*dev);
+        {
+            VkDescriptorSetLayoutCreateInfo empty_dl{};
+            empty_dl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            empty_dl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+            vkCreateDescriptorSetLayout(dev->vk->device(), &empty_dl, nullptr, &dev->empty_set_layout);
+            dev->bindless_res_set_layout = dev->bindless->resourceSetLayout();
+            dev->bindless_smp_set_layout = dev->bindless->samplerSetLayout();
+        }
         dev->vk->setPageSource([](uint64_t va, size_t pages, VkHostPage* out) {
             std::vector<XmemPageView> views(pages);
             if (!xmemPageViews(va, pages, views.data()))
@@ -2819,6 +2936,16 @@ namespace ame::xbox::d3d12
                 out[i] = VkHostPage{views[i].host, views[i].section, views[i].offset};
             }
             return true;
+        });
+        dev->vk->setHostImportHook([dev](uint64_t va, uint64_t size) {
+            if (dev->images)
+            {
+                dev->images->onHostPointerImported(va, size);
+            }
+            if (dev->bindless)
+            {
+                dev->bindless->onHostPointerImported(va, size);
+            }
         });
         dev->vk->setLostHook([dev] {
             reportLostSubmissions(*dev->vk);
