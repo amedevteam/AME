@@ -327,7 +327,8 @@ namespace ame::xbox::d3d12
             {
                 std::lock_guard pl(passDumps().mutex);
                 tr.trace_draws = passDumps().draws;
-                if (queue.dev->images)
+                tr.log_draws = passDumps().draw_log;
+                if (queue.dev->images && passDumps().pass_targets.load(std::memory_order_relaxed))
                 {
                     queue.dev->images->pin();
                     pinned_images = true;
@@ -346,6 +347,7 @@ namespace ame::xbox::d3d12
             } unpin_images{pinned_images ? queue.dev->images.get() : nullptr};
             tr.cb = vk.beginCommands(q);
             tr.split_queue = &q;
+            tr.profile = gpuProfileBegin(vk, tr.cb, q.index);
             tr.split_draws = vk.submitSplitDraws();
             tr.mark_tag = static_cast<uint32_t>((q.last_submitted.load() + 1) & 0xFFFF);
             if (vk.gpuMarkers())
@@ -392,7 +394,8 @@ namespace ame::xbox::d3d12
                     else
                     {
                         const uint64_t value = tr.submitPiece(q);
-                        if (passDumps().armed.load(std::memory_order_acquire))
+                        if (passDumps().armed.load(std::memory_order_acquire) &&
+                            passDumps().pass_targets.load(std::memory_order_relaxed))
                         {
                             lock.unlock();
                             dumpSubmission(*queue.dev, q, value, tr.touched, tr.draw_readbacks);
@@ -429,7 +432,8 @@ namespace ame::xbox::d3d12
             }
 
             const uint64_t value = tr.submitPiece(q);
-            if (passDumps().armed.load(std::memory_order_acquire))
+            if (passDumps().armed.load(std::memory_order_acquire) &&
+                passDumps().pass_targets.load(std::memory_order_relaxed))
             {
                 // The readback submits on the universal queue, which may be this one.
                 lock.unlock();

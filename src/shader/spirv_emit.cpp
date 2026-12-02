@@ -1,5 +1,7 @@
 #include "shader/spirv_emit.hpp"
 
+#include "shader/lane_analysis.hpp"
+#include "shader/spirv_module.hpp"
 #include "shader/spirv_ssa.hpp"
 #include "shader/structurize.hpp"
 
@@ -27,10 +29,6 @@ namespace ame::shader
 {
     namespace
     {
-        // SPIR-V 1.5 binary constants (Khronos SPIR-V specification)
-        constexpr uint32_t kSpvMagic = 0x07230203u;
-        constexpr uint32_t kSpvVersion15 = 0x00010500u;
-
         constexpr uint32_t kMemSemAcquireReleaseWorkgroup =
             static_cast<uint32_t>(spv::MemorySemanticsAcquireReleaseMask) |
             static_cast<uint32_t>(spv::MemorySemanticsWorkgroupMemoryMask);
@@ -44,40 +42,11 @@ namespace ame::shader
             static_cast<uint32_t>(spv::MemorySemanticsAcquireReleaseMask) |
             static_cast<uint32_t>(spv::MemorySemanticsUniformMemoryMask);
 
-        void pushString(std::vector<uint32_t>& out, std::string_view s)
-        {
-            const size_t n = s.size();
-            const size_t wc = (n / 4) + 1;
-            for (size_t w = 0; w < wc; ++w)
-            {
-                uint32_t word = 0;
-                for (size_t b = 0; b < 4; ++b)
-                {
-                    const size_t idx = w * 4 + b;
-                    if (idx < n)
-                    {
-                        word |= static_cast<uint32_t>(static_cast<uint8_t>(s[idx])) << (b * 8);
-                    }
-                }
-                out.push_back(word);
-            }
-        }
-
-        void pushInst(std::vector<uint32_t>& out, uint16_t opcode, std::initializer_list<uint32_t> operands)
-        {
-            const uint32_t wc = static_cast<uint32_t>(1 + operands.size());
-            out.push_back((wc << 16) | opcode);
-            for (uint32_t op : operands)
-            {
-                out.push_back(op);
-            }
-        }
-
-        class SpirvEmitter
+        class SpirvEmitter : private SpirvModule
         {
         public:
             SpirvEmitter(const ir::Program& prog, const CompileOptions& opts, const ResourcePlan* resources)
-                : prog_(prog), opts_(opts)
+                : SpirvModule(prog, opts)
             {
                 dual_ = !opts.wave32 && !opts.features.subgroup64 &&
                         (opts.stage == ShaderStage::compute || opts.stage == ShaderStage::mesh);
@@ -119,24 +88,69 @@ namespace ame::shader
                 {
                     return failMsg(error, "LDS access in a vertex/pixel shader has no Vulkan equivalent");
                 }
-                findWaveReductions();
-                thread_blockers_ = laneBlockers(true);
-                // What a lane alone in its wave cannot reproduce; the rest of the blockers are wave operations that
-                // have a value for such a lane (per_thread_wave_ops).
-                constexpr uint32_t kShuffles = lane_blocker::dpp | lane_blocker::lane_shuffle | lane_blocker::late_wqm;
-                const uint32_t blocking = opts_.features.per_thread_wave_ops ? (thread_blockers_ & kShuffles)
-                                                                             : thread_blockers_;
-                if (opts_.stage == ShaderStage::compute && opts_.features.per_thread && blocking == 0u &&
+                reduction_steps_ = findWaveReductions(prog_);
+                thread_blockers_ = laneBlockers(prog_, plan_, opts_.wave32, true, reduction_steps_, &blocker_sites_);
+                explainBlockers();
+                // A fragment is a thread already: helper invocations stand in for the lanes s_wqm enables.
+                const uint32_t shuffles = opts_.stage == ShaderStage::pixel
+                                              ? (lane_blocker::shuffles & ~lane_blocker::late_wqm)
+                                              : (lane_blocker::shuffles | lane_blocker::quad_permute);
+                // Compute stays strict: run against the wave emulation on the corpus (ame-dev diff-shaders), one in
+                // ten compute programs that use wave operations and write anything gives different results when
+                // those are evaluated per thread (tile min/max by reduction, lane-indexed work lists).
+                const bool wave_ops = opts_.features.per_thread_wave_ops && opts_.stage != ShaderStage::compute;
+                const uint32_t blocking = wave_ops ? (thread_blockers_ & shuffles) : thread_blockers_;
+                const bool thread_stage = opts_.stage == ShaderStage::compute || opts_.stage == ShaderStage::mesh ||
+                                          opts_.stage == ShaderStage::pixel ||
+                                          (opts_.stage == ShaderStage::vertex && !isLegacyEs());
+                if (thread_stage && opts_.features.per_thread && blocking == 0u &&
                     !perThreadDisabled())
                 {
                     thread_ = true;
                     dual_ = false;
-                    findExecTrue();
+                    // A fragment starts as a helper or a covered one; other threads start active unless DispatchX
+                    // thread limits cut the group short.
+                    exec_true_ = findExecTrue(prog_, opts_.stage != ShaderStage::pixel && !hasComputeDispatchLimits());
+                    if (opts_.stage == ShaderStage::pixel)
+                    {
+                        loop_insts_ = findLoopInstructions(prog_);
+                    }
+                }
+                // Lanes that do interact: one lane per invocation all the same, with per-thread control flow, and the
+                // wave operations as subgroup operations over the active invocations (TargetFeatures::
+                // maximal_reconvergence). Wave emulation keeps the control flow wave-uniform and selects every
+                // register write on EXEC, about 20 SPIR-V words per instruction, which NVIDIA compiles slowly and
+                // with gigabytes of heap.
+                constexpr uint32_t kSimtWaveOps = lane_blocker::cross_lane | lane_blocker::read_first_lane |
+                                                  lane_blocker::vcc_branch | lane_blocker::scc_of_mask |
+                                                  lane_blocker::mask_as_number | lane_blocker::number_as_mask |
+                                                  lane_blocker::wave_reduction | lane_blocker::partial_mask |
+                                                  lane_blocker::derivatives;
+                // Not differentially tested yet (AME_SHADER_SIMT=full): lane shuffles with ballot-based source
+                // activity, and a subgroup barrier after each LDS write for wave-synchronous LDS code.
+                constexpr uint32_t kSimtExperimental = lane_blocker::dpp | lane_blocker::lane_shuffle |
+                                                       lane_blocker::quad_permute | lane_blocker::lds_lockstep;
+                const uint32_t simt_ops = kSimtWaveOps | (simtFull() ? kSimtExperimental : 0u);
+                if (!thread_ && opts_.stage == ShaderStage::compute && opts_.wave32 && opts_.features.per_thread &&
+                    opts_.features.maximal_reconvergence && (thread_blockers_ & ~simt_ops) == 0u &&
+                    simtReductionsSupported() && !perThreadDisabled() && !simtDisabled())
+                {
+                    thread_ = true;
+                    simt_ = true;
+                    dual_ = false;
+                    lds_sync_ = (thread_blockers_ & lane_blocker::lds_lockstep) != 0u;
+                    exec_true_ = findExecTrue(prog_, !hasComputeDispatchLimits());
                 }
                 if (dual_ && opts_.stage == ShaderStage::compute && opts_.features.half_waves && wave64LaneLocal())
                 {
                     dual_ = false;
                     half_wave_ = true;
+                }
+                // Wave emulation keeps a guest wave in one subgroup, but a 32-wide subgroup is an NVIDIA warp, whose
+                // threads are not guaranteed to see each other's shared memory writes without a warp barrier.
+                if (!thread_ && opts_.stage == ShaderStage::compute)
+                {
+                    lds_sync_ = (thread_blockers_ & lane_blocker::lds_lockstep) != 0u;
                 }
                 findMaskReadSgprs();
                 if (dual_)
@@ -157,25 +171,7 @@ namespace ame::shader
                 {
                     foldTrueSelections();
                 }
-                if (uses_bda_)
-                {
-                    header_sec_[addressing_model_word_] = spv::AddressingModelPhysicalStorageBuffer64;
-                }
-                // NVIDIA inlines every call unless told not to. Each typed access calls a format switch, and inlined
-                // they made up most of what its compiler processed in large modules (6.5K calls in one ScreenProbes
-                // kernel; 44 calls cost a RaytracingResolve kernel 6 of its 23 s). A few calls are cheaper inlined
-                // (10 calls: 3.0 s inlined, 4.7 s as calls). RADV inlines regardless.
-                if (helper_calls_ >= kHelperCallsNotInlined)
-                {
-                    for (const size_t w : helper_control_words_) extra_functions_[w] = spv::FunctionControlDontInlineMask;
-                }
-                // Each inlined address lookup is a loop. With over a thousand of them (the BVH kernels) a call is
-                // much cheaper for NVIDIA (one kernel 206 to 120 Ginst, half the memory); with 16 (a foliage mesh
-                // shader) the call made its compile 2.5x slower than inlining.
-                if (translate_calls_ >= kTranslateCallsNotInlined)
-                {
-                    extra_functions_[translate_control_word_] = spv::FunctionControlDontInlineMask;
-                }
+                finishHelpers();
                 if (bvh_calls_ >= kBvhCallsNotInlined)
                 {
                     extra_functions_[bvh_control_word_] = spv::FunctionControlDontInlineMask;
@@ -187,7 +183,8 @@ namespace ame::shader
             bool structured() const noexcept { return structured_.has_value(); }
             bool dualBank() const noexcept { return dual_; }
             bool halfWave() const noexcept { return half_wave_; }
-            bool perThread() const noexcept { return thread_; }
+            bool perThread() const noexcept { return thread_ && !simt_; }
+            bool simt() const noexcept { return simt_; }
             uint32_t threadBlockers() const noexcept { return thread_blockers_; }
             uint32_t subgroupSize() const noexcept { return (opts_.wave32 || !opts_.features.subgroup64) ? 32u : 64u; }
             std::array<uint32_t, 3> localSize() const noexcept
@@ -206,346 +203,9 @@ namespace ame::shader
             }
 
         private:
-            uint32_t allocId() noexcept { return next_id_++; }
-
-            void requireCap(uint32_t cap) { caps_.insert(cap); }
-
-            uint32_t constU32(uint32_t v)
-            {
-                if (const auto it = u32_consts_.find(v); it != u32_consts_.end())
-                {
-                    return it->second;
-                }
-                const uint32_t id = allocId();
-                pushInst(types_consts_, spv::OpConstant, {ty_u32_, id, v});
-                u32_consts_.emplace(v, id);
-                return id;
-            }
-
-            uint32_t constF32(float f)
-            {
-                const uint32_t bits = std::bit_cast<uint32_t>(f);
-                if (const auto it = f32_consts_.find(bits); it != f32_consts_.end())
-                {
-                    return it->second;
-                }
-                const uint32_t id = allocId();
-                pushInst(types_consts_, spv::OpConstant, {ty_f32_, id, bits});
-                f32_consts_.emplace(bits, id);
-                return id;
-            }
-
-            void emitName(uint32_t id, std::string_view name)
-            {
-                std::vector<uint32_t> tmp;
-                tmp.push_back(id);
-                pushString(tmp, name);
-                const uint32_t wc = static_cast<uint32_t>(1 + tmp.size());
-                debug_names_.push_back((wc << 16) | spv::OpName);
-                debug_names_.insert(debug_names_.end(), tmp.begin(), tmp.end());
-            }
-
-            void emitMemberName(uint32_t struct_id, uint32_t member, std::string_view name)
-            {
-                std::vector<uint32_t> tmp;
-                tmp.push_back(struct_id);
-                tmp.push_back(member);
-                pushString(tmp, name);
-                const uint32_t wc = static_cast<uint32_t>(1 + tmp.size());
-                debug_names_.push_back((wc << 16) | spv::OpMemberName);
-                debug_names_.insert(debug_names_.end(), tmp.begin(), tmp.end());
-            }
-
-            uint32_t typeImage(uint32_t sampled_ty, uint32_t dim, bool arrayed, bool ms, uint32_t sampled, uint32_t fmt)
-            {
-                const std::array<uint32_t, 6> key{sampled_ty, dim, arrayed ? 1u : 0u, ms ? 1u : 0u, sampled, fmt};
-                if (const auto it = image_types_.find(key); it != image_types_.end())
-                {
-                    return it->second;
-                }
-                const uint32_t id = allocId();
-                pushInst(types_consts_, spv::OpTypeImage, {id, sampled_ty, dim, 0u, key[2], key[3], sampled, fmt});
-                image_types_.emplace(key, id);
-                return id;
-            }
-
-            uint32_t typeSampledImage(uint32_t image_ty)
-            {
-                if (const auto it = sampled_image_types_.find(image_ty); it != sampled_image_types_.end())
-                {
-                    return it->second;
-                }
-                const uint32_t id = allocId();
-                pushInst(types_consts_, spv::OpTypeSampledImage, {id, image_ty});
-                sampled_image_types_.emplace(image_ty, id);
-                return id;
-            }
-
-            // Pointer types must be unique; the built-in SSBO/push/input/function pointers are pre-registered.
-            uint32_t typePtr(uint32_t storage, uint32_t pointee)
-            {
-                const uint64_t key = (static_cast<uint64_t>(storage) << 32) | pointee;
-                if (const auto it = ptr_types_.find(key); it != ptr_types_.end())
-                {
-                    return it->second;
-                }
-                const uint32_t id = allocId();
-                pushInst(types_consts_, spv::OpTypePointer, {id, storage, pointee});
-                ptr_types_.emplace(key, id);
-                return id;
-            }
-
-            void emitCommonVectorTypes()
-            {
-                ty_uvec2_ = allocId();
-                ty_ivec2_ = allocId();
-                ty_ivec3_ = allocId();
-                ty_ivec4_ = allocId();
-                ty_vec3_f32_ = allocId();
-                ty_vec4_f32_ = allocId();
-                pushInst(types_consts_, spv::OpTypeVector, {ty_uvec2_, ty_u32_, 2u});
-                pushInst(types_consts_, spv::OpTypeVector, {ty_ivec2_, ty_i32_, 2u});
-                pushInst(types_consts_, spv::OpTypeVector, {ty_ivec3_, ty_i32_, 3u});
-                pushInst(types_consts_, spv::OpTypeVector, {ty_ivec4_, ty_i32_, 4u});
-                pushInst(types_consts_, spv::OpTypeVector, {ty_vec3_f32_, ty_f32_, 3u});
-                pushInst(types_consts_, spv::OpTypeVector, {ty_vec4_f32_, ty_f32_, 4u});
-            }
-
-            struct ImageShape
-            {
-                uint32_t spv_dim{spv::Dim2D};
-                uint32_t coords{2};   // Integer/float coordinate components (incl. array layer)
-                bool arrayed{false};
-                bool ms{false};
-            };
-
-            static ImageShape shapeOf(ImageDim d) noexcept
-            {
-                switch (d)
-                {
-                case ImageDim::d1: return {spv::Dim1D, 1u, false, false};
-                case ImageDim::d2: return {spv::Dim2D, 2u, false, false};
-                case ImageDim::d3: return {spv::Dim3D, 3u, false, false};
-                case ImageDim::cube: return {spv::DimCube, 3u, false, false};
-                case ImageDim::d1_array: return {spv::Dim1D, 2u, true, false};
-                case ImageDim::d2_array: return {spv::Dim2D, 3u, true, false};
-                case ImageDim::d2_msaa: return {spv::Dim2D, 2u, false, true};
-                case ImageDim::d2_msaa_array: return {spv::Dim2D, 3u, true, true};
-                }
-                return {};
-            }
-
-            uint32_t scalarTypeOf(SampledType t) const noexcept
-            {
-                return (t == SampledType::u32) ? ty_u32_ : ((t == SampledType::i32) ? ty_i32_ : ty_f32_);
-            }
-
-            uint32_t vec4TypeOf(SampledType t) const noexcept
-            {
-                return (t == SampledType::u32) ? ty_uvec4_ : ((t == SampledType::i32) ? ty_ivec4_ : ty_vec4_f32_);
-            }
-
-            bool hasComputeDispatchLimits() const noexcept
-            {
-                return !isGraphics() && !plan_.oracle_abi && opts_.compute_dispatch_thread_limits;
-            }
-
-            void findCoherentBindings()
-            {
-                using Op = ir::OpKind;
-                for (const auto& bb : prog_.blocks)
-                {
-                    for (const auto& ins : bb.insts)
-                    {
-                        const bool is_device_atomic =
-                            ins.op == Op::buffer_atomic || ins.op == Op::global_atomic ||
-                            (ins.op >= Op::buffer_atomic_add && ins.op <= Op::buffer_atomic_dec);
-                        const bool is_glc_mem =
-                            ins.glc &&
-                            (ins.op == Op::buffer_load || ins.op == Op::buffer_store ||
-                             ins.op == Op::buffer_load_sub || ins.op == Op::buffer_store_sub ||
-                             ins.op == Op::buffer_load_format || ins.op == Op::buffer_store_format ||
-                             ins.op == Op::global_load || ins.op == Op::global_store ||
-                             ins.op == Op::global_load_sub || ins.op == Op::global_store_sub ||
-                             ins.op == Op::s_load || ins.op == Op::s_buffer_load);
-                        if (!is_device_atomic && !is_glc_mem)
-                        {
-                            continue;
-                        }
-                        has_device_coherence_ = true;
-                        const auto* info = plan_.findInst(ins.source_offset);
-                        if (info != nullptr)
-                        {
-                            if (info->resolved)
-                            {
-                                coherent_bindings_.insert(info->binding);
-                            }
-                        }
-                        else if (plan_.oracle_abi)
-                        {
-                            const bool is_load =
-                                ins.op == Op::buffer_load || ins.op == Op::buffer_load_sub ||
-                                ins.op == Op::buffer_load_format || ins.op == Op::s_load ||
-                                ins.op == Op::s_buffer_load ||
-                                ((ins.op == Op::global_load || ins.op == Op::global_load_sub) && ins.saddr != 2u);
-                            coherent_bindings_.insert(is_load ? 0u : 1u);
-                        }
-                    }
-                }
-            }
-
-            uint32_t coherentSsboStruct(bool read_only)
-            {
-                uint32_t& ty = read_only ? ty_coherent_in_struct_ : ty_coherent_out_struct_;
-                if (ty == 0u)
-                {
-                    ty = allocId();
-                    pushInst(types_consts_, spv::OpTypeStruct, {ty, ty_rt_arr_u32_});
-                    pushInst(annotations_, spv::OpMemberDecorate, {ty, 0u, spv::DecorationOffset, 0u});
-                    if (read_only)
-                    {
-                        pushInst(annotations_, spv::OpMemberDecorate, {ty, 0u, spv::DecorationNonWritable});
-                    }
-                    pushInst(annotations_, spv::OpMemberDecorate, {ty, 0u, spv::DecorationCoherent});
-                    pushInst(annotations_, spv::OpDecorate, {ty, spv::DecorationBlock});
-                    emitName(ty, read_only ? "CoherentInBuffer" : "CoherentOutBuffer");
-                    emitMemberName(ty, 0u, "data");
-                }
-                return ty;
-            }
-
-            // Declares the per-binding descriptor type (OpTypeImage / OpTypeSampler / SSBO block, optionally as a
-            // bindless runtime array) and its module-scope variable.
-            void emitDescriptorVariables()
-            {
-                for (const auto& b : plan_.bindings)
-                {
-                    const uint32_t var_id = binding_vars_[b.binding];
-                    DescriptorInfo di{};
-                    di.kind = b.kind;
-                    di.is_array = b.is_array;
-                    di.stype = b.stype;
-                    di.shape = shapeOf(b.dim);
-                    uint32_t storage = spv::StorageClassUniformConstant;
-                    const bool coherent = coherent_bindings_.contains(b.binding);
-
-                    switch (b.kind)
-                    {
-                    case ResourceKind::ssbo_ro:
-                        di.elem_type = coherent ? coherentSsboStruct(true) : ty_in_struct_;
-                        storage = spv::StorageClassStorageBuffer;
-                        break;
-                    case ResourceKind::ssbo_rw:
-                    case ResourceKind::unknown:
-                        di.elem_type = coherent ? coherentSsboStruct(false) : ty_out_struct_;
-                        storage = spv::StorageClassStorageBuffer;
-                        break;
-                    case ResourceKind::sampler:
-                        if (ty_sampler_ == 0u)
-                        {
-                            ty_sampler_ = allocId();
-                            pushInst(types_consts_, spv::OpTypeSampler, {ty_sampler_});
-                        }
-                        di.elem_type = ty_sampler_;
-                        break;
-                    case ResourceKind::uniform_texel_buffer:
-                    case ResourceKind::storage_texel_buffer:
-                    {
-                        const bool storage_tb = (b.kind == ResourceKind::storage_texel_buffer);
-                        requireCap(storage_tb ? spv::CapabilityImageBuffer : spv::CapabilitySampledBuffer);
-                        if (storage_tb)
-                        {
-                            requireCap(spv::CapabilityStorageImageReadWithoutFormat);
-                            requireCap(spv::CapabilityStorageImageWriteWithoutFormat);
-                        }
-                        di.elem_type = typeImage(scalarTypeOf(b.stype), spv::DimBuffer, false, false,
-                                                  storage_tb ? 2u : 1u, spv::ImageFormatUnknown);
-                        break;
-                    }
-                    case ResourceKind::storage_image:
-                    case ResourceKind::sampled_image:
-                    {
-                        const bool storage_img = (b.kind == ResourceKind::storage_image);
-                        uint32_t fmt = spv::ImageFormatUnknown;
-                        if (storage_img && b.atomic_image)
-                        {
-                            fmt = (b.stype == SampledType::i32) ? spv::ImageFormatR32i : spv::ImageFormatR32ui;
-                        }
-                        else if (storage_img)
-                        {
-                            requireCap(spv::CapabilityStorageImageReadWithoutFormat);
-                            requireCap(spv::CapabilityStorageImageWriteWithoutFormat);
-                        }
-                        if (di.shape.spv_dim == spv::Dim1D)
-                        {
-                            requireCap(storage_img ? spv::CapabilityImage1D : spv::CapabilitySampled1D);
-                        }
-                        if (storage_img && di.shape.ms)
-                        {
-                            requireCap(spv::CapabilityStorageImageMultisample);
-                            if (di.shape.arrayed)
-                            {
-                                requireCap(spv::CapabilityImageMSArray);
-                            }
-                        }
-                        di.elem_type = typeImage(scalarTypeOf(b.stype), di.shape.spv_dim, di.shape.arrayed,
-                                                  di.shape.ms, storage_img ? 2u : 1u, fmt);
-                        break;
-                    }
-                    }
-
-                    di.storage = storage;
-                    uint32_t var_type = di.elem_type;
-                    if (b.is_array)
-                    {
-                        requireCap(spv::CapabilityRuntimeDescriptorArray);
-                        var_type = allocId();
-                        pushInst(types_consts_, spv::OpTypeRuntimeArray, {var_type, di.elem_type});
-                    }
-                    di.elem_ptr_type = typePtr(storage, di.elem_type);
-                    const uint32_t var_ptr_type = b.is_array ? typePtr(storage, var_type) : di.elem_ptr_type;
-                    pushInst(types_consts_, spv::OpVariable, {var_ptr_type, var_id, storage});
-                    const uint32_t desc_set =
-                        b.is_array ? (b.kind == ResourceKind::sampler ? bindless_layout::kSamplerSet
-                                                                      : bindless_layout::kResourceSet)
-                                   : 0u;
-                    const uint32_t desc_binding = b.is_array ? bindless_layout::bindingForKind(b.kind) : b.binding;
-                    pushInst(annotations_, spv::OpDecorate, {var_id, spv::DecorationDescriptorSet, desc_set});
-                    pushInst(annotations_, spv::OpDecorate, {var_id, spv::DecorationBinding, desc_binding});
-                    emitName(var_id, b.debug_name.empty() ? ("res_b" + std::to_string(b.binding)) : b.debug_name);
-                    di.var = var_id;
-                    descriptors_.emplace(b.binding, di);
-                }
-                if (heap_typed_table_var_ != 0u)
-                {
-                    pushInst(types_consts_, spv::OpVariable,
-                             {ty_ptr_sb_in_, heap_typed_table_var_, spv::StorageClassStorageBuffer});
-                    pushInst(annotations_, spv::OpDecorate,
-                             {heap_typed_table_var_, spv::DecorationDescriptorSet, bindless_layout::kResourceSet});
-                    pushInst(annotations_, spv::OpDecorate,
-                             {heap_typed_table_var_, spv::DecorationBinding, bindless_layout::kBindingTypedTable});
-                    emitName(heap_typed_table_var_, "heap_typed_table");
-                }
-            }
-
             void initModule()
             {
-
-                // Capabilities are collected while emitting and prepended in assemble().
-                requireCap(spv::CapabilityShader);
-
-                glsl_ext_ = allocId();
-                {
-                    std::vector<uint32_t> tmp;
-                    tmp.push_back(glsl_ext_);
-                    pushString(tmp, "GLSL.std.450");
-                    const uint32_t wc = static_cast<uint32_t>(1 + tmp.size());
-                    header_sec_.push_back((wc << 16) | spv::OpExtInstImport);
-                    header_sec_.insert(header_sec_.end(), tmp.begin(), tmp.end());
-                }
-
-                addressing_model_word_ = header_sec_.size() + 1u;
-                pushInst(header_sec_, spv::OpMemoryModel, {spv::AddressingModelLogical, spv::MemoryModelGLSL450});
+                beginModule();
 
                 // Core IDs
                 main_fn_ = allocId();
@@ -606,7 +266,7 @@ namespace ame::shader
 
                 if (isGraphics())
                 {
-                    gfxAllocInterface();
+                    gfxAllocInterface(!thread_);
                 }
 
                 // OpEntryPoint GLCompute %main "main" <interface vars>
@@ -660,73 +320,14 @@ namespace ame::shader
                     const auto ls = localSize();
                     pushInst(entry_sec_, spv::OpExecutionMode, {main_fn_, spv::ExecutionModeLocalSize, ls[0], ls[1], ls[2]});
                 }
+                if (simt_)
+                {
+                    extensions_.insert("SPV_KHR_maximal_reconvergence");
+                    pushInst(entry_sec_, spv::OpExecutionMode, {main_fn_, spv::ExecutionModeMaximallyReconvergesKHR});
+                }
 
-                // Types
-                ty_void_ = allocId();
-                ty_fn_void_ = allocId();
-                ty_bool_ = allocId();
-                ty_u32_ = allocId();
-                ty_i32_ = allocId();
-                ty_f32_ = allocId();
-                ty_vec2_f32_ = allocId();
-                ty_uvec3_ = allocId();
-                ty_u32_pair_ = allocId();
-                ty_rt_arr_u32_ = allocId();
-                ty_in_struct_ = allocId();
-                ty_out_struct_ = allocId();
-                ty_arr_u32_4_ = allocId();
-                ty_pc_struct_ = allocId();
-                ty_ptr_sb_in_ = allocId();
-                ty_ptr_sb_out_ = allocId();
-                ty_ptr_sb_u32_ = allocId();
-                ty_ptr_pc_struct_ = allocId();
-                ty_ptr_pc_u32_ = allocId();
-                ty_ptr_in_uvec3_ = allocId();
-                ty_ptr_fn_u32_ = allocId();
-                ty_ptr_fn_bool_ = allocId();
 
-                pushInst(types_consts_, spv::OpTypeVoid, {ty_void_});
-                pushInst(types_consts_, spv::OpTypeFunction, {ty_fn_void_, ty_void_});
-                pushInst(types_consts_, spv::OpTypeBool, {ty_bool_});
-                pushInst(types_consts_, spv::OpTypeInt, {ty_u32_, 32u, 0u});
-                pushInst(types_consts_, spv::OpTypeInt, {ty_i32_, 32u, 1u});
-                pushInst(types_consts_, spv::OpTypeFloat, {ty_f32_, 32u});
-                pushInst(types_consts_, spv::OpTypeVector, {ty_vec2_f32_, ty_f32_, 2u});
-                pushInst(types_consts_, spv::OpTypeVector, {ty_uvec3_, ty_u32_, 3u});
-                ty_uvec4_ = allocId();
-                pushInst(types_consts_, spv::OpTypeVector, {ty_uvec4_, ty_u32_, 4u});
-                pushInst(types_consts_, spv::OpTypeStruct, {ty_u32_pair_, ty_u32_, ty_u32_});
-
-                emitCommonVectorTypes();
-
-                const_true_ = allocId();
-                const_false_ = allocId();
-                pushInst(types_consts_, spv::OpConstantTrue, {ty_bool_, const_true_});
-                pushInst(types_consts_, spv::OpConstantFalse, {ty_bool_, const_false_});
-
-                const uint32_t c4 = constU32(4u);
-                pushInst(types_consts_, spv::OpTypeRuntimeArray, {ty_rt_arr_u32_, ty_u32_});
-                pushInst(types_consts_, spv::OpTypeStruct, {ty_in_struct_, ty_rt_arr_u32_});
-                pushInst(types_consts_, spv::OpTypeStruct, {ty_out_struct_, ty_rt_arr_u32_});
-                pushInst(types_consts_, spv::OpTypeArray, {ty_arr_u32_4_, ty_u32_, c4});
-                pushInst(types_consts_, spv::OpTypeStruct, {ty_pc_struct_, ty_arr_u32_4_});
-
-                pushInst(types_consts_, spv::OpTypePointer, {ty_ptr_sb_in_, spv::StorageClassStorageBuffer, ty_in_struct_});
-                pushInst(types_consts_, spv::OpTypePointer, {ty_ptr_sb_out_, spv::StorageClassStorageBuffer, ty_out_struct_});
-                pushInst(types_consts_, spv::OpTypePointer, {ty_ptr_sb_u32_, spv::StorageClassStorageBuffer, ty_u32_});
-                pushInst(types_consts_, spv::OpTypePointer, {ty_ptr_pc_struct_, spv::StorageClassPushConstant, ty_pc_struct_});
-                pushInst(types_consts_, spv::OpTypePointer, {ty_ptr_pc_u32_, spv::StorageClassPushConstant, ty_u32_});
-                pushInst(types_consts_, spv::OpTypePointer, {ty_ptr_in_uvec3_, spv::StorageClassInput, ty_uvec3_});
-                pushInst(types_consts_, spv::OpTypePointer, {ty_ptr_fn_u32_, spv::StorageClassFunction, ty_u32_});
-                pushInst(types_consts_, spv::OpTypePointer, {ty_ptr_fn_bool_, spv::StorageClassFunction, ty_bool_});
-                ptr_types_[(static_cast<uint64_t>(spv::StorageClassStorageBuffer) << 32) | ty_in_struct_] = ty_ptr_sb_in_;
-                ptr_types_[(static_cast<uint64_t>(spv::StorageClassStorageBuffer) << 32) | ty_out_struct_] = ty_ptr_sb_out_;
-                ptr_types_[(static_cast<uint64_t>(spv::StorageClassStorageBuffer) << 32) | ty_u32_] = ty_ptr_sb_u32_;
-                ptr_types_[(static_cast<uint64_t>(spv::StorageClassPushConstant) << 32) | ty_pc_struct_] = ty_ptr_pc_struct_;
-                ptr_types_[(static_cast<uint64_t>(spv::StorageClassPushConstant) << 32) | ty_u32_] = ty_ptr_pc_u32_;
-                ptr_types_[(static_cast<uint64_t>(spv::StorageClassInput) << 32) | ty_uvec3_] = ty_ptr_in_uvec3_;
-                ptr_types_[(static_cast<uint64_t>(spv::StorageClassFunction) << 32) | ty_u32_] = ty_ptr_fn_u32_;
-                ptr_types_[(static_cast<uint64_t>(spv::StorageClassFunction) << 32) | ty_bool_] = ty_ptr_fn_bool_;
+                declareCoreTypes();
 
                 // Module-scope descriptor variables from ResourcePlan
                 emitDescriptorVariables();
@@ -760,7 +361,9 @@ namespace ame::shader
                 if (need_lds_)
                 {
                     lds_dwords_ = (std::max<uint32_t>(opts_.lds_bytes, 4096u) + 3u) / 4u;
-                    const uint32_t c_lds_n = constU32(lds_dwords_);
+                    // Two dwords past the allocation take what ldsIndex sends out of range: writes the first, reads
+                    // the second, which nothing writes.
+                    const uint32_t c_lds_n = constU32(lds_dwords_ + 2u);
                     ty_arr_lds_ = allocId();
                     ty_ptr_wg_arr_ = allocId();
                     ty_ptr_wg_u32_ = allocId();
@@ -789,31 +392,14 @@ namespace ame::shader
                     emitName(code_var_, "program_code");
                 }
 
-                // Annotations
-                pushInst(annotations_, spv::OpDecorate, {ty_rt_arr_u32_, spv::DecorationArrayStride, 4u});
-                pushInst(annotations_, spv::OpMemberDecorate, {ty_in_struct_, 0u, spv::DecorationOffset, 0u});
-                pushInst(annotations_, spv::OpMemberDecorate, {ty_in_struct_, 0u, spv::DecorationNonWritable});
-                pushInst(annotations_, spv::OpDecorate, {ty_in_struct_, spv::DecorationBlock});
-                pushInst(annotations_, spv::OpMemberDecorate, {ty_out_struct_, 0u, spv::DecorationOffset, 0u});
-                pushInst(annotations_, spv::OpDecorate, {ty_out_struct_, spv::DecorationBlock});
-                pushInst(annotations_, spv::OpDecorate, {ty_arr_u32_4_, spv::DecorationArrayStride, 4u});
-                pushInst(annotations_, spv::OpMemberDecorate, {ty_pc_struct_, 0u, spv::DecorationOffset, 0u});
-                pushInst(annotations_, spv::OpDecorate, {ty_pc_struct_, spv::DecorationBlock});
+                decorateCoreTypes();
 
                 if (hasWorkgroupBuiltins())
                 {
                     pushInst(annotations_, spv::OpDecorate, {local_id_var_, spv::DecorationBuiltIn, spv::BuiltInLocalInvocationId});
                     pushInst(annotations_, spv::OpDecorate, {workgroup_id_var_, spv::DecorationBuiltIn, spv::BuiltInWorkgroupId});
                 }
-
-                // Debug names
-                emitName(main_fn_, "main");
-                emitName(ty_in_struct_, "InBuffer");
-                emitMemberName(ty_in_struct_, 0u, "data");
-                emitName(ty_out_struct_, "OutBuffer");
-                emitMemberName(ty_out_struct_, 0u, "data");
-                emitName(ty_pc_struct_, "PushConstants");
-                emitMemberName(ty_pc_struct_, 0u, "params");
+                nameCoreTypes();
                 if (plan_.oracle_abi)
                 {
                     emitName(push_const_var_, "push_const");
@@ -922,59 +508,6 @@ namespace ame::shader
                 pushInst(body_, spv::OpStore, {ptr, val});
             }
 
-            uint32_t emitUnop(uint16_t op, uint32_t ty, uint32_t a)
-            {
-                const uint32_t id = allocId();
-                pushInst(body_, op, {ty, id, a});
-                return id;
-            }
-
-            uint32_t emitBinop(uint16_t op, uint32_t ty, uint32_t a, uint32_t b)
-            {
-                if (op == spv::OpLogicalAnd && (a == const_true_ || b == const_true_))
-                {
-                    return (a == const_true_) ? b : a;
-                }
-                const uint32_t id = allocId();
-                pushInst(body_, op, {ty, id, a, b});
-                return id;
-            }
-
-            uint32_t emitSelect(uint32_t ty, uint32_t cond, uint32_t t_val, uint32_t f_val)
-            {
-                if (cond == const_true_)
-                {
-                    return t_val;
-                }
-                const uint32_t id = allocId();
-                pushInst(body_, spv::OpSelect, {ty, id, cond, t_val, f_val});
-                return id;
-            }
-
-            uint32_t emitGlsl1(uint32_t glsl_op, uint32_t ty, uint32_t a)
-            {
-                const uint32_t id = allocId();
-                pushInst(body_, spv::OpExtInst, {ty, id, glsl_ext_, glsl_op, a});
-                return id;
-            }
-
-            uint32_t emitGlsl2(uint32_t glsl_op, uint32_t ty, uint32_t a, uint32_t b)
-            {
-                const uint32_t id = allocId();
-                pushInst(body_, spv::OpExtInst, {ty, id, glsl_ext_, glsl_op, a, b});
-                return id;
-            }
-
-            uint32_t emitGlsl3(uint32_t glsl_op, uint32_t ty, uint32_t a, uint32_t b, uint32_t c)
-            {
-                const uint32_t id = allocId();
-                pushInst(body_, spv::OpExtInst, {ty, id, glsl_ext_, glsl_op, a, b, c});
-                return id;
-            }
-
-            uint32_t bitcastU32ToF32(uint32_t u) { return emitUnop(spv::OpBitcast, ty_f32_, u); }
-            uint32_t bitcastF32ToU32(uint32_t f) { return emitUnop(spv::OpBitcast, ty_u32_, f); }
-
             uint32_t readU32(const ir::ValueRef& ref)
             {
                 if (&ref == dpp_src_ref_)
@@ -1038,11 +571,10 @@ namespace ame::shader
             // requiredSubgroupSize == wave size and full subgroups.
             uint32_t emitBallot(uint32_t b)
             {
-                if (thread_)
+                if (thread_ && !simt_)
                 {
-                    // The lane is alone in its wave: lane 0.
                     const uint32_t c0 = constU32(0u);
-                    return makeVector(ty_u32_, {emitSelect(ty_u32_, b, constU32(1u), c0), c0, c0, c0});
+                    return makeVector(ty_u32_, {emitBallotWord(b, 0u), emitBallotWord(b, 1u), c0, c0});
                 }
                 requireCap(spv::CapabilityGroupNonUniform);
                 requireCap(spv::CapabilityGroupNonUniformBallot);
@@ -1053,9 +585,25 @@ namespace ame::shader
 
             uint32_t emitBallotWord(uint32_t b, uint32_t word)
             {
-                if (thread_)
+                if (thread_ && !simt_)
                 {
-                    return (word == 0u) ? emitSelect(ty_u32_, b, constU32(1u), constU32(0u)) : constU32(0u);
+                    // The lane is alone in its wave, at its own position: the mask is its bit or nothing.
+                    if (word > (opts_.wave32 ? 0u : 1u))
+                    {
+                        return constU32(0u);
+                    }
+                    const uint32_t lane = emitWaveLaneId();
+                    const uint32_t bit = emitBinop(spv::OpShiftLeftLogical, ty_u32_, constU32(1u),
+                                                    emitBinop(spv::OpBitwiseAnd, ty_u32_, lane, constU32(31u)));
+                    uint32_t set = b;
+                    if (!opts_.wave32)
+                    {
+                        const uint32_t in_word =
+                            emitBinop(spv::OpIEqual, ty_bool_,
+                                       emitBinop(spv::OpShiftRightLogical, ty_u32_, lane, constU32(5u)), constU32(word));
+                        set = emitBinop(spv::OpLogicalAnd, ty_bool_, b, in_word);
+                    }
+                    return emitSelect(ty_u32_, set, bit, constU32(0u));
                 }
                 const uint32_t bal = emitBallot(b);
                 const uint32_t id = allocId();
@@ -1065,7 +613,7 @@ namespace ame::shader
 
             uint32_t emitAny(uint32_t b)
             {
-                if (thread_)
+                if (thread_ && !simt_)
                 {
                     return b;
                 }
@@ -1093,7 +641,7 @@ namespace ame::shader
 
             uint32_t emitBroadcast(uint32_t val, uint32_t lane)
             {
-                if (thread_)
+                if (thread_ && !simt_)
                 {
                     return val;
                 }
@@ -1108,9 +656,9 @@ namespace ame::shader
             // Lane of the first EXEC-active lane, or 0 when EXEC == 0 (v_readfirstlane_b32 semantics).
             uint32_t emitFirstActiveLane()
             {
-                if (thread_)
+                if (thread_ && !simt_)
                 {
-                    return constU32(0u);
+                    return emitWaveLaneId(); // the only lane there is
                 }
                 if (dual_)
                 {
@@ -1133,432 +681,35 @@ namespace ame::shader
             // A wave64 compute program whose lanes never observe the wave width or other lanes, except through DPP,
             // permlane, ds_swizzle / ds_[b]permute within 32 lanes and EXEC-skip branches, runs the same on 32-wide
             // subgroups as on waves whose lanes 32-63 were not launched. Lane masks may only be consumed as masks and
-            // numbers may not become masks; which SGPRs hold a mask is a forward may-analysis over the CFG.
-            bool wave64LaneLocal() const { return laneBlockers(false) == 0u; }
+            // numbers may not become masks; which SGPRs hold a mask is a forward may-analysis over the CFG. LDS
+            // written by other lanes may only be read past an s_barrier (lane_blocker::lds_lockstep).
+            bool wave64LaneLocal() const { return laneBlockers(prog_, plan_, opts_.wave32, false, {}) == 0u; }
 
-            // Why a program's lanes may observe each other or the wave width (0: they cannot). With `per_thread` the
-            // question is whether a lane runs the same alone in its wave, which also rules out every lane shuffle,
-            // quads and wave-wide readfirstlane; without it, whether a wave64 program runs the same on its low half.
-            uint32_t laneBlockers(bool per_thread) const
+            // AME_SHADER_INLINE=1: leave the address lookup for the driver to inline (no DontInline).
+
+            // AME_SHADER_EXPLAIN_BLOCKERS=1: print each instruction behind thread_blockers_ (byte offset in the
+            // program, lane_blocker bits) to stderr, for matching against an ISA dump.
+            void explainBlockers() const
             {
-                using K = ir::ValueRef::Kind;
-                using Op = ir::OpKind;
-                constexpr uint32_t kScc = 127u; // the state's SCC bit; SGPRs and the specials sit below
-                constexpr uint32_t kVcc = 126u; // VCC's bit in `lane`
-                const uint32_t mask_dwords = (per_thread && opts_.wave32) ? 1u : 2u;
-                // `mask`: may hold a lane mask (bit kScc: SCC may be "any lane" of one). `varied`: may hold
-                // something other than 0 or ~0 per dword (a uniform all-or-none mask is also a number).
-                // per_thread only: `lane`: a mask that may differ between the lanes it was made for. The compiler
-                // turns a uniform bool into EXEC & <condition>, which does not. `loose`: a mask that may have bits
-                // outside the current EXEC; "any lane" of one that is neither only says whether EXEC is empty.
-                // `vvar`: VGPRs that may differ between the active lanes.
-                struct State
-                {
-                    std::bitset<128> mask{};
-                    std::bitset<128> varied{};
-                    std::bitset<128> lane{};
-                    std::bitset<128> loose{};
-                    std::bitset<256> vvar{};
-                    bool exec_written{false};
-                    bool operator==(const State&) const = default;
-                };
+                static const bool enabled = [] {
+                    const char* v = std::getenv("AME_SHADER_EXPLAIN_BLOCKERS");
+                    return v != nullptr && v[0] == '1';
+                }();
+                if (!enabled || blocker_sites_.empty()) return;
+                std::vector<std::pair<uint32_t, uint32_t>> rows;
+                rows.reserve(blocker_sites_.size());
+                for (const auto& [ins, why] : blocker_sites_) rows.emplace_back(static_cast<uint32_t>(ins->source_offset), why);
+                std::sort(rows.begin(), rows.end());
+                std::string out = "lane blockers 0x" + hexU32(thread_blockers_) + ":";
+                for (const auto& [off, why] : rows) out += " " + hexU32(off) + "=" + hexU32(why);
+                std::fprintf(stderr, "%s\n", out.c_str());
+            }
 
-                auto is_salu = [](Op o) { return o >= Op::s_mov && o <= Op::s_bfm_b64; };
-                auto is_mask_logic = [](Op o) {
-                    switch (o)
-                    {
-                    case Op::s_mov: case Op::s_mov_b64: case Op::s_cmov: case Op::s_cselect: case Op::s_not:
-                    case Op::s_and: case Op::s_or: case Op::s_xor: case Op::s_andn2: case Op::s_orn2: case Op::s_nand:
-                    case Op::s_nor: case Op::s_xnor:
-                        return true;
-                    default:
-                        return false;
-                    }
-                };
-                auto is_saveexec = [](Op o) {
-                    return (o >= Op::s_and_saveexec && o <= Op::s_orn1_saveexec) || o == Op::s_andn2_wrexec ||
-                           o == Op::s_andn1_wrexec;
-                };
-                // SALU logic that sets SCC to "any lane" when it combines masks.
-                auto is_logic_scc = [&](Op o) {
-                    return is_saveexec(o) ||
-                           (is_mask_logic(o) && o != Op::s_mov && o != Op::s_mov_b64 && o != Op::s_cmov && o != Op::s_cselect);
-                };
-                auto sets_scc_numeric = [](Op o) {
-                    switch (o)
-                    {
-                    case Op::s_add_u32: case Op::s_sub_u32: case Op::s_add_i32: case Op::s_sub_i32:
-                    case Op::s_addc_u32: case Op::s_subb_u32: case Op::s_min_i32: case Op::s_min_u32:
-                    case Op::s_max_i32: case Op::s_max_u32: case Op::s_lshl: case Op::s_lshr: case Op::s_ashr:
-                    case Op::s_lshl1_add_u32: case Op::s_lshl2_add_u32: case Op::s_lshl3_add_u32:
-                    case Op::s_lshl4_add_u32: case Op::s_bfe_u32: case Op::s_bfe_i32: case Op::s_cmp:
-                    case Op::s_bitcmp0_b32: case Op::s_bitcmp1_b32: case Op::s_abs_i32: case Op::s_bcnt1_i32_b32:
-                        return true;
-                    default:
-                        return false;
-                    }
-                };
-                auto reads_scc = [](const ir::Instruction& ins) {
-                    if (ins.op == Op::cbranch_scc0 || ins.op == Op::cbranch_scc1 || ins.op == Op::s_cselect ||
-                        ins.op == Op::s_cmov || ins.op == Op::s_addc_u32 || ins.op == Op::s_subb_u32)
-                    {
-                        return true;
-                    }
-                    for (uint8_t i = 0; i < ins.src_count; ++i)
-                    {
-                        if (ins.src[i].type == K::scc) return true;
-                    }
-                    return false;
-                };
-                auto regs_of = [](const ir::ValueRef& r, auto&& fn) {
-                    if (r.type != K::sgpr) return;
-                    for (uint32_t d = 0; d < std::max<uint32_t>(1u, r.dwords); ++d)
-                    {
-                        if (r.reg + d < kScc) fn(r.reg + d);
-                    }
-                };
-                auto sgpr_mask = [&](const State& st, const ir::ValueRef& r) {
-                    bool any = false;
-                    regs_of(r, [&](uint32_t g) { any = any || st.mask[g]; });
-                    return any;
-                };
-                auto is_mask_value = [&](const State& st, const ir::ValueRef& r) {
-                    return r.isMaskSpecial() || r.type == K::vccz || r.type == K::execz || sgpr_mask(st, r);
-                };
-                auto is_uniform_bool = [&](const State& st, const ir::ValueRef& r) {
-                    if (r.type == K::imm_u32) return r.imm == 0u || r.imm == 0xFFFFFFFFu;
-                    if (r.type != K::sgpr || sgpr_mask(st, r)) return false;
-                    bool varied = false;
-                    regs_of(r, [&](uint32_t g) { varied = varied || st.varied[g]; });
-                    return !varied;
-                };
-                auto set_regs = [&](State& st, const ir::ValueRef& r, bool m, bool varied) {
-                    regs_of(r, [&](uint32_t g) {
-                        st.mask[g] = m;
-                        st.varied[g] = varied;
-                    });
-                };
-                auto lane_src = [&](const State& st, const ir::ValueRef& r) {
-                    if (r.isExec() || r.type == K::execz) return false;
-                    if (r.isVcc() || r.type == K::vccz) return bool(st.lane[kVcc]);
-                    bool any = false;
-                    regs_of(r, [&](uint32_t g) { any = any || (st.mask[g] && st.lane[g]); });
-                    return any;
-                };
-                auto loose_src = [&](const State& st, const ir::ValueRef& r) {
-                    if (r.isExec()) return false;
-                    if (r.type == K::imm_u32) return r.imm != 0u;
-                    if (r.isVcc()) return bool(st.loose[kVcc]);
-                    bool any = r.type != K::sgpr;
-                    regs_of(r, [&](uint32_t g) { any = any || !st.mask[g] || st.loose[g]; });
-                    return any;
-                };
-                // per_thread: the value is the same in every active lane.
-                auto uniform_src = [&](const State& st, const ir::ValueRef& r) {
-                    switch (r.type)
-                    {
-                    case K::vgpr:
-                        for (uint32_t d = 0; d < std::max<uint32_t>(1u, r.dwords); ++d)
-                        {
-                            if (r.reg + d >= st.vvar.size() || st.vvar[r.reg + d]) return false;
-                        }
-                        return true;
-                    case K::scc:
-                        return !(st.mask[kScc] && st.lane[kScc]);
-                    default:
-                        return !lane_src(st, r);
-                    }
-                };
-                // VALU whose result depends on its sources alone.
-                auto is_pure_valu = [](const ir::Instruction& ins) {
-                    const Op o = ins.op;
-                    if (ins.has_sdwa || ins.has_dpp16 || ins.has_dpp8 || ins.dst.dwords > 1u) return false;
-                    if (o == Op::v_fmac_f32 || o == Op::v_mac_f32 || o == Op::v_mac_legacy_f32) return false;
-                    return o == Op::v_mov || o == Op::v_cndmask ||
-                           (o >= Op::v_add_f32 && o <= Op::v_ldexp_f32) ||
-                           (o >= Op::v_cvt_f32_i32 && o <= Op::v_cvt_rpi_i32_f32) ||
-                           (o >= Op::v_cvt_f32_ubyte0 && o <= Op::v_cvt_f32_ubyte3) ||
-                           (o >= Op::v_add_u32 && o <= Op::v_subrev_u32) ||
-                           (o >= Op::v_min_i32 && o <= Op::v_mad_u32_u24) ||
-                           (o >= Op::v_bfe_u32 && o <= Op::v_alignbit_b32);
-                };
-                // Applies `ins` to `st`; returns what in it makes the program lane-dependent. `back_edge`: `ins` is
-                // a branch to itself or an earlier block.
-                auto step = [&](State& st, const ir::Instruction& ins, bool back_edge) {
-                    uint32_t why = 0u;
-                    switch (ins.op)
-                    {
-                    case Op::v_readlane_b32: case Op::v_writelane_b32: case Op::v_mbcnt_lo_u32_b32:
-                    case Op::v_mbcnt_hi_u32_b32:
-                        why |= lane_blocker::cross_lane;
-                        break;
-                    case Op::cbranch_vccz: case Op::cbranch_vccnz:
-                        if (!per_thread || st.lane[kVcc] || st.loose[kVcc]) why |= lane_blocker::vcc_branch;
-                        break;
-                    case Op::v_readfirstlane_b32:
-                        if (!plan_.isWaterfallReadfirstlane(ins.source_offset) &&
-                            !(per_thread && uniform_src(st, ins.src[0])))
-                        {
-                            why |= lane_blocker::read_first_lane;
-                        }
-                        break;
-                    case Op::v_permlane16_b32: case Op::v_permlanex16_b32: case Op::ds_swizzle_b32:
-                    case Op::ds_permute_b32: case Op::ds_bpermute_b32:
-                        if (per_thread)
-                        {
-                            why |= reduction_steps_.contains(&ins) ? lane_blocker::wave_reduction
-                                                                   : lane_blocker::lane_shuffle;
-                        }
-                        break;
-                    case Op::s_wqm:
-                        // Whole quads are there from the start; later, a lane alone cannot tell whether its quad
-                        // needs it as a helper.
-                        if (per_thread) why |= st.exec_written ? lane_blocker::late_wqm : lane_blocker::derivatives;
-                        break;
-                    case Op::image_sample: case Op::image_get_lod: case Op::image_gather4:
-                    {
-                        const uint16_t fl = ins.mimg_flags;
-                        const bool implicit_lod =
-                            (ins.op == Op::image_sample &&
-                             (fl & (ir::mimg_flag::lz | ir::mimg_flag::lod | ir::mimg_flag::deriv)) == 0u) ||
-                            ins.op == Op::image_get_lod ||
-                            (ins.op == Op::image_gather4 && (fl & ir::mimg_flag::bias) != 0u);
-                        if (per_thread && implicit_lod) why |= lane_blocker::derivatives;
-                        break;
-                    }
-                    default:
-                        break;
-                    }
-                    if (per_thread && (ins.has_dpp16 || ins.has_dpp8))
-                    {
-                        why |= reduction_steps_.contains(&ins) ? lane_blocker::wave_reduction : lane_blocker::dpp;
-                    }
-                    else if (ins.has_dpp16 && ins.dpp_row_mask != 0xFu)
-                    {
-                        why |= lane_blocker::dpp; // half waves: rows 2-3 are the other half
-                    }
-                    if (ins.dst.type == K::exec_hi || ins.dst.type == K::vcc_hi) why |= lane_blocker::partial_mask;
-                    if (reads_scc(ins) && st.mask[kScc])
-                    {
-                        // per_thread: "any lane" of EXEC & <uniform> is that condition wherever a lane is active, and
-                        // a loop that runs while any lane is live runs each lane until it is done.
-                        const bool loop = back_edge && (ins.op == Op::cbranch_scc0 || ins.op == Op::cbranch_scc1);
-                        if (!per_thread || (st.lane[kScc] && !loop)) why |= lane_blocker::scc_of_mask;
-                    }
-
-                    const bool salu = is_salu(ins.op);
-                    const bool logic = is_mask_logic(ins.op) || is_saveexec(ins.op);
-                    if (salu && ins.dst.isMaskSpecial() && (!logic || ins.dst.dwords < mask_dwords))
-                    {
-                        why |= lane_blocker::partial_mask; // EXEC / VCC computed arithmetically, or one half of it
-                    }
-                    bool any_mask_src = false;
-                    bool all_uniform_bool = ins.src_count > 0u;
-                    for (uint8_t i = 0; i < ins.src_count; ++i)
-                    {
-                        any_mask_src = any_mask_src || is_mask_value(st, ins.src[i]);
-                        all_uniform_bool = all_uniform_bool && is_uniform_bool(st, ins.src[i]);
-                    }
-                    const bool mask_dst = ins.dst.isMaskSpecial() || (logic && any_mask_src);
-                    for (uint8_t i = 0; i < ins.src_count; ++i)
-                    {
-                        const ir::ValueRef& s = ins.src[i];
-                        if (s.type == K::exec_hi || s.type == K::vcc_hi) why |= lane_blocker::partial_mask;
-                        if (salu && s.isMaskSpecial() && s.dwords < mask_dwords) why |= lane_blocker::partial_mask;
-                        const bool carry_in = (ins.op == Op::v_cndmask || ins.op == Op::v_add_co_ci_u32 ||
-                                               ins.op == Op::v_sub_co_ci_u32 || ins.op == Op::v_subrev_co_ci_u32) &&
-                                              i == 2u;
-                        const bool mask_pos = (logic && mask_dst) || carry_in;
-                        const bool m = is_mask_value(st, s);
-                        if (m && !mask_pos)
-                        {
-                            why |= lane_blocker::mask_as_number;
-                        }
-                        if (mask_pos && !m && s.type != K::scc && !is_uniform_bool(st, s))
-                        {
-                            why |= lane_blocker::number_as_mask;
-                        }
-                    }
-
-                    // Register effects.
-                    const bool cmp = ins.op == Op::v_cmp || ins.op == Op::v_cmp_class;
-                    const bool writes_exec = ins.dst.isExec() || ins.sdst.isExec() || is_saveexec(ins.op) ||
-                                             (cmp && ins.updates_exec);
-                    // Lanes only leave EXEC.
-                    const bool shrinks_exec =
-                        ins.op == Op::s_and_saveexec || ins.op == Op::s_andn1_saveexec || (cmp && ins.updates_exec) ||
-                        (ins.dst.isExec() && ((ins.op == Op::s_and && (ins.src[0].isExec() || ins.src[1].isExec())) ||
-                                              (ins.op == Op::s_andn2 && ins.src[0].isExec())));
-                    bool lane_result = true;
-                    bool loose_result = true;
-                    if (per_thread)
-                    {
-                        const bool l0 = ins.src_count > 0u && lane_src(st, ins.src[0]);
-                        const bool l1 = ins.src_count > 1u && lane_src(st, ins.src[1]);
-                        const bool o0 = ins.src_count > 0u && loose_src(st, ins.src[0]);
-                        const bool o1 = ins.src_count > 1u && loose_src(st, ins.src[1]);
-                        switch (ins.op)
-                        {
-                        case Op::s_mov: case Op::s_mov_b64:
-                            lane_result = l0;
-                            loose_result = o0;
-                            break;
-                        case Op::s_cselect:
-                            lane_result = l0 || l1 || (st.mask[kScc] && st.lane[kScc]);
-                            loose_result = o0 || o1;
-                            break;
-                        case Op::s_and:
-                            lane_result = l0 || l1;
-                            loose_result = o0 && o1;
-                            break;
-                        case Op::s_andn2:
-                            lane_result = l0 || l1;
-                            loose_result = o0;
-                            break;
-                        case Op::s_or: case Op::s_xor:
-                            // Masks made under different EXECs do not combine into a uniform one.
-                            lane_result = l0 || l1 || o0 || o1;
-                            loose_result = o0 || o1;
-                            break;
-                        case Op::s_not: case Op::s_nand: case Op::s_nor: case Op::s_xnor: case Op::s_orn2:
-                            lane_result = l0 || l1;
-                            break;
-                        default:
-                            break;
-                        }
-                        if (is_saveexec(ins.op))
-                        {
-                            lane_result = false; // the old EXEC: set for every lane it was made for
-                        }
-                        if (cmp)
-                        {
-                            // A compare of uniform values is EXEC & <condition>.
-                            lane_result = ins.has_dpp16 || ins.has_dpp8 || ins.has_sdwa;
-                            for (uint8_t i = 0; i < ins.src_count; ++i)
-                            {
-                                lane_result = lane_result || !uniform_src(st, ins.src[i]);
-                            }
-                            loose_result = lane_result;
-                        }
-                        if (ins.dst.type == K::vgpr)
-                        {
-                            bool uniform = is_pure_valu(ins);
-                            for (uint8_t i = 0; uniform && i < ins.src_count; ++i)
-                            {
-                                uniform = uniform_src(st, ins.src[i]);
-                            }
-                            for (uint32_t d = 0; d < std::max<uint32_t>(1u, ins.dst.dwords); ++d)
-                            {
-                                if (ins.dst.reg + d < st.vvar.size()) st.vvar[ins.dst.reg + d] = !uniform;
-                            }
-                        }
-                        if (ins.op >= Op::s_mov && !isScalarOp(ins.op) && !is_pure_valu(ins))
-                        {
-                            // Memory, image and multi-register results.
-                            for (const uint32_t base : {uint32_t{ins.vdata}, uint32_t{ins.vdst}, uint32_t{ins.dst.reg}})
-                            {
-                                for (uint32_t d = 0; d < 4u && base + d < st.vvar.size(); ++d) st.vvar[base + d] = true;
-                            }
-                        }
-                    }
-                    auto set_form = [&](const ir::ValueRef& r, bool lane, bool loose) {
-                        regs_of(r, [&](uint32_t g) {
-                            st.lane[g] = lane;
-                            st.loose[g] = loose;
-                        });
-                        if (r.isVcc())
-                        {
-                            st.lane[kVcc] = lane;
-                            st.loose[kVcc] = loose;
-                        }
-                    };
-                    if (cmp)
-                    {
-                        set_regs(st, ins.dst, true, true);
-                        set_regs(st, ins.sdst, true, true);
-                        set_form(ins.dst, lane_result, loose_result);
-                        set_form(ins.sdst, lane_result, loose_result);
-                    }
-                    else
-                    {
-                        const bool m = is_saveexec(ins.op) || (logic && any_mask_src);
-                        set_regs(st, ins.dst, m, !(logic && !m && all_uniform_bool));
-                        set_regs(st, ins.sdst, ins.has_carry_out, true);
-                        set_form(ins.dst, lane_result, loose_result);
-                        set_form(ins.sdst, true, true);
-                    }
-                    if (is_logic_scc(ins.op))
-                    {
-                        st.mask[kScc] = is_saveexec(ins.op) || ins.dst.isMaskSpecial() || any_mask_src;
-                        // "Any lane" of the new EXEC is no more than an EXEC-skip test.
-                        st.lane[kScc] = (lane_result || loose_result) && !is_saveexec(ins.op) && !ins.dst.isExec();
-                    }
-                    else if (sets_scc_numeric(ins.op))
-                    {
-                        st.mask[kScc] = false;
-                    }
-                    if (writes_exec)
-                    {
-                        st.exec_written = st.exec_written || ins.op != Op::s_wqm;
-                        st.loose.set();
-                        if (!shrinks_exec) st.vvar.set(); // lanes whose registers were never written join
-                    }
-                    return why;
-                };
-
-                uint32_t blockers = 0u;
-                std::unordered_map<uint32_t, size_t> index_of;
-                for (size_t b = 0; b < prog_.blocks.size(); ++b) index_of.emplace(prog_.blocks[b].id, b);
-                std::vector<State> in(prog_.blocks.size());
-                if (!in.empty())
-                {
-                    in[0].varied.set(); // user data and system SGPRs are numbers
-                    in[0].lane.set();
-                    in[0].loose.set();
-                    in[0].vvar.set();
-                }
-                std::vector<bool> queued(prog_.blocks.size(), true);
-                std::vector<size_t> work;
-                for (size_t b = prog_.blocks.size(); b-- > 0;) work.push_back(b);
-                while (!work.empty())
-                {
-                    const size_t b = work.back();
-                    work.pop_back();
-                    queued[b] = false;
-                    State st = in[b];
-                    bool back_edge = false;
-                    if (const auto& target = prog_.blocks[b].branch_target_block)
-                    {
-                        const auto it = index_of.find(*target);
-                        back_edge = it != index_of.end() && it->second <= b;
-                    }
-                    const auto& insts = prog_.blocks[b].insts;
-                    for (size_t i = 0; i < insts.size(); ++i)
-                    {
-                        blockers |= step(st, insts[i], back_edge && i + 1u == insts.size());
-                        if (blockers != 0u && !per_thread) return blockers;
-                    }
-                    for (const auto& succ : {prog_.blocks[b].fallthrough_block, prog_.blocks[b].branch_target_block})
-                    {
-                        if (!succ) continue;
-                        const auto it = index_of.find(*succ);
-                        if (it == index_of.end()) continue;
-                        const State merged{in[it->second].mask | st.mask, in[it->second].varied | st.varied,
-                                           in[it->second].lane | st.lane, in[it->second].loose | st.loose,
-                                           in[it->second].vvar | st.vvar,
-                                           in[it->second].exec_written || st.exec_written};
-                        if (merged != in[it->second])
-                        {
-                            in[it->second] = merged;
-                            if (!queued[it->second])
-                            {
-                                queued[it->second] = true;
-                                work.push_back(it->second);
-                            }
-                        }
-                    }
-                }
-                return blockers;
+            static std::string hexU32(uint32_t v)
+            {
+                char buf[12];
+                std::snprintf(buf, sizeof(buf), "%X", v);
+                return buf;
             }
 
             static bool perThreadDisabled() noexcept
@@ -1567,155 +718,18 @@ namespace ame::shader
                 return v != nullptr && v[0] == '0';
             }
 
-            static bool writesExec(const ir::Instruction& ins) noexcept
+            // Opt-in (AME_SHADER_SIMT=1 or full) until the in-game miscompile is found: with it, the title's lit
+            // passes came out with wrong colours on NVIDIA where the per-thread / wave-emulated forms were right.
+            static bool simtDisabled() noexcept
             {
-                using Op = ir::OpKind;
-                return ins.dst.isExec() || ins.sdst.isExec() || (ins.op >= Op::s_and_saveexec && ins.op <= Op::s_orn1_saveexec) ||
-                       ins.op == Op::s_andn2_wrexec || ins.op == Op::s_andn1_wrexec || ins.op == Op::s_wqm ||
-                       ((ins.op == Op::v_cmp || ins.op == Op::v_cmp_class) && ins.updates_exec);
+                const char* v = std::getenv("AME_SHADER_SIMT");
+                return v == nullptr || v[0] == '0' || v[0] == '\0';
             }
 
-            // Steps of a wave reduction as the compiler lowers WaveActiveSum / BitOr / Min / ...: a register combined
-            // with a lane permutation of itself (`v_or_b32 v1, v1, v1 dpp`), and `v_permlanex16_b32 v2, v1` feeding
-            // the same combine in the next instruction. The lanes they pull in hold the reduction's identity when
-            // they are not running, so for a lane alone in its wave each step leaves the register as it is.
-            void findWaveReductions()
+            static bool simtFull() noexcept
             {
-                using Op = ir::OpKind;
-                using K = ir::ValueRef::Kind;
-                for (const auto& bb : prog_.blocks)
-                {
-                    for (size_t i = 0; i < bb.insts.size(); ++i)
-                    {
-                        const auto& ins = bb.insts[i];
-                        if ((ins.has_dpp16 || ins.has_dpp8) && ins.src_count == 2u && ins.dst.type == K::vgpr &&
-                            ins.src[0].type == K::vgpr && ins.src[1].type == K::vgpr && ins.src[0].reg == ins.dst.reg &&
-                            ins.src[1].reg == ins.dst.reg && !ins.has_sdwa)
-                        {
-                            reduction_steps_.insert(&ins);
-                            continue;
-                        }
-                        if ((ins.op != Op::v_permlanex16_b32 && ins.op != Op::v_permlane16_b32) || i + 1u >= bb.insts.size() ||
-                            ins.dst.type != K::vgpr || ins.src[0].type != K::vgpr)
-                        {
-                            continue;
-                        }
-                        const auto& next = bb.insts[i + 1u];
-                        const uint32_t acc = ins.src[0].reg;
-                        const uint32_t tmp = ins.dst.reg;
-                        if (next.src_count == 2u && next.dst.type == K::vgpr && next.dst.reg == acc && tmp != acc &&
-                            !next.has_dpp16 && !next.has_dpp8 && !next.has_sdwa && next.src[0].type == K::vgpr &&
-                            next.src[1].type == K::vgpr &&
-                            ((next.src[0].reg == tmp && next.src[1].reg == acc) ||
-                             (next.src[0].reg == acc && next.src[1].reg == tmp)))
-                        {
-                            reduction_steps_.insert(&ins);
-                            reduction_steps_.insert(&next);
-                        }
-                    }
-                }
-            }
-
-            // Per-thread programs branch on the thread's own EXEC bit, so past an EXEC-skip branch the bit is set until
-            // EXEC is next written. Collects the instructions that always run with it set (exec_true_): their
-            // results need no EXEC select and their memory accesses no guard. A forward must-analysis.
-            void findExecTrue()
-            {
-                using Op = ir::OpKind;
-                struct State
-                {
-                    bool exec{true};     // the thread's EXEC bit is set
-                    bool scc_exec{true}; // SCC is "EXEC != 0"
-                    bool reached{false};
-                };
-                const size_t n = prog_.blocks.size();
-                if (n == 0u) return;
-                std::unordered_map<uint32_t, size_t> index_of;
-                for (size_t b = 0; b < n; ++b) index_of.emplace(prog_.blocks[b].id, b);
-                auto step = [](State& st, const ir::Instruction& ins) {
-                    const bool saveexec = (ins.op >= Op::s_and_saveexec && ins.op <= Op::s_orn1_saveexec) ||
-                                          ins.op == Op::s_andn2_wrexec || ins.op == Op::s_andn1_wrexec;
-                    const bool salu = ins.op >= Op::s_mov && ins.op <= Op::s_bfm_b64;
-                    if (writesExec(ins))
-                    {
-                        st.exec = false;
-                        // SALU logic sets SCC to "result != 0"; s_mov and v_cmpx leave it.
-                        st.scc_exec = saveexec || (ins.dst.isExec() && ins.op >= Op::s_and && ins.op <= Op::s_xnor);
-                    }
-                    else if ((salu && !keepsScc(ins.op)) || ins.dst.type == ir::ValueRef::Kind::scc ||
-                             ins.sdst.type == ir::ValueRef::Kind::scc)
-                    {
-                        st.scc_exec = false;
-                    }
-                };
-                std::vector<State> in(n);
-                in[0] = State{!hasComputeDispatchLimits(), false, true};
-                std::vector<size_t> work{0u};
-                auto flow = [&](const std::optional<uint32_t>& succ, State st) {
-                    if (!succ) return;
-                    const auto it = index_of.find(*succ);
-                    if (it == index_of.end()) return;
-                    State& dst = in[it->second];
-                    const State merged = dst.reached ? State{dst.exec && st.exec, dst.scc_exec && st.scc_exec, true}
-                                                     : State{st.exec, st.scc_exec, true};
-                    if (merged.exec != dst.exec || merged.scc_exec != dst.scc_exec || !dst.reached)
-                    {
-                        dst = merged;
-                        work.push_back(it->second);
-                    }
-                };
-                while (!work.empty())
-                {
-                    const size_t b = work.back();
-                    work.pop_back();
-                    State st = in[b];
-                    const auto& bb = prog_.blocks[b];
-                    for (const auto& ins : bb.insts) step(st, ins);
-                    State taken = st;
-                    State fall = st;
-                    if (!bb.insts.empty())
-                    {
-                        switch (bb.insts.back().op)
-                        {
-                        case Op::cbranch_execz:
-                            taken.exec = false;
-                            fall.exec = true;
-                            break;
-                        case Op::cbranch_execnz:
-                            taken.exec = true;
-                            fall.exec = false;
-                            break;
-                        case Op::cbranch_scc1:
-                            if (st.scc_exec)
-                            {
-                                taken.exec = true;
-                                fall.exec = false;
-                            }
-                            break;
-                        case Op::cbranch_scc0:
-                            if (st.scc_exec)
-                            {
-                                taken.exec = false;
-                                fall.exec = true;
-                            }
-                            break;
-                        default:
-                            break;
-                        }
-                    }
-                    flow(bb.branch_target_block, taken);
-                    flow(bb.fallthrough_block, fall);
-                }
-                for (size_t b = 0; b < n; ++b)
-                {
-                    if (!in[b].reached) continue;
-                    State st = in[b];
-                    for (const auto& ins : prog_.blocks[b].insts)
-                    {
-                        if (st.exec) exec_true_.insert(&ins);
-                        step(st, ins);
-                    }
-                }
+                const char* v = std::getenv("AME_SHADER_SIMT");
+                return v != nullptr && std::string_view(v) == "full";
             }
 
             // Removes `if (true)` selections whose merge block has no other predecessor: the EXEC guards of
@@ -1802,31 +816,6 @@ namespace ame::shader
                                body_.begin() + static_cast<std::ptrdiff_t>(insts[k].at + insts[k].wc));
                 }
                 body_ = std::move(out);
-            }
-
-            // SGPRs only differ between the banks where a waterfall made them per lane (and SCC where it was computed
-            // from those). Scalar ALU and SMEM instructions that touch neither those nor lane masks are emitted for bank
-            // 0 only and their results copied to bank 1.
-            static bool isScalarOp(ir::OpKind o) noexcept
-            {
-                return (o >= ir::OpKind::s_mov && o <= ir::OpKind::s_bfm_b64) || o == ir::OpKind::s_getpc_b64 ||
-                       o == ir::OpKind::s_load || o == ir::OpKind::s_buffer_load;
-            }
-
-            static bool keepsScc(ir::OpKind o) noexcept
-            {
-                using Op = ir::OpKind;
-                switch (o)
-                {
-                case Op::s_mov: case Op::s_mov_b64: case Op::s_cmov: case Op::s_cselect: case Op::s_brev:
-                case Op::s_mul_i32: case Op::s_mul_hi_u32: case Op::s_mul_hi_i32: case Op::s_bfm_b32: case Op::s_bfm_b64:
-                case Op::s_sext_i32_i8: case Op::s_sext_i32_i16: case Op::s_ff1_i32_b32: case Op::s_flbit_i32_b32:
-                case Op::s_ff1_i32_b64: case Op::s_bitset0_b32: case Op::s_bitset1_b32: case Op::s_getpc_b64:
-                case Op::s_load: case Op::s_buffer_load:
-                    return true;
-                default:
-                    return false;
-                }
             }
 
             // SGPRs a scalar instruction writes.
@@ -2325,11 +1314,6 @@ namespace ame::shader
             // Per-lane bit of a wave mask held as (lo, hi) dwords.
             uint32_t maskBitFromWords(uint32_t lo, uint32_t hi)
             {
-                if (thread_)
-                {
-                    return emitBinop(spv::OpINotEqual, ty_bool_, emitBinop(spv::OpBitwiseAnd, ty_u32_, lo, constU32(1u)),
-                                      constU32(0u));
-                }
                 if (dual_)
                 {
                     const uint32_t word = (bank_ == 0u) ? lo : hi;
@@ -2414,6 +1398,13 @@ namespace ame::shader
                 case ir::ValueRef::Kind::vccz:
                     return emitUnop(spv::OpLogicalNot, ty_bool_, waveAnyMask(true));
                 case ir::ValueRef::Kind::execz:
+                    // simt_: an EXEC-skip branch stays per thread. A thread whose bit is clear has nothing to do in
+                    // the region (findExecTrue relies on that), and the threads that do enter are the lanes EXEC
+                    // holds, which is all the subgroup operations in there may see.
+                    if (simt_)
+                    {
+                        return emitUnop(spv::OpLogicalNot, ty_bool_, emitLoad(ty_bool_, exec_var_));
+                    }
                     return emitUnop(spv::OpLogicalNot, ty_bool_, waveAnyMask(false));
                 case ir::ValueRef::Kind::imm_u32:
                     if (ref.imm == 0u || ref.imm == 0xFFFFFFFFu)
@@ -2842,16 +1833,6 @@ namespace ame::shader
                 return emitSelect(ty, to_zero, zero, c);
             }
 
-            std::pair<uint32_t, uint32_t> emitUnpackHalf2x16(uint32_t packed_u32)
-            {
-                const uint32_t vec = emitGlsl1(GLSLstd450UnpackHalf2x16, ty_vec2_f32_, packed_u32);
-                const uint32_t lo = allocId();
-                const uint32_t hi = allocId();
-                pushInst(body_, spv::OpCompositeExtract, {ty_f32_, lo, vec, 0u});
-                pushInst(body_, spv::OpCompositeExtract, {ty_f32_, hi, vec, 1u});
-                return {lo, hi};
-            }
-
             uint32_t readF16AsF32(const ir::Instruction& ins, uint8_t idx)
             {
                 const auto& ref = ins.src[idx];
@@ -3256,10 +2237,6 @@ namespace ame::shader
 
             uint32_t emitWaveLaneId()
             {
-                if (thread_)
-                {
-                    return constU32(0u);
-                }
                 if (dual_)
                 {
                     const uint32_t lane = emitBankLane();
@@ -3267,7 +2244,8 @@ namespace ame::shader
                 }
                 if (!hasWorkgroupBuiltins())
                 {
-                    return emitLoad(ty_u32_, gfx_subgroup_lane_var_);
+                    // Vertices and fragments have no position in a wave of their own: lane 0.
+                    return thread_ ? constU32(0u) : emitLoad(ty_u32_, gfx_subgroup_lane_var_);
                 }
                 const uint32_t lid = emitLoad(ty_uvec3_, local_id_var_);
                 const uint32_t lx = allocId();
@@ -3295,6 +2273,15 @@ namespace ame::shader
                 return emitBinop(spv::OpBitwiseAnd, ty_u32_, flat_tid, constU32(lane_mask));
             }
 
+            // The hardware checks LDS addresses against the workgroup's allocation: a read beyond it returns 0 and
+            // a write is dropped. NVIDIA faults the device instead ("Out-Of-Range Address", CS_SortRayTiles at
+            // byte 0x4800 on 2026-11-30), so out-of-range indices go to the spare dwords past the array.
+            uint32_t ldsIndex(uint32_t idx, bool write)
+            {
+                const uint32_t oob = emitBinop(spv::OpUGreaterThanEqual, ty_bool_, idx, constU32(lds_dwords_));
+                return emitSelect(ty_u32_, oob, constU32(write ? lds_dwords_ : lds_dwords_ + 1u), idx);
+            }
+
             uint32_t emitDsDwordIdx(uint8_t vaddr_reg, uint32_t byte_offset)
             {
                 uint32_t byte_addr = emitLoad(ty_u32_, v_regs_[vaddr_reg]);
@@ -3302,7 +2289,17 @@ namespace ame::shader
                 {
                     byte_addr = emitBinop(spv::OpIAdd, ty_u32_, byte_addr, constU32(byte_offset));
                 }
-                return emitBinop(spv::OpShiftRightLogical, ty_u32_, byte_addr, constU32(2u));
+                return elemIndex(byte_addr);
+            }
+
+            // `v` (u32 or u64 type `ty`) rounded down to a multiple of the power of two `bytes`, as v - (v & (bytes - 1))
+            // rather than v & ~(bytes - 1): nir_opt_algebraic's iand(a, -4) rules ask is_unsigned_multiple_of_4 of
+            // `a` and of each term of an iadd under the mask, which walks the address's phi/bcsel web (see elemIndex;
+            // 1,112 such masks in b1ff265b9d060f84, mostly on translate_guest_address results).
+            uint32_t alignDown(uint32_t ty, uint32_t v, uint32_t bytes)
+            {
+                const uint32_t low_mask = (ty == ty_u32_) ? constU32(bytes - 1u) : constU64(bytes - 1u);
+                return emitBinop(spv::OpISub, ty, v, emitBinop(spv::OpBitwiseAnd, ty, v, low_mask));
             }
 
             uint32_t emitCmpFloat(ir::CmpPred pred, uint32_t a, uint32_t b)
@@ -3915,42 +2912,6 @@ namespace ame::shader
                 }
             }
 
-            // The runtime's user-data dwords, read as the SGPRs' initial values (ResourcePlan::userData):
-            // PushConstant UserData { uint data[n]; } at byte offset 4 * user_data_offset_dwords.
-            void declareUserDataBlock()
-            {
-                uint32_t count = 0;
-                for (const auto& u : plan_.user_data)
-                {
-                    count = std::max<uint32_t>(count, u.dword + 1u);
-                }
-                for (const auto& b : plan_.bindings)
-                {
-                    if (b.is_array)
-                    {
-                        count = std::max<uint32_t>(count, static_cast<uint32_t>(b.user_data_dword) + 1u);
-                    }
-                }
-                if (hasComputeDispatchLimits())
-                {
-                    count = std::max<uint32_t>(count, kComputeDispatchLimitOffsetDwords + 3u);
-                }
-                count = std::max(count, 1u);
-                const uint32_t arr = allocId();
-                const uint32_t block = allocId();
-                pushInst(types_consts_, spv::OpTypeArray, {arr, ty_u32_, constU32(count)});
-                pushInst(types_consts_, spv::OpTypeStruct, {block, arr});
-                pushInst(types_consts_, spv::OpVariable,
-                          {typePtr(spv::StorageClassPushConstant, block), user_data_var_, spv::StorageClassPushConstant});
-                pushInst(annotations_, spv::OpDecorate, {arr, spv::DecorationArrayStride, 4u});
-                pushInst(annotations_, spv::OpMemberDecorate,
-                          {block, 0u, spv::DecorationOffset, 4u * opts_.user_data_offset_dwords});
-                pushInst(annotations_, spv::OpDecorate, {block, spv::DecorationBlock});
-                emitName(block, "UserData");
-                emitMemberName(block, 0u, "data");
-                emitName(user_data_var_, "user_data");
-            }
-
             void loadUserData()
             {
                 for (const auto& u : plan_.user_data)
@@ -4115,32 +3076,6 @@ namespace ame::shader
                 }
             }
 
-            struct BufRef
-            {
-                uint32_t var{0};
-                uint32_t array_index{0}; // 0 = not a descriptor array
-                bool non_uniform{false};
-                bool uses_heap_typed_table{false};
-                uint32_t table_entry{0}; // typed buffer table entry of a runtime-stride binding (0 = none)
-            };
-
-            uint32_t bindlessIndirVar(bool is_sampler) const
-            {
-                const auto* b = is_sampler ? plan_.bindlessSamplerIndir() : plan_.bindlessResourceIndir();
-                if (b == nullptr)
-                {
-                    return 0u;
-                }
-                const auto it = descriptors_.find(b->binding);
-                return it != descriptors_.end() ? it->second.var : 0u;
-            }
-
-            void decorateNonUniform(uint32_t id)
-            {
-                requireCap(spv::CapabilityShaderNonUniform);
-                pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationNonUniform});
-            }
-
             // Bindless interned pool slot: the elided descriptor fetch mapped guest heap slot -> pool slot via the
             // per-heap indirection SSBO (0 = permanent null descriptor). Clamp against the pool's max index from the
             // header so an uninitialized SGPR can never index past the descriptor buffer.
@@ -4158,25 +3093,6 @@ namespace ame::shader
                     decorateNonUniform(idx);
                 }
                 return idx;
-            }
-
-            void requireNonUniformCap(ResourceKind k)
-            {
-                switch (k)
-                {
-                case ResourceKind::ssbo_ro:
-                case ResourceKind::ssbo_rw:
-                case ResourceKind::unknown: requireCap(spv::CapabilityStorageBufferArrayNonUniformIndexing); break;
-                case ResourceKind::storage_image: requireCap(spv::CapabilityStorageImageArrayNonUniformIndexing); break;
-                case ResourceKind::uniform_texel_buffer:
-                    requireCap(spv::CapabilityUniformTexelBufferArrayNonUniformIndexing);
-                    break;
-                case ResourceKind::storage_texel_buffer:
-                    requireCap(spv::CapabilityStorageTexelBufferArrayNonUniformIndexing);
-                    break;
-                case ResourceKind::sampled_image:
-                case ResourceKind::sampler: requireCap(spv::CapabilitySampledImageArrayNonUniformIndexing); break;
-                }
             }
 
             BufRef resolveBuffer(const ir::Instruction& ins, uint32_t fallback_binding)
@@ -4226,24 +3142,6 @@ namespace ame::shader
                 return r;
             }
 
-            uint32_t bufPtr(const BufRef& b, uint32_t dword_idx)
-            {
-                const uint32_t ptr = allocId();
-                if (b.array_index != 0u)
-                {
-                    pushInst(body_, spv::OpAccessChain, {ty_ptr_sb_u32_, ptr, b.var, b.array_index, constU32(0u), dword_idx});
-                    if (b.non_uniform)
-                    {
-                        decorateNonUniform(ptr);
-                    }
-                }
-                else
-                {
-                    pushInst(body_, spv::OpAccessChain, {ty_ptr_sb_u32_, ptr, b.var, constU32(0u), dword_idx});
-                }
-                return ptr;
-            }
-
             // Program word `word` (dword index from the start of the code), clamped into the embedded window.
             uint32_t loadCodeWord(uint32_t word)
             {
@@ -4264,153 +3162,6 @@ namespace ame::shader
                              std::to_string(ins.source_offset);
                 }
                 return false;
-            }
-
-            uint32_t u64Type()
-            {
-                if (ty_u64_ == 0u)
-                {
-                    requireCap(spv::CapabilityInt64);
-                    ty_u64_ = allocId();
-                    pushInst(types_consts_, spv::OpTypeInt, {ty_u64_, 64u, 0u});
-                }
-                return ty_u64_;
-            }
-
-            uint32_t f64Type()
-            {
-                if (ty_f64_ == 0u)
-                {
-                    requireCap(spv::CapabilityFloat64);
-                    ty_f64_ = allocId();
-                    pushInst(types_consts_, spv::OpTypeFloat, {ty_f64_, 64u});
-                }
-                return ty_f64_;
-            }
-
-            uint32_t constU64(uint64_t v)
-            {
-                if (const auto it = u64_consts_.find(v); it != u64_consts_.end())
-                {
-                    return it->second;
-                }
-                const uint32_t id = allocId();
-                pushInst(types_consts_, spv::OpConstant,
-                          {u64Type(), id, static_cast<uint32_t>(v), static_cast<uint32_t>(v >> 32)});
-                u64_consts_.emplace(v, id);
-                return id;
-            }
-
-            // A constant of the 32- or 64-bit unsigned type `ty`.
-            uint32_t constUint(uint32_t ty, uint64_t v)
-            {
-                return (ty == ty_u32_) ? constU32(static_cast<uint32_t>(v)) : constU64(v);
-            }
-
-            uint32_t makeU64(uint32_t lo, uint32_t hi)
-            {
-                const uint32_t vec = allocId();
-                pushInst(body_, spv::OpCompositeConstruct, {ty_uvec2_, vec, lo, hi});
-                return emitUnop(spv::OpBitcast, u64Type(), vec);
-            }
-
-            std::pair<uint32_t, uint32_t> splitU64(uint32_t v)
-            {
-                const uint32_t vec = emitUnop(spv::OpBitcast, ty_uvec2_, v);
-                return {extract(ty_u32_, vec, 0u), extract(ty_u32_, vec, 1u)};
-            }
-
-            // Adds a module-scope variable declared after OpEntryPoint to its interface list (SPIR-V 1.4+).
-            void addEntryInterface(uint32_t var)
-            {
-                const uint32_t wc = entry_sec_[0] >> 16;
-                entry_sec_.insert(entry_sec_.begin() + wc, var);
-                entry_sec_[0] = ((wc + 1u) << 16) | (entry_sec_[0] & 0xFFFFu);
-            }
-
-            // u32 word `idx` of the address table.
-            uint32_t addressTableWord(uint32_t table_var, uint32_t idx)
-            {
-                return emitLoad(ty_u32_, access(ty_ptr_sb_u32_, table_var, {constU32(0u), idx}));
-            }
-
-            // translate_guest_address(u64 va) -> u64 device address, 0 when no table entry covers va: a binary search
-            // over the address table (address_table_layout), emitted once as its own function.
-            uint32_t emitTranslateGuestAddress(uint32_t va)
-            {
-                if (translate_fn_ == 0u)
-                {
-                    uses_bda_ = true;
-                    requireCap(spv::CapabilityPhysicalStorageBufferAddresses);
-                    const uint32_t u64 = u64Type();
-                    const uint32_t fn_ty = allocId();
-                    pushInst(types_consts_, spv::OpTypeFunction, {fn_ty, u64, u64});
-                    const uint32_t table = descriptors_.at(plan_.addressTable()->binding).var;
-                    translate_fn_ = allocId();
-                    emitName(translate_fn_, "translate_guest_address");
-
-                    std::vector<uint32_t> main_body;
-                    std::swap(main_body, body_);
-                    const uint32_t addr = allocId();
-                    pushInst(body_, spv::OpFunction, {u64, translate_fn_, spv::FunctionControlMaskNone, fn_ty});
-                    translate_control_word_ = body_.size() - 2u;
-                    pushInst(body_, spv::OpFunctionParameter, {u64, addr});
-                    pushInst(body_, spv::OpLabel, {allocId()});
-                    const uint32_t lo_var = allocId();
-                    const uint32_t hi_var = allocId();
-                    pushInst(body_, spv::OpVariable, {ty_ptr_fn_u32_, lo_var, spv::StorageClassFunction});
-                    pushInst(body_, spv::OpVariable, {ty_ptr_fn_u32_, hi_var, spv::StorageClassFunction});
-                    using namespace address_table_layout;
-                    auto qword = [&](uint32_t entry, uint32_t field) {
-                        const uint32_t w = emitBinop(spv::OpIAdd, ty_u32_,
-                                                      emitBinop(spv::OpIMul, ty_u32_, entry, constU32(kEntryWords)),
-                                                      constU32(kHeaderWords + 2u * field));
-                        return makeU64(addressTableWord(table, w),
-                                        addressTableWord(table, emitBinop(spv::OpIAdd, ty_u32_, w, constU32(1u))));
-                    };
-                    emitStore(lo_var, constU32(0u));
-                    emitStore(hi_var, addressTableWord(table, constU32(0u)));
-                    const uint32_t header = allocId();
-                    const uint32_t body = allocId();
-                    const uint32_t cont = allocId();
-                    const uint32_t merge = allocId();
-                    pushInst(body_, spv::OpBranch, {header});
-                    pushInst(body_, spv::OpLabel, {header});
-                    const uint32_t lo = emitLoad(ty_u32_, lo_var);
-                    const uint32_t hi = emitLoad(ty_u32_, hi_var);
-                    const uint32_t more = emitBinop(spv::OpULessThan, ty_bool_, lo, hi);
-                    pushInst(body_, spv::OpLoopMerge, {merge, cont, 0u});
-                    pushInst(body_, spv::OpBranchConditional, {more, body, merge});
-                    pushInst(body_, spv::OpLabel, {body});
-                    // Find the last entry whose base is <= va.
-                    const uint32_t mid = emitBinop(spv::OpShiftRightLogical, ty_u32_, emitBinop(spv::OpIAdd, ty_u32_, lo, hi),
-                                                    constU32(1u));
-                    const uint32_t le = emitBinop(spv::OpULessThanEqual, ty_bool_, qword(mid, 0u), addr);
-                    emitStore(lo_var, emitSelect(ty_u32_, le, emitBinop(spv::OpIAdd, ty_u32_, mid, constU32(1u)), lo));
-                    emitStore(hi_var, emitSelect(ty_u32_, le, hi, mid));
-                    pushInst(body_, spv::OpBranch, {cont});
-                    pushInst(body_, spv::OpLabel, {cont});
-                    pushInst(body_, spv::OpBranch, {header});
-                    pushInst(body_, spv::OpLabel, {merge});
-                    const uint32_t found = emitLoad(ty_u32_, lo_var);
-                    const uint32_t any = emitBinop(spv::OpINotEqual, ty_bool_, found, constU32(0u));
-                    // The runtime sizes the table for at least one entry, so entry 0 is readable when it is empty.
-                    const uint32_t idx = emitSelect(ty_u32_, any, emitBinop(spv::OpISub, ty_u32_, found, constU32(1u)),
-                                                     constU32(0u));
-                    const uint32_t inside = emitBinop(spv::OpLogicalAnd, ty_bool_, any,
-                                                       emitBinop(spv::OpULessThan, ty_bool_, addr, qword(idx, 1u)));
-                    const uint32_t result = emitSelect(u64, inside, emitBinop(spv::OpIAdd, u64, addr, qword(idx, 2u)),
-                                                        constU64(0u));
-                    pushInst(body_, spv::OpReturnValue, {result});
-                    pushInst(body_, spv::OpFunctionEnd, {});
-                    translate_control_word_ += extra_functions_.size();
-                    extra_functions_.insert(extra_functions_.end(), body_.begin(), body_.end());
-                    std::swap(main_body, body_);
-                }
-                ++translate_calls_;
-                const uint32_t id = allocId();
-                pushInst(body_, spv::OpFunctionCall, {u64Type(), id, translate_fn_, va});
-                return id;
             }
 
             // Guest VA of a GLOBAL access without a binding: SGPR pair + 32-bit VGPR offset, or a 64-bit VGPR pair,
@@ -4435,453 +3186,6 @@ namespace ame::shader
                                       constU64(static_cast<uint64_t>(static_cast<int64_t>(ins.simm))));
                 }
                 return addr;
-            }
-
-            // The intersection unit's arithmetic as measured on the Radeon (tests/bvh_reference.hpp is the CPU model
-            // and the record of what the sweeps found): every f32 operation rounds toward zero and flushes denormal
-            // results, so each one is an RNE operation plus its exact error (TwoSum, FMA residual), stepped one ulp
-            // toward zero when the error points that way.
-            uint32_t bvhNc(uint32_t id)
-            {
-                pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationNoContraction});
-                return id;
-            }
-
-            // Comparisons are exact too, so no driver reorders them around the error terms.
-            uint32_t bvhCmp(uint16_t op, uint32_t a, uint32_t b) { return bvhNc(emitBinop(op, ty_bool_, a, b)); }
-
-            uint32_t bvhBits(uint32_t f) { return bitcastF32ToU32(f); }
-
-            uint32_t bvhFlush(uint32_t f)
-            {
-                const uint32_t b = bvhBits(f);
-                const uint32_t denorm = emitBinop(spv::OpIEqual, ty_bool_, laneAnd(b, 0x7F800000u), constU32(0u));
-                return bitcastU32ToF32(emitSelect(ty_u32_, denorm, laneAnd(b, 0x80000000u), b));
-            }
-
-            uint32_t bvhTowardZero(uint32_t rne, uint32_t err, uint32_t a, uint32_t b)
-            {
-                const uint32_t bits = bvhBits(rne);
-                const uint32_t opposite =
-                    emitBinop(spv::OpINotEqual, ty_bool_, emitBinop(spv::OpShiftRightLogical, ty_u32_, bvhBits(err), constU32(31u)),
-                               emitBinop(spv::OpShiftRightLogical, ty_u32_, bits, constU32(31u)));
-                const uint32_t inf = emitUnop(spv::OpIsInf, ty_bool_, rne);
-                uint32_t adj = emitBinop(spv::OpLogicalAnd, ty_bool_, bvhCmp(spv::OpFOrdNotEqual, err, constF32(0.0f)),
-                                          opposite);
-                adj = emitBinop(spv::OpLogicalAnd, ty_bool_, adj, bvhCmp(spv::OpFOrdNotEqual, rne, constF32(0.0f)));
-                adj = emitBinop(spv::OpLogicalAnd, ty_bool_, adj, emitUnop(spv::OpLogicalNot, ty_bool_, inf));
-                uint32_t r = emitSelect(ty_u32_, adj, emitBinop(spv::OpISub, ty_u32_, bits, constU32(1u)), bits);
-                // Overflow of finite operands saturates at the largest finite value.
-                const uint32_t finite_in = emitUnop(spv::OpLogicalNot, ty_bool_,
-                                                     emitBinop(spv::OpLogicalOr, ty_bool_, emitUnop(spv::OpIsInf, ty_bool_, a),
-                                                                emitUnop(spv::OpIsInf, ty_bool_, b)));
-                const uint32_t ovf = emitBinop(spv::OpLogicalAnd, ty_bool_, inf, finite_in);
-                r = emitSelect(ty_u32_, ovf, emitBinop(spv::OpBitwiseOr, ty_u32_, laneAnd(bits, 0x80000000u), constU32(0x7F7FFFFFu)), r);
-                return bvhFlush(bitcastU32ToF32(r));
-            }
-
-            uint32_t bvhAdd(uint32_t a, uint32_t b)
-            {
-                const uint32_t s = bvhNc(emitBinop(spv::OpFAdd, ty_f32_, a, b));
-                const uint32_t bb = bvhNc(emitBinop(spv::OpFSub, ty_f32_, s, a));
-                const uint32_t ea = bvhNc(emitBinop(spv::OpFSub, ty_f32_, a, bvhNc(emitBinop(spv::OpFSub, ty_f32_, s, bb))));
-                const uint32_t eb = bvhNc(emitBinop(spv::OpFSub, ty_f32_, b, bb));
-                return bvhTowardZero(s, bvhNc(emitBinop(spv::OpFAdd, ty_f32_, ea, eb)), a, b);
-            }
-
-            uint32_t bvhSub(uint32_t a, uint32_t b) { return bvhAdd(a, emitUnop(spv::OpFNegate, ty_f32_, b)); }
-
-            uint32_t bvhMul(uint32_t a, uint32_t b)
-            {
-                const uint32_t p = bvhNc(emitBinop(spv::OpFMul, ty_f32_, a, b));
-                const uint32_t err = bvhNc(emitGlsl3(GLSLstd450Fma, ty_f32_, a, b, emitUnop(spv::OpFNegate, ty_f32_, p)));
-                return bvhTowardZero(p, err, a, b);
-            }
-
-            // IEEE minNum / maxNum (a NaN operand gives the other one); the sign of a zero result does not matter
-            // where these are used.
-            uint32_t bvhMin(uint32_t a, uint32_t b)
-            {
-                const uint32_t pick_b = emitBinop(spv::OpLogicalOr, ty_bool_, emitUnop(spv::OpIsNan, ty_bool_, a),
-                                                   bvhCmp(spv::OpFOrdLessThan, b, a));
-                return emitSelect(ty_f32_, pick_b, b, a);
-            }
-
-            uint32_t bvhMax(uint32_t a, uint32_t b)
-            {
-                const uint32_t pick_b = emitBinop(spv::OpLogicalOr, ty_bool_, emitUnop(spv::OpIsNan, ty_bool_, a),
-                                                   bvhCmp(spv::OpFOrdGreaterThan, b, a));
-                return emitSelect(ty_f32_, pick_b, b, a);
-            }
-
-            // x grown by `ulps` units in the last place, saturating at +inf; negative x is returned unchanged.
-            uint32_t bvhGrow(uint32_t x, uint32_t ulps)
-            {
-                const uint32_t mag = laneAnd(bvhBits(x), 0x7FFFFFFFu);
-                const uint32_t grown = emitGlsl2(GLSLstd450UMin, ty_u32_, emitBinop(spv::OpIAdd, ty_u32_, mag, ulps),
-                                                  constU32(0x7F800000u));
-                return emitSelect(ty_f32_, bvhCmp(spv::OpFOrdLessThan, x, constF32(0.0f)), x,
-                                   bitcastU32ToF32(grown));
-            }
-
-            // A triangle result word: zeros are +0 and NaNs the negative default NaN.
-            uint32_t bvhOutBits(uint32_t f)
-            {
-                const uint32_t b = emitSelect(ty_u32_, bvhCmp(spv::OpFOrdEqual, f, constF32(0.0f)),
-                                               constU32(0u), bvhBits(f));
-                return emitSelect(ty_u32_, emitUnop(spv::OpIsNan, ty_bool_, f), constU32(0xFFC00000u), b);
-            }
-
-            uint32_t bvhAnd(uint32_t a, uint32_t b) { return emitBinop(spv::OpLogicalAnd, ty_bool_, a, b); }
-            uint32_t bvhOr(uint32_t a, uint32_t b) { return emitBinop(spv::OpLogicalOr, ty_bool_, a, b); }
-            uint32_t bvhNot(uint32_t a) { return emitUnop(spv::OpLogicalNot, ty_bool_, a); }
-
-            // Box node: four slab tests, children sorted by entry distance when the T# asks for it.
-            std::array<uint32_t, 4> bvhBox(const std::array<uint32_t, 32>& w, uint32_t box32, uint32_t valid,
-                                            uint32_t extent, const std::array<uint32_t, 3>& org,
-                                            const std::array<uint32_t, 3>& inv, uint32_t grow_ulps, uint32_t sort)
-            {
-                std::array<uint32_t, 4> child{}, dist{};
-                const uint32_t ext_grown = bvhGrow(extent, grow_ulps);
-                for (uint32_t c = 0; c < 4; ++c)
-                {
-                    std::array<uint32_t, 6> h{};
-                    for (uint32_t p = 0; p < 3; ++p)
-                    {
-                        const auto [x, y] = emitUnpackHalf2x16(w[4u + 3u * c + p]);
-                        h[2u * p] = x;
-                        h[2u * p + 1u] = y;
-                    }
-                    std::array<uint32_t, 3> tn{}, tf{};
-                    for (uint32_t k = 0; k < 3; ++k)
-                    {
-                        const uint32_t lo = emitSelect(ty_f32_, box32, bitcastU32ToF32(w[4u + 6u * c + k]), h[k]);
-                        const uint32_t hi = emitSelect(ty_f32_, box32, bitcastU32ToF32(w[4u + 6u * c + 3u + k]), h[3u + k]);
-                        const uint32_t a = bvhMul(bvhSub(bvhFlush(lo), org[k]), inv[k]);
-                        const uint32_t b = bvhMul(bvhSub(bvhFlush(hi), org[k]), inv[k]);
-                        const uint32_t fwd = bvhCmp(spv::OpFOrdGreaterThanEqual, inv[k], constF32(0.0f));
-                        tn[k] = emitSelect(ty_f32_, fwd, a, b);
-                        tf[k] = emitSelect(ty_f32_, fwd, b, a);
-                    }
-                    const uint32_t near_t = bvhMax(bvhMax(tn[0], tn[1]), tn[2]);
-                    const uint32_t far_t = bvhMin(bvhMin(tf[0], tf[1]), tf[2]);
-                    const uint32_t entry = emitSelect(ty_f32_, bvhCmp(spv::OpFOrdGreaterThan, near_t, constF32(0.0f)),
-                                                       near_t, constF32(0.0f));
-                    uint32_t hit = bvhAnd(valid, emitBinop(spv::OpINotEqual, ty_bool_, w[c], constU32(0xFFFFFFFFu)));
-                    hit = bvhAnd(hit, bvhCmp(spv::OpFOrdGreaterThanEqual, far_t, constF32(0.0f)));
-                    hit = bvhAnd(hit, bvhCmp(spv::OpFOrdLessThanEqual, entry, ext_grown));
-                    hit = bvhAnd(hit, bvhCmp(spv::OpFOrdLessThanEqual, near_t, bvhGrow(far_t, grow_ulps)));
-                    child[c] = emitSelect(ty_u32_, hit, w[c], constU32(0xFFFFFFFFu));
-                    dist[c] = emitSelect(ty_f32_, hit, entry, constF32(std::numeric_limits<float>::infinity()));
-                }
-                constexpr std::array<std::pair<uint32_t, uint32_t>, 5> net{{{0, 2}, {1, 3}, {0, 1}, {2, 3}, {1, 2}}};
-                for (const auto& [a, b] : net)
-                {
-                    const uint32_t swap = bvhAnd(sort, bvhCmp(spv::OpFOrdLessThan, dist[b], dist[a]));
-                    const uint32_t da = dist[a], ca = child[a];
-                    dist[a] = emitSelect(ty_f32_, swap, dist[b], da);
-                    dist[b] = emitSelect(ty_f32_, swap, da, dist[b]);
-                    child[a] = emitSelect(ty_u32_, swap, child[b], ca);
-                    child[b] = emitSelect(ty_u32_, swap, ca, child[b]);
-                }
-                return child;
-            }
-
-            // Triangle node: one of the four triangles over its five vertices, a watertight test in a frame whose
-            // z is the largest direction axis.
-            std::array<uint32_t, 4> bvhTriangle(const std::array<uint32_t, 32>& w, uint32_t kind, uint32_t valid,
-                                                 const std::array<uint32_t, 3>& org_in, const std::array<uint32_t, 3>& dir_in,
-                                                 uint32_t return_ij)
-            {
-                constexpr uint32_t tri[4][3] = {{0, 1, 2}, {1, 3, 2}, {2, 3, 4}, {2, 4, 0}};
-                std::array<std::array<uint32_t, 3>, 3> p{};
-                for (uint32_t v = 0; v < 3; ++v)
-                {
-                    for (uint32_t k = 0; k < 3; ++k)
-                    {
-                        uint32_t word = w[tri[0][v] * 3u + k];
-                        for (uint32_t kk = 1; kk < 4; ++kk)
-                        {
-                            word = emitSelect(ty_u32_, emitBinop(spv::OpIEqual, ty_bool_, kind, constU32(kk)),
-                                               w[tri[kk][v] * 3u + k], word);
-                        }
-                        p[v][k] = bvhFlush(bitcastU32ToF32(word));
-                    }
-                }
-                std::array<uint32_t, 3> o0{}, d0{}, ad{};
-                for (uint32_t k = 0; k < 3; ++k)
-                {
-                    o0[k] = bvhFlush(org_in[k]);
-                    d0[k] = bvhFlush(dir_in[k]);
-                    ad[k] = emitGlsl1(GLSLstd450FAbs, ty_f32_, d0[k]);
-                }
-                const uint32_t y_largest = bvhCmp(spv::OpFOrdLessThan, ad[0], ad[1]);
-                const uint32_t z_largest =
-                    bvhCmp(spv::OpFOrdLessThan, emitSelect(ty_f32_, y_largest, ad[1], ad[0]), ad[2]);
-                auto rotate = [&](const std::array<uint32_t, 3>& v) {
-                    std::array<uint32_t, 3> o{};
-                    for (uint32_t i = 0; i < 3; ++i)
-                    {
-                        o[i] = emitSelect(ty_f32_, z_largest, v[i],
-                                           emitSelect(ty_f32_, y_largest, v[(i + 2u) % 3u], v[(i + 1u) % 3u]));
-                    }
-                    return o;
-                };
-                const auto org = rotate(o0);
-                const auto dir = rotate(d0);
-                std::array<std::array<uint32_t, 3>, 3> proj{};
-                for (uint32_t v = 0; v < 3; ++v)
-                {
-                    const auto pos = rotate(p[v]);
-                    std::array<uint32_t, 3> rel{};
-                    for (uint32_t k = 0; k < 3; ++k)
-                    {
-                        rel[k] = bvhSub(pos[k], org[k]);
-                    }
-                    proj[v] = {bvhSub(bvhMul(rel[0], dir[2]), bvhMul(dir[0], rel[2])),
-                               bvhSub(bvhMul(rel[1], dir[2]), bvhMul(dir[1], rel[2])), rel[2]};
-                }
-                std::array<uint32_t, 3> edge{}, weighted{};
-                for (uint32_t i = 0; i < 3; ++i)
-                {
-                    const auto& a = proj[(i + 1u) % 3u];
-                    const auto& b = proj[(i + 2u) % 3u];
-                    edge[i] = bvhSub(bvhMul(b[0], a[1]), bvhMul(b[1], a[0]));
-                    weighted[i] = bvhMul(edge[i], dir[2]);
-                }
-                const uint32_t num = bvhAdd(bvhAdd(bvhMul(edge[0], proj[0][2]), bvhMul(edge[1], proj[1][2])),
-                                             bvhMul(edge[2], proj[2][2]));
-                const uint32_t den = bvhAdd(bvhAdd(weighted[0], weighted[1]), weighted[2]);
-                const uint32_t zero = constF32(0.0f);
-                uint32_t neg = 0, pos = 0;
-                for (uint32_t i = 0; i < 3; ++i)
-                {
-                    const uint32_t n = bvhCmp(spv::OpFOrdLessThan, edge[i], zero);
-                    const uint32_t g = bvhCmp(spv::OpFOrdGreaterThan, edge[i], zero);
-                    neg = (i == 0u) ? n : bvhOr(neg, n);
-                    pos = (i == 0u) ? g : bvhOr(pos, g);
-                }
-                const uint32_t winding = bvhCmp(spv::OpFOrdGreaterThan, den, zero);
-                uint32_t missed = bvhOr(bvhAnd(neg, pos), bvhCmp(spv::OpFOrdEqual, den, zero));
-                missed = bvhOr(missed, emitUnop(spv::OpIsNan, ty_bool_, num));
-                missed = bvhOr(missed, emitBinop(spv::OpFOrdLessThan, ty_bool_,
-                                                   emitSelect(ty_f32_, winding, num, emitUnop(spv::OpFNegate, ty_f32_, num)), zero));
-                // An edge through the ray belongs to the triangle on its left (by sheared y, horizontal edges by the
-                // opposite vertex).
-                for (uint32_t i = 0; i < 3; ++i)
-                {
-                    const uint32_t f = proj[(i + 1u) % 3u][1], s = proj[(i + 2u) % 3u][1];
-                    const uint32_t f0 = bvhCmp(spv::OpFOrdEqual, f, zero);
-                    const uint32_t horizontal = bvhAnd(f0, bvhCmp(spv::OpFOrdEqual, s, zero));
-                    const uint32_t below = bvhOr(bvhCmp(spv::OpFOrdLessThan, f, zero),
-                                                  bvhAnd(f0, bvhCmp(spv::OpFOrdGreaterThan, s, zero)));
-                    const uint32_t excluded =
-                        emitSelect(ty_bool_, horizontal, bvhCmp(spv::OpFOrdGreaterThan, proj[i][1], zero),
-                                    emitBinop(spv::OpLogicalNotEqual, ty_bool_, below, winding));
-                    missed = bvhOr(missed, bvhAnd(bvhCmp(spv::OpFOrdEqual, edge[i], zero), excluded));
-                }
-                const uint32_t id_word = w[15];
-                const uint32_t remap = emitBinop(spv::OpShiftRightLogical, ty_u32_, id_word,
-                                                  emitBinop(spv::OpShiftLeftLogical, ty_u32_, kind, constU32(3u)));
-                auto coord = [&](uint32_t shift) {
-                    const uint32_t idx = laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, remap, constU32(shift)), 3u);
-                    const uint32_t f = emitSelect(ty_f32_, emitBinop(spv::OpIEqual, ty_bool_, idx, constU32(1u)), weighted[1],
-                                                   emitSelect(ty_f32_, emitBinop(spv::OpIEqual, ty_bool_, idx, constU32(2u)),
-                                                               weighted[2], weighted[0]));
-                    return bvhOutBits(f);
-                };
-                const uint32_t num_bits = bvhOutBits(num);
-                const uint32_t den_bits = bvhOutBits(den);
-                const uint32_t inf_bits = constU32(0x7F800000u);
-                const uint32_t one_bits = constU32(0x3F800000u);
-                // IJ mode: a miss keeps den and gets t_num = inf with den's sign. Otherwise (inf, 1.0, id, status).
-                const uint32_t ij_miss_num = emitBinop(spv::OpBitwiseOr, ty_u32_, laneAnd(den_bits, 0x80000000u), inf_bits);
-                std::array<uint32_t, 4> ij{emitSelect(ty_u32_, missed, ij_miss_num, num_bits), den_bits, coord(0u), coord(2u)};
-                std::array<uint32_t, 4> id{emitSelect(ty_u32_, missed, inf_bits, num_bits),
-                                           emitSelect(ty_u32_, missed, one_bits, den_bits),
-                                           emitBinop(spv::OpIAdd, ty_u32_, id_word, kind),
-                                           emitSelect(ty_u32_, missed, constU32(0u), constU32(1u))};
-                std::array<uint32_t, 4> out{};
-                for (uint32_t i = 0; i < 4; ++i)
-                {
-                    out[i] = emitSelect(ty_u32_, return_ij, ij[i], id[i]);
-                }
-                // An invalid ray (NaN anywhere, infinite origin) misses.
-                const std::array<uint32_t, 4> invalid{inf_bits, one_bits,
-                                                      emitSelect(ty_u32_, return_ij, constU32(0u), constU32(0xFFFFFFFFu)),
-                                                      constU32(0u)};
-                for (uint32_t i = 0; i < 4; ++i)
-                {
-                    out[i] = emitSelect(ty_u32_, valid, out[i], invalid[i]);
-                }
-                return out;
-            }
-
-            // bvh_intersect(uvec4 T#, u64 node, f32 extent, vec3 origin, vec3 dir, vec3 inv_dir) -> uvec4, emitted
-            // once per module. Nodes are fetched through the guest address table; an address outside it reads 0.
-            uint32_t emitBvhFunction()
-            {
-                if (bvh_fn_ != 0u)
-                {
-                    return bvh_fn_;
-                }
-                const uint32_t u64 = u64Type();
-                const uint32_t fn_ty = allocId();
-                pushInst(types_consts_, spv::OpTypeFunction,
-                          {fn_ty, ty_uvec4_, ty_uvec4_, u64, ty_f32_, ty_vec3_f32_, ty_vec3_f32_, ty_vec3_f32_});
-                bvh_fn_ = allocId();
-                emitName(bvh_fn_, "bvh_intersect");
-                // The emulation computes with infinities and NaNs; without this RADV may fold comparisons and
-                // selects assuming there are none (shaderSignedZeroInfNanPreserveFloat32 holds on RADV and NVIDIA).
-                requireCap(spv::CapabilitySignedZeroInfNanPreserve);
-                pushInst(entry_sec_, spv::OpExecutionMode, {main_fn_, spv::ExecutionModeSignedZeroInfNanPreserve, 32u});
-
-                std::vector<uint32_t> main_body;
-                std::swap(main_body, body_);
-                const uint32_t p_t = allocId(), p_node = allocId(), p_ext = allocId(), p_org = allocId(),
-                               p_dir = allocId(), p_inv = allocId();
-                pushInst(body_, spv::OpFunction, {ty_uvec4_, bvh_fn_, spv::FunctionControlMaskNone, fn_ty});
-                bvh_control_word_ = body_.size() - 2u;
-                pushInst(body_, spv::OpFunctionParameter, {ty_uvec4_, p_t});
-                pushInst(body_, spv::OpFunctionParameter, {u64, p_node});
-                pushInst(body_, spv::OpFunctionParameter, {ty_f32_, p_ext});
-                pushInst(body_, spv::OpFunctionParameter, {ty_vec3_f32_, p_org});
-                pushInst(body_, spv::OpFunctionParameter, {ty_vec3_f32_, p_dir});
-                pushInst(body_, spv::OpFunctionParameter, {ty_vec3_f32_, p_inv});
-                pushInst(body_, spv::OpLabel, {allocId()});
-                std::array<uint32_t, 32> word_vars{};
-                for (auto& v : word_vars)
-                {
-                    v = allocId();
-                    pushInst(body_, spv::OpVariable, {ty_ptr_fn_u32_, v, spv::StorageClassFunction});
-                }
-                std::array<uint32_t, 4> out_vars{};
-                for (auto& v : out_vars)
-                {
-                    v = allocId();
-                    pushInst(body_, spv::OpVariable, {ty_ptr_fn_u32_, v, spv::StorageClassFunction});
-                }
-
-                std::array<uint32_t, 4> t{};
-                for (uint32_t i = 0; i < 4; ++i)
-                {
-                    t[i] = extract(ty_u32_, p_t, i);
-                }
-                std::array<uint32_t, 3> org{}, dir{}, inv{};
-                for (uint32_t k = 0; k < 3; ++k)
-                {
-                    org[k] = extract(ty_f32_, p_org, k);
-                    dir[k] = extract(ty_f32_, p_dir, k);
-                    inv[k] = extract(ty_f32_, p_inv, k);
-                }
-                // T#: base [39:0] in 256-byte units, box growing ulps [62:55], sort [63], size [105:64] (nodes - 1),
-                // triangle return mode [120].
-                const uint32_t base = emitBinop(spv::OpShiftLeftLogical, u64, makeU64(t[0], laneAnd(t[1], 0xFFu)), constU32(8u));
-                const uint32_t grow_ulps = laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, t[1], constU32(23u)), 0xFFu);
-                const uint32_t sort = emitBinop(spv::OpINotEqual, ty_bool_, laneAnd(t[1], 0x80000000u), constU32(0u));
-                const uint32_t size = makeU64(t[2], laneAnd(t[3], 0x3FFu));
-                const uint32_t return_ij = emitBinop(spv::OpINotEqual, ty_bool_, laneAnd(t[3], 1u << 24), constU32(0u));
-                const uint32_t kind = laneAnd(emitUnop(spv::OpUConvert, ty_u32_, p_node), 7u);
-                const uint32_t index = emitBinop(spv::OpShiftRightLogical, u64, p_node, constU32(3u));
-                // The node address is a 48-bit GPU VA (RADV's own BVH pointers use the canonical upper half).
-                const uint32_t addr = emitSext48(
-                    emitBinop(spv::OpIAdd, u64, base, emitBinop(spv::OpShiftLeftLogical, u64, index, constU32(6u))));
-                const uint32_t is_tri = emitBinop(spv::OpULessThan, ty_bool_, kind, constU32(4u));
-                const uint32_t box32 = emitBinop(spv::OpIEqual, ty_bool_, kind, constU32(5u));
-                const uint32_t last = emitBinop(spv::OpIAdd, u64, index, emitSelect(u64, box32, constU64(1u), constU64(0u)));
-                const uint32_t in_range = bvhAnd(emitBinop(spv::OpULessThanEqual, ty_bool_, kind, constU32(5u)),
-                                                  emitBinop(spv::OpULessThanEqual, ty_bool_, last, size));
-                uint32_t valid = bvhNot(emitUnop(spv::OpIsNan, ty_bool_, p_ext));
-                for (uint32_t k = 0; k < 3; ++k)
-                {
-                    valid = bvhAnd(valid, bvhNot(bvhOr(emitUnop(spv::OpIsNan, ty_bool_, org[k]), emitUnop(spv::OpIsInf, ty_bool_, org[k]))));
-                    valid = bvhAnd(valid, bvhNot(bvhOr(emitUnop(spv::OpIsNan, ty_bool_, dir[k]), emitUnop(spv::OpIsNan, ty_bool_, inv[k]))));
-                }
-
-                // Out of range or node types 6 / 7: the miss result of the node kind.
-                const uint32_t tri_miss_id = emitSelect(ty_u32_, return_ij, constU32(0u), constU32(0xFFFFFFFFu));
-                const std::array<uint32_t, 4> miss{emitSelect(ty_u32_, is_tri, constU32(0x7F800000u), constU32(0xFFFFFFFFu)),
-                                                   emitSelect(ty_u32_, is_tri, constU32(0x3F800000u), constU32(0xFFFFFFFFu)),
-                                                   emitSelect(ty_u32_, is_tri, tri_miss_id, constU32(0xFFFFFFFFu)),
-                                                   emitSelect(ty_u32_, is_tri, constU32(0u), constU32(0xFFFFFFFFu))};
-                for (uint32_t i = 0; i < 4; ++i)
-                {
-                    emitStore(out_vars[i], miss[i]);
-                }
-                for (const uint32_t v : word_vars)
-                {
-                    emitStore(v, constU32(0u));
-                }
-                auto selection = [&](uint32_t cond, auto&& body) {
-                    const uint32_t then_lbl = allocId();
-                    const uint32_t merge_lbl = allocId();
-                    pushInst(body_, spv::OpSelectionMerge, {merge_lbl, 0u});
-                    pushInst(body_, spv::OpBranchConditional, {cond, then_lbl, merge_lbl});
-                    pushInst(body_, spv::OpLabel, {then_lbl});
-                    body();
-                    pushInst(body_, spv::OpBranch, {merge_lbl});
-                    pushInst(body_, spv::OpLabel, {merge_lbl});
-                };
-                const uint32_t ptr_ty = typePtr(spv::StorageClassPhysicalStorageBuffer, ty_u32_);
-                auto fetch_half = [&](uint32_t va, uint32_t first) {
-                    const uint32_t device = emitTranslateGuestAddress(va);
-                    selection(emitBinop(spv::OpINotEqual, ty_bool_, device, constU64(0u)), [&] {
-                        for (uint32_t i = 0; i < 16; ++i)
-                        {
-                            const uint32_t at = (i == 0u) ? device : emitBinop(spv::OpIAdd, u64, device, constU64(4u * i));
-                            const uint32_t val = allocId();
-                            pushInst(body_, spv::OpLoad, {ty_u32_, val, emitUnop(spv::OpConvertUToPtr, ptr_ty, at),
-                                                           spv::MemoryAccessAlignedMask, 4u});
-                            emitStore(word_vars[first + i], val);
-                        }
-                    });
-                };
-                selection(in_range, [&] {
-                    fetch_half(addr, 0u);
-                    selection(box32, [&] { fetch_half(emitSext48(emitBinop(spv::OpIAdd, u64, addr, constU64(64u))), 16u); });
-                    std::array<uint32_t, 32> w{};
-                    for (uint32_t i = 0; i < 32; ++i)
-                    {
-                        w[i] = emitLoad(ty_u32_, word_vars[i]);
-                    }
-                    const uint32_t tri_lbl = allocId();
-                    const uint32_t box_lbl = allocId();
-                    const uint32_t merge_lbl = allocId();
-                    pushInst(body_, spv::OpSelectionMerge, {merge_lbl, 0u});
-                    pushInst(body_, spv::OpBranchConditional, {is_tri, tri_lbl, box_lbl});
-                    pushInst(body_, spv::OpLabel, {tri_lbl});
-                    const auto tri_out = bvhTriangle(w, kind, valid, org, dir, return_ij);
-                    for (uint32_t i = 0; i < 4; ++i)
-                    {
-                        emitStore(out_vars[i], tri_out[i]);
-                    }
-                    pushInst(body_, spv::OpBranch, {merge_lbl});
-                    pushInst(body_, spv::OpLabel, {box_lbl});
-                    std::array<uint32_t, 3> org_f{}, inv_f{};
-                    for (uint32_t k = 0; k < 3; ++k)
-                    {
-                        org_f[k] = bvhFlush(org[k]);
-                        inv_f[k] = bvhFlush(inv[k]);
-                    }
-                    const auto box_out = bvhBox(w, box32, valid, bvhFlush(p_ext), org_f, inv_f, grow_ulps, sort);
-                    for (uint32_t i = 0; i < 4; ++i)
-                    {
-                        emitStore(out_vars[i], box_out[i]);
-                    }
-                    pushInst(body_, spv::OpBranch, {merge_lbl});
-                    pushInst(body_, spv::OpLabel, {merge_lbl});
-                });
-                std::vector<uint32_t> res;
-                for (const uint32_t v : out_vars)
-                {
-                    res.push_back(emitLoad(ty_u32_, v));
-                }
-                pushInst(body_, spv::OpReturnValue, {makeVector(ty_u32_, res)});
-                pushInst(body_, spv::OpFunctionEnd, {});
-                bvh_control_word_ += extra_functions_.size();
-                extra_functions_.insert(extra_functions_.end(), body_.begin(), body_.end());
-                std::swap(main_body, body_);
-                return bvh_fn_;
             }
 
             bool emitBvhIntersect(const ir::Instruction& ins, std::string* error)
@@ -4948,14 +3252,6 @@ namespace ame::shader
                 return true;
             }
 
-            // A 48-bit GPU virtual address (V# / T# base) as a canonical 64-bit one: bit 47 extends upwards.
-            uint32_t emitSext48(uint32_t va)
-            {
-                const uint32_t u64 = u64Type();
-                return emitBinop(spv::OpShiftRightArithmetic, u64, emitBinop(spv::OpShiftLeftLogical, u64, va, constU32(16u)),
-                                  constU32(16u));
-            }
-
             // SMEM byte offset: the SGPR / M0 offset operand plus the immediate.
             uint32_t smemByteOffset(const ir::Instruction& ins)
             {
@@ -4999,7 +3295,7 @@ namespace ame::shader
                 uint32_t va = 0;
                 if (buffer)
                 {
-                    offset = laneAnd(byte_offset, ~3u);
+                    offset = alignDown(ty_u32_, byte_offset, 4u);
                     va = emitBinop(spv::OpIAdd, u64, base, emitUnop(spv::OpUConvert, u64, offset));
                 }
                 else
@@ -5017,9 +3313,9 @@ namespace ame::shader
                         va = emitBinop(spv::OpIAdd, u64, va,
                                        constU64(static_cast<uint64_t>(static_cast<int64_t>(ins.simm))));
                     }
-                    va = emitBinop(spv::OpBitwiseAnd, u64, va, constU64(~uint64_t{3u}));
+                    va = alignDown(u64, va, 4u);
                 }
-                const uint32_t device = emitTranslateGuestAddress(va);
+                const uint32_t device = emitTranslateGuestAddress(va, 4u * ins.data_dwords);
                 const uint32_t mapped = emitBinop(spv::OpINotEqual, ty_bool_, device, constU64(0u));
                 for (uint32_t k = 0; k < ins.data_dwords; ++k)
                 {
@@ -5069,6 +3365,7 @@ namespace ame::shader
                 uint32_t dword_idx{0};
                 uint32_t byte_addr{0};
                 uint32_t device{0};
+                uint32_t device_dw{0}; // `device` rounded down to a dword once, not at each dword (alignDown)
             };
 
             // A storage-buffer variable aliasing `binding` as `T data[]` (0 for bindless arrays).
@@ -5110,7 +3407,7 @@ namespace ame::shader
                 if (t.device != 0u)
                 {
                     const uint32_t u64 = u64Type();
-                    uint32_t a = emitBinop(spv::OpBitwiseAnd, u64, t.device, constU64(~static_cast<uint64_t>(elem_bytes - 1u)));
+                    uint32_t a = (elem_bytes == 4u && t.device_dw != 0u) ? t.device_dw : alignDown(u64, t.device, elem_bytes);
                     if (k != 0u)
                     {
                         a = emitBinop(spv::OpIAdd, u64, a, constU64(static_cast<uint64_t>(k) * elem_bytes));
@@ -5127,7 +3424,7 @@ namespace ame::shader
                     return 0u;
                 }
                 uint32_t idx = (elem_bytes == 4u) ? t.dword_idx
-                                                  : emitBinop(spv::OpShiftRightLogical, ty_u32_, t.byte_addr, constU32(3u));
+                                                  : elemIndex(t.byte_addr, 3u);
                 if (k != 0u)
                 {
                     idx = emitBinop(spv::OpIAdd, ty_u32_, idx, constU32(k));
@@ -5385,10 +3682,10 @@ namespace ame::shader
                 return std::nullopt;
             }
 
-            // gather4_l without VK_AMD_texture_gather_bias_lod: the 2x2 footprint at level
-            // n = clamp(floor(lod + 0.5), 0, levels - 1) is read with four explicit-LOD samples at texel centers.
-            // Point and bilinear filtering return the texel unchanged there, so the result matches the hardware
-            // gather except near integer u * w - 0.5, for fractional LODs, and for sampler LOD bias or clamp.
+            // gather4 at a LOD other than 0 without VK_AMD_texture_gather_bias_lod: the 2x2 footprint at level
+            // n = clamp(floor(lod + 0.5), 0, levels - 1) (the hardware's choice for fractional LODs too) is read with
+            // four explicit-LOD samples at texel centers. Point and bilinear filtering return the texel unchanged
+            // there; min/max reduction samplers and a sampler LOD bias or clamp on an explicit LOD do not match.
             std::array<uint32_t, 4> emitGatherLodFallback(uint32_t si, uint32_t img, const std::vector<uint32_t>& fc,
                                                              uint32_t lod, uint32_t offset_dw,
                                                              std::optional<uint32_t> const_offset, uint32_t component,
@@ -5427,7 +3724,13 @@ namespace ame::shader
                     const uint32_t extent = emitUnop(spv::OpConvertUToF, ty_f32_, extract(ty_u32_, size, i));
                     const uint32_t scaled = emitBinop(spv::OpFSub, ty_f32_, emitBinop(spv::OpFMul, ty_f32_, fc[i], extent),
                                                        constF32(0.5f));
-                    uint32_t first = emitGlsl1(GLSLstd450Floor, ty_f32_, scaled);
+                    // The texture unit snaps texel-space coordinates to 1/256 before taking the footprint. Without
+                    // that, a texel center (i + 0.5) * rcp(w) lands just below i for many non-power-of-two w and
+                    // the footprint moves back a texel (the title's HiZ culling samples exactly there).
+                    const uint32_t snapped =
+                        emitGlsl1(GLSLstd450RoundEven, ty_f32_, emitBinop(spv::OpFMul, ty_f32_, scaled, constF32(256.0f)));
+                    uint32_t first = emitGlsl1(GLSLstd450Floor, ty_f32_,
+                                               emitBinop(spv::OpFMul, ty_f32_, snapped, constF32(1.0f / 256.0f)));
                     if (!off.empty())
                     {
                         first = emitBinop(spv::OpFAdd, ty_f32_, first, off[i]);
@@ -5464,32 +3767,6 @@ namespace ame::shader
             {
                 const uint32_t reg = (slot < ins.mimg_addr_regs.size()) ? ins.mimg_addr_regs[slot] : 0u;
                 return emitLoad(ty_u32_, v_regs_[std::min<uint32_t>(reg, num_vgprs_ - 1u)]);
-            }
-
-            uint32_t makeVector(uint32_t scalar_ty, const std::vector<uint32_t>& comps)
-            {
-                if (comps.size() == 1u)
-                {
-                    return comps[0];
-                }
-                uint32_t vty = 0;
-                const size_t n = comps.size();
-                if (scalar_ty == ty_u32_) vty = (n == 2) ? ty_uvec2_ : ((n == 3) ? ty_uvec3_ : ty_uvec4_);
-                else if (scalar_ty == ty_i32_) vty = (n == 2) ? ty_ivec2_ : ((n == 3) ? ty_ivec3_ : ty_ivec4_);
-                else vty = (n == 2) ? ty_vec2_f32_ : ((n == 3) ? ty_vec3_f32_ : ty_vec4_f32_);
-                const uint32_t id = allocId();
-                std::vector<uint32_t> ops{vty, id};
-                ops.insert(ops.end(), comps.begin(), comps.end());
-                body_.push_back((static_cast<uint32_t>(1u + ops.size()) << 16) | spv::OpCompositeConstruct);
-                body_.insert(body_.end(), ops.begin(), ops.end());
-                return id;
-            }
-
-            uint32_t extract(uint32_t ty, uint32_t composite, uint32_t index)
-            {
-                const uint32_t id = allocId();
-                pushInst(body_, spv::OpCompositeExtract, {ty, id, composite, index});
-                return id;
             }
 
             // Writes the dmask-selected channels of a 4-component texel result into consecutive VGPRs
@@ -5585,8 +3862,7 @@ namespace ame::shader
 
             uint32_t emitMubufDwordIdx(const ir::Instruction& ins, uint32_t stride_bytes, const BufRef& buf)
             {
-                return emitBinop(spv::OpShiftRightLogical, ty_u32_, emitMubufByteAddr(ins, stride_bytes, buf),
-                                  constU32(2u));
+                return elemIndex(emitMubufByteAddr(ins, stride_bytes, buf));
             }
 
             // An idxen access without a traced stride to a runtime-stride binding scales the index by the stride in
@@ -5655,245 +3931,6 @@ namespace ame::shader
                 return byte_addr;
             }
 
-            // GFX10 unified buffer format (BUF_FMT) decomposition.
-            enum class NumKind : uint8_t
-            {
-                unorm,
-                snorm,
-                uscaled,
-                sscaled,
-                uint,
-                sint,
-                flt,
-            };
-
-            struct BufFormat
-            {
-                uint8_t channels{0};
-                std::array<uint8_t, 4> bits{};
-                std::array<uint8_t, 4> shift{}; // bit offset of each channel inside the element
-                uint8_t bytes{0};
-                NumKind kind{NumKind::uint};
-            };
-
-            static std::optional<BufFormat> decodeBufFormat(uint32_t fmt) noexcept
-            {
-                static constexpr NumKind k7[] = {NumKind::unorm, NumKind::snorm, NumKind::uscaled, NumKind::sscaled,
-                                                  NumKind::uint,  NumKind::sint,  NumKind::flt};
-                static constexpr NumKind k3[] = {NumKind::uint, NumKind::sint, NumKind::flt};
-                auto uniform = [](uint8_t ch, uint8_t bits, NumKind k) {
-                    BufFormat f{};
-                    f.channels = ch;
-                    f.kind = k;
-                    f.bytes = static_cast<uint8_t>(ch * bits / 8u);
-                    for (uint8_t i = 0; i < ch; ++i)
-                    {
-                        f.bits[i] = bits;
-                        f.shift[i] = static_cast<uint8_t>(i * bits);
-                    }
-                    return f;
-                };
-                auto packed = [](std::array<uint8_t, 4> bits, uint8_t ch, NumKind k) {
-                    BufFormat f{};
-                    f.channels = ch;
-                    f.kind = k;
-                    f.bytes = 4u;
-                    uint8_t off = 0;
-                    for (uint8_t i = 0; i < ch; ++i)
-                    {
-                        f.bits[i] = bits[i];
-                        f.shift[i] = off;
-                        off = static_cast<uint8_t>(off + bits[i]);
-                    }
-                    return f;
-                };
-                if (fmt >= 1u && fmt <= 6u) return uniform(1u, 8u, k7[fmt - 1u]);
-                if (fmt >= 7u && fmt <= 13u) return uniform(1u, 16u, k7[fmt - 7u]);
-                if (fmt >= 14u && fmt <= 19u) return uniform(2u, 8u, k7[fmt - 14u]);
-                if (fmt >= 20u && fmt <= 22u) return uniform(1u, 32u, k3[fmt - 20u]);
-                if (fmt >= 23u && fmt <= 29u) return uniform(2u, 16u, k7[fmt - 23u]);
-                // Packed names list channels from the most significant end: 10_11_11 = X:11 Y:11 Z:10.
-                if (fmt >= 30u && fmt <= 36u) return packed({11u, 11u, 10u, 0u}, 3u, k7[fmt - 30u]);
-                if (fmt >= 37u && fmt <= 43u) return packed({10u, 11u, 11u, 0u}, 3u, k7[fmt - 37u]);
-                if (fmt >= 44u && fmt <= 49u) return packed({2u, 10u, 10u, 10u}, 4u, k7[fmt - 44u]);
-                if (fmt >= 50u && fmt <= 55u) return packed({10u, 10u, 10u, 2u}, 4u, k7[fmt - 50u]);
-                if (fmt >= 56u && fmt <= 61u) return uniform(4u, 8u, k7[fmt - 56u]);
-                if (fmt >= 62u && fmt <= 64u) return uniform(2u, 32u, k3[fmt - 62u]);
-                if (fmt >= 65u && fmt <= 71u) return uniform(4u, 16u, k7[fmt - 65u]);
-                if (fmt >= 72u && fmt <= 74u) return uniform(3u, 32u, k3[fmt - 72u]);
-                if (fmt >= 75u && fmt <= 77u) return uniform(4u, 32u, k3[fmt - 75u]);
-                return std::nullopt;
-            }
-
-            // Exactly rounded x / d for integer-valued x (|x| < 2^24): reciprocal estimate plus one FMA
-            // Newton step, which is correctly rounded for these operand ranges.
-            uint32_t emitExactDiv(uint32_t x, float d)
-            {
-                const uint32_t r = constF32(1.0f / d);
-                const uint32_t q = emitBinop(spv::OpFMul, ty_f32_, x, r);
-                const uint32_t nq = emitUnop(spv::OpFNegate, ty_f32_, q);
-                const uint32_t e = emitGlsl3(GLSLstd450Fma, ty_f32_, nq, constF32(d), x);
-                const uint32_t res = emitGlsl3(GLSLstd450Fma, ty_f32_, e, r, q);
-                // Keep drivers from re-associating the Newton step.
-                for (const uint32_t id : {q, nq, e, res})
-                {
-                    pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationNoContraction});
-                }
-                return res;
-            }
-
-            // Decodes an unsigned small float (5-bit exponent, `mbits` mantissa) or IEEE half to f32 bits.
-            uint32_t emitSmallFloatToF32(uint32_t raw, uint32_t mbits, bool has_sign)
-            {
-                const uint32_t mant = laneAnd(raw, (1u << mbits) - 1u);
-                const uint32_t exp = laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, raw, constU32(mbits)), 0x1Fu);
-                const uint32_t norm = emitBinop(spv::OpBitwiseOr, ty_u32_,
-                                                 emitBinop(spv::OpShiftLeftLogical, ty_u32_,
-                                                            emitBinop(spv::OpIAdd, ty_u32_, exp, constU32(112u)),
-                                                            constU32(23u)),
-                                                 emitBinop(spv::OpShiftLeftLogical, ty_u32_, mant, constU32(23u - mbits)));
-                const uint32_t special = emitBinop(spv::OpBitwiseOr, ty_u32_, constU32(0x7F800000u),
-                                                    emitBinop(spv::OpShiftLeftLogical, ty_u32_, mant, constU32(23u - mbits)));
-                // Denormal: mant * 2^(-14 - mbits), exact in f32.
-                const uint32_t denorm = bitcastF32ToU32(
-                    emitBinop(spv::OpFMul, ty_f32_, emitUnop(spv::OpConvertUToF, ty_f32_, mant),
-                               constF32(std::ldexp(1.0f, -14 - static_cast<int>(mbits)))));
-                uint32_t r = emitSelect(ty_u32_, emitBinop(spv::OpIEqual, ty_bool_, exp, constU32(31u)), special, norm);
-                r = emitSelect(ty_u32_, emitBinop(spv::OpIEqual, ty_bool_, exp, constU32(0u)), denorm, r);
-                if (has_sign)
-                {
-                    const uint32_t sign = emitBinop(spv::OpShiftLeftLogical, ty_u32_,
-                                                     laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, raw,
-                                                                         constU32(mbits + 5u)),
-                                                              1u),
-                                                     constU32(31u));
-                    r = emitBinop(spv::OpBitwiseOr, ty_u32_, r, sign);
-                }
-                return r;
-            }
-
-            // Converts one raw channel (already shifted down, `bits` wide) to the 32-bit register value.
-            uint32_t emitChannelToReg(uint32_t raw, uint32_t bits, NumKind k)
-            {
-                auto sext = [&](uint32_t v) {
-                    if (bits >= 32u) return v;
-                    const uint32_t sh = constU32(32u - bits);
-                    return emitBinop(spv::OpShiftRightArithmetic, ty_u32_, emitBinop(spv::OpShiftLeftLogical, ty_u32_, v, sh), sh);
-                };
-                switch (k)
-                {
-                case NumKind::uint: return raw;
-                case NumKind::sint: return sext(raw);
-                case NumKind::uscaled: return bitcastF32ToU32(emitUnop(spv::OpConvertUToF, ty_f32_, raw));
-                case NumKind::sscaled: return bitcastF32ToU32(emitUnop(spv::OpConvertSToF, ty_f32_, sext(raw)));
-                case NumKind::unorm:
-                {
-                    if (bits >= 32u) return bitcastF32ToU32(emitUnop(spv::OpConvertUToF, ty_f32_, raw));
-                    const float maxv = static_cast<float>((1u << bits) - 1u);
-                    return bitcastF32ToU32(emitExactDiv(emitUnop(spv::OpConvertUToF, ty_f32_, raw), maxv));
-                }
-                case NumKind::snorm:
-                {
-                    const float maxv = static_cast<float>((1u << (bits - 1u)) - 1u);
-                    const uint32_t q = emitExactDiv(emitUnop(spv::OpConvertSToF, ty_f32_, sext(raw)), maxv);
-                    return bitcastF32ToU32(emitGlsl2(GLSLstd450FMax, ty_f32_, q, constF32(-1.0f)));
-                }
-                case NumKind::flt:
-                    if (bits == 32u) return raw;
-                    if (bits == 16u) return emitSmallFloatToF32(raw, 10u, true);
-                    return emitSmallFloatToF32(raw, bits - 5u, false);
-                }
-                return raw;
-            }
-
-            // f32 bits -> f16 bits with round-toward-zero (overflow clamps to max finite), done in integer ops so
-            // the result does not depend on the driver's packHalf2x16 rounding.
-            uint32_t emitF32ToF16Rtz(uint32_t u)
-            {
-                const uint32_t sign = laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, u, constU32(16u)), 0x8000u);
-                const uint32_t exp8 = laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, u, constU32(23u)), 0xFFu);
-                const uint32_t frac = laneAnd(u, 0x7FFFFFu);
-                const uint32_t e = emitBinop(spv::OpISub, ty_u32_, exp8, constU32(127u)); // signed
-                auto s_lt = [&](uint32_t a, int32_t b) {
-                    return emitBinop(spv::OpSLessThan, ty_bool_, a, constU32(static_cast<uint32_t>(b)));
-                };
-                const uint32_t normal = emitBinop(
-                    spv::OpBitwiseOr, ty_u32_,
-                    emitBinop(spv::OpShiftLeftLogical, ty_u32_, emitBinop(spv::OpIAdd, ty_u32_, e, constU32(15u)),
-                               constU32(10u)),
-                    emitBinop(spv::OpShiftRightLogical, ty_u32_, frac, constU32(13u)));
-                const uint32_t den_shift = emitBinop(spv::OpISub, ty_u32_, constU32(0xFFFFFFFFu), e); // -e - 1
-                const uint32_t denorm = emitBinop(spv::OpShiftRightLogical, ty_u32_,
-                                                   emitBinop(spv::OpBitwiseOr, ty_u32_, frac, constU32(0x800000u)),
-                                                   den_shift);
-                const uint32_t nan_inf = emitSelect(ty_u32_, emitBinop(spv::OpIEqual, ty_bool_, frac, constU32(0u)),
-                                                     constU32(0x7C00u),
-                                                     emitBinop(spv::OpBitwiseOr, ty_u32_, constU32(0x7E00u),
-                                                                emitBinop(spv::OpShiftRightLogical, ty_u32_, frac, constU32(13u))));
-                uint32_t mag = normal;
-                mag = emitSelect(ty_u32_, s_lt(e, -14), denorm, mag);
-                mag = emitSelect(ty_u32_, s_lt(e, -24), constU32(0u), mag);
-                mag = emitSelect(ty_u32_, emitBinop(spv::OpSGreaterThan, ty_bool_, e, constU32(15u)), constU32(0x7BFFu), mag);
-                mag = emitSelect(ty_u32_, emitBinop(spv::OpIEqual, ty_bool_, exp8, constU32(0xFFu)), nan_inf, mag);
-                return emitBinop(spv::OpBitwiseOr, ty_u32_, sign, mag);
-            }
-
-            static bool isIntKind(NumKind k) noexcept
-            {
-                return k == NumKind::uint || k == NumKind::sint;
-            }
-
-            // Converts a 32-bit register value to a raw `bits`-wide channel for typed stores.
-            std::optional<uint32_t> emitRegToChannel(uint32_t reg_val, uint32_t bits, NumKind k)
-            {
-                const uint32_t mask = (bits >= 32u) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
-                switch (k)
-                {
-                case NumKind::uint:
-                case NumKind::sint: return laneAnd(reg_val, mask);
-                case NumKind::unorm:
-                case NumKind::snorm:
-                {
-                    if (bits >= 32u) return std::nullopt;
-                    const bool is_s = (k == NumKind::snorm);
-                    const float maxv = static_cast<float>(is_s ? ((1u << (bits - 1u)) - 1u) : mask);
-                    const uint32_t f = emitGlsl3(GLSLstd450FClamp, ty_f32_, bitcastU32ToF32(reg_val),
-                                                  constF32(is_s ? -1.0f : 0.0f), constF32(1.0f));
-                    // Verified on RDNA2: the hardware rounds the exact product f * max half away from zero, so a
-                    // product that only rounds to a .5 tie in f32 is resolved by the sign of the FMA residual.
-                    const uint32_t p = emitBinop(spv::OpFMul, ty_f32_, f, constF32(maxv));
-                    const uint32_t np = emitUnop(spv::OpFNegate, ty_f32_, p);
-                    const uint32_t resid = emitGlsl3(GLSLstd450Fma, ty_f32_, f, constF32(maxv), np);
-                    for (const uint32_t id : {p, np, resid})
-                    {
-                        pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationNoContraction});
-                    }
-                    const uint32_t fl = emitGlsl1(GLSLstd450Floor, ty_f32_, p);
-                    const uint32_t tie = emitBinop(spv::OpFOrdEqual, ty_bool_, emitBinop(spv::OpFSub, ty_f32_, p, fl),
-                                                    constF32(0.5f));
-                    const uint32_t dir = emitSelect(ty_f32_, emitBinop(spv::OpFOrdLessThan, ty_bool_, resid, constF32(0.0f)),
-                                                     fl, emitBinop(spv::OpFAdd, ty_f32_, fl, constF32(1.0f)));
-                    const uint32_t away = emitSelect(ty_f32_, emitBinop(spv::OpFOrdGreaterThanEqual, ty_bool_, p, constF32(0.0f)),
-                                                      emitBinop(spv::OpFAdd, ty_f32_, fl, constF32(1.0f)), fl);
-                    const uint32_t tie_res = emitSelect(ty_f32_, emitBinop(spv::OpFOrdEqual, ty_bool_, resid, constF32(0.0f)),
-                                                         away, dir);
-                    const uint32_t scaled = emitSelect(ty_f32_, tie, tie_res, emitGlsl1(GLSLstd450RoundEven, ty_f32_, p));
-                    const uint32_t iv = is_s ? emitUnop(spv::OpConvertFToS, ty_u32_, scaled)
-                                             : emitUnop(spv::OpConvertFToU, ty_u32_, scaled);
-                    return laneAnd(iv, mask);
-                }
-                case NumKind::flt:
-                    if (bits == 32u) return reg_val;
-                    if (bits == 16u)
-                    {
-                        return emitF32ToF16Rtz(reg_val);
-                    }
-                    return std::nullopt;
-                default:
-                    return std::nullopt;
-                }
-            }
-
             // Untyped MUBUF (buffer_{load,store}[_sub], buffer_atomic*) through a run-time V# in s[srsrc..srsrc+3]:
             // decodes BASE/STRIDE/NUM_RECORDS/OOB_SELECT from the SGPRs, translates the guest VA through the address
             // table, and accesses PhysicalStorageBuffer64. Out-of-bounds or unmapped lanes read 0 and drop writes.
@@ -5957,7 +3994,8 @@ namespace ame::shader
 
                 const uint32_t va = emitBinop(spv::OpIAdd, u64, base, emitUnop(spv::OpUConvert, u64, byte_addr));
                 MemTarget t{};
-                t.device = emitTranslateGuestAddress(va);
+                t.device = emitTranslateGuestAddress(
+                    va, (ins.op == Op::buffer_load || ins.op == Op::buffer_store) ? 4u * ins.data_dwords : 4u);
                 t.byte_addr = emitUnop(spv::OpUConvert, ty_u32_, va);
                 const uint32_t mapped = emitBinop(spv::OpINotEqual, ty_bool_, t.device, constU64(0u));
                 const uint32_t hit = emitBinop(spv::OpLogicalAnd, ty_bool_, in_bounds, mapped);
@@ -5969,6 +4007,7 @@ namespace ame::shader
                 pushInst(body_, spv::OpBranchConditional, {hit, hit_lbl, miss_lbl});
 
                 pushInst(body_, spv::OpLabel, {hit_lbl});
+                t.device_dw = alignDown(u64, t.device, 4u);
                 if (ins.op == Op::buffer_load)
                 {
                     for (uint32_t k = 0; k < ins.data_dwords; ++k)
@@ -6069,7 +4108,7 @@ namespace ame::shader
                 uint32_t merge_lbl = 0;
                 beginExecGuard(merge_lbl);
                 const uint32_t byte_addr = emitMubufByteAddr(ins, stride, buf);
-                const uint32_t ptr = bufPtr(buf, emitBinop(spv::OpShiftRightLogical, ty_u32_, byte_addr, constU32(2u)));
+                const uint32_t ptr = bufPtr(buf, elemIndex(byte_addr));
                 if (is_load)
                 {
                     emitStore(v_regs_[ins.vdata], subdwordLoadResult(ins, emitLoad(ty_u32_, ptr), byte_addr));
@@ -6254,7 +4293,7 @@ namespace ame::shader
                         byte_addr = emitBinop(spv::OpIAdd, ty_u32_, byte_addr, constU32(static_cast<uint32_t>(ins.simm)));
                     }
                     t.byte_addr = byte_addr;
-                    t.dword_idx = emitBinop(spv::OpShiftRightLogical, ty_u32_, byte_addr, constU32(2u));
+                    t.dword_idx = elemIndex(byte_addr);
                     if (!emitGlobalAccess(ins, t, error))
                     {
                         return false;
@@ -6280,7 +4319,7 @@ namespace ame::shader
                     {
                         byte_addr = emitBinop(spv::OpIAdd, ty_u32_, byte_addr, constU32(static_cast<uint32_t>(ins.simm)));
                     }
-                    const uint32_t base_idx = emitBinop(spv::OpShiftRightLogical, ty_u32_, byte_addr, constU32(2u));
+                    const uint32_t base_idx = elemIndex(byte_addr);
                     if (ins.op == Op::global_load_sub)
                     {
                         emitStore(v_regs_[ins.vdata], subdwordLoadResult(ins, loadCodeWord(base_idx), byte_addr));
@@ -6305,7 +4344,8 @@ namespace ame::shader
                     return true;
                 }
                 const uint32_t va = globalGuestAddress(ins);
-                t.device = emitTranslateGuestAddress(va);
+                t.device = emitTranslateGuestAddress(
+                    va, (ins.op == Op::global_load || ins.op == Op::global_store) ? 4u * ins.data_dwords : 4u);
                 t.byte_addr = emitUnop(spv::OpUConvert, ty_u32_, va);
                 const uint32_t hit = emitBinop(spv::OpINotEqual, ty_bool_, t.device, constU64(0u));
                 const uint32_t hit_lbl = allocId();
@@ -6314,6 +4354,7 @@ namespace ame::shader
                 pushInst(body_, spv::OpSelectionMerge, {hit_merge, 0u});
                 pushInst(body_, spv::OpBranchConditional, {hit, hit_lbl, miss_lbl});
                 pushInst(body_, spv::OpLabel, {hit_lbl});
+                t.device_dw = alignDown(u64Type(), t.device, 4u);
                 if (!emitGlobalAccess(ins, t, error))
                 {
                     return false;
@@ -6330,293 +4371,6 @@ namespace ame::shader
                 }
                 endExecGuard(merge_lbl);
                 return true;
-            }
-
-            // Bit f % 32 of word f / 32: GFX10 buffer format f converts to and from floats (D16 forms pack halves).
-            static std::array<uint32_t, 4> floatFormatMask() noexcept
-            {
-                std::array<uint32_t, 4> m{};
-                for (uint32_t f = 0; f < 128u; ++f)
-                {
-                    if (const auto fmt = decodeBufFormat(f); fmt.has_value() && !isIntKind(fmt->kind))
-                    {
-                        m[f / 32u] |= 1u << (f % 32u);
-                    }
-                }
-                return m;
-            }
-
-            uint32_t emitIsFloatFormat(uint32_t fmt)
-            {
-                const auto m = floatFormatMask();
-                const uint32_t word = emitBinop(spv::OpShiftRightLogical, ty_u32_, fmt, constU32(5u));
-                uint32_t bits = constU32(m[3]);
-                for (uint32_t w = 3u; w-- > 0u;)
-                {
-                    bits = emitSelect(ty_u32_, emitBinop(spv::OpIEqual, ty_bool_, word, constU32(w)), constU32(m[w]), bits);
-                }
-                const uint32_t bit = emitBinop(spv::OpShiftRightLogical, ty_u32_, bits, laneAnd(fmt, 31u));
-                return emitBinop(spv::OpINotEqual, ty_bool_, laneAnd(bit, 1u), constU32(0u));
-            }
-
-            // Opens a function `name` returning `ret` with `params` u32 parameters (ids in `args`); body_ collects its
-            // code until endHelperFunction moves it to extra_functions_ and restores the caller's body.
-            uint32_t beginHelperFunction(const char* name, uint32_t ret, uint32_t params, std::vector<uint32_t>& args,
-                                           std::vector<uint32_t>& saved_body)
-            {
-                const uint32_t fn_ty = allocId();
-                std::vector<uint32_t> fn_ty_ops{fn_ty, ret};
-                fn_ty_ops.insert(fn_ty_ops.end(), params, ty_u32_);
-                types_consts_.push_back((static_cast<uint32_t>(1u + fn_ty_ops.size()) << 16) | spv::OpTypeFunction);
-                types_consts_.insert(types_consts_.end(), fn_ty_ops.begin(), fn_ty_ops.end());
-                const uint32_t fn = allocId();
-                emitName(fn, name);
-                std::swap(saved_body, body_);
-                pushInst(body_, spv::OpFunction, {ret, fn, spv::FunctionControlMaskNone, fn_ty});
-                args.clear();
-                for (uint32_t i = 0; i < params; ++i)
-                {
-                    args.push_back(allocId());
-                    pushInst(body_, spv::OpFunctionParameter, {ty_u32_, args.back()});
-                }
-                pushInst(body_, spv::OpLabel, {allocId()});
-                return fn;
-            }
-
-            void endHelperFunction(std::vector<uint32_t>& saved_body)
-            {
-                helper_control_words_.push_back(extra_functions_.size() + 3u);
-                pushInst(body_, spv::OpFunctionEnd, {});
-                extra_functions_.insert(extra_functions_.end(), body_.begin(), body_.end());
-                std::swap(saved_body, body_);
-            }
-
-            // OpSwitch on `selector` over typed_buffer_table_layout::kFormats; other formats take the empty default.
-            // Formats whose channels all have the same width and kind (8_UNORM, 8_8_UNORM, 8_8_8_8_UNORM, ...) share
-            // one case, which keeps the module and the driver's work small: `each(widest, channels)` emits the body
-            // for the widest of them, with `channels` the run-time channel count (0 when the case has one format).
-            template <class Each>
-            void emitFormatSwitch(uint32_t selector, Each&& each)
-            {
-                struct FormatCase
-                {
-                    BufFormat widest{};
-                    std::vector<std::pair<uint32_t, uint32_t>> members{}; // format, channels
-                };
-                std::vector<FormatCase> cases;
-                std::map<std::pair<NumKind, uint8_t>, size_t> uniform_cases; // (kind, channel bits) -> case
-                for (const uint32_t f : typed_buffer_table_layout::kFormats)
-                {
-                    const auto fmt = decodeBufFormat(f);
-                    if (!fmt)
-                    {
-                        continue;
-                    }
-                    bool uniform = true;
-                    for (uint32_t c = 0; c < fmt->channels; ++c)
-                    {
-                        uniform = uniform && fmt->bits[c] == fmt->bits[0] && fmt->shift[c] == c * fmt->bits[0];
-                    }
-                    if (!uniform)
-                    {
-                        cases.push_back(FormatCase{*fmt, {{f, fmt->channels}}});
-                        continue;
-                    }
-                    const auto [it, added] = uniform_cases.emplace(std::pair{fmt->kind, fmt->bits[0]}, cases.size());
-                    if (added)
-                    {
-                        cases.push_back(FormatCase{*fmt, {}});
-                    }
-                    FormatCase& fc = cases[it->second];
-                    if (fmt->channels > fc.widest.channels)
-                    {
-                        fc.widest = *fmt;
-                    }
-                    fc.members.emplace_back(f, fmt->channels);
-                }
-                const uint32_t merge = allocId();
-                const uint32_t dflt = allocId();
-                std::vector<uint32_t> ops{selector, dflt};
-                std::vector<uint32_t> labels;
-                for (const auto& c : cases)
-                {
-                    labels.push_back(allocId());
-                    for (const auto& m : c.members)
-                    {
-                        ops.push_back(m.first);
-                        ops.push_back(labels.back());
-                    }
-                }
-                pushInst(body_, spv::OpSelectionMerge, {merge, 0u});
-                body_.push_back((static_cast<uint32_t>(1u + ops.size()) << 16) | spv::OpSwitch);
-                body_.insert(body_.end(), ops.begin(), ops.end());
-                for (size_t i = 0; i < cases.size(); ++i)
-                {
-                    pushInst(body_, spv::OpLabel, {labels[i]});
-                    const auto& c = cases[i];
-                    uint32_t channels = 0u;
-                    if (c.members.size() > 1u)
-                    {
-                        channels = constU32(c.widest.channels);
-                        for (const auto& [f, n] : c.members)
-                        {
-                            if (n != c.widest.channels)
-                            {
-                                channels = emitSelect(ty_u32_, emitBinop(spv::OpIEqual, ty_bool_, selector, constU32(f)),
-                                                       constU32(n), channels);
-                            }
-                        }
-                    }
-                    each(c.widest, channels);
-                    pushInst(body_, spv::OpBranch, {merge});
-                }
-                pushInst(body_, spv::OpLabel, {dflt});
-                pushInst(body_, spv::OpBranch, {merge});
-                pushInst(body_, spv::OpLabel, {merge});
-            }
-
-            // typed_decode(fmt, dst_sel, sub_shift, w0, w1, w2, w3) -> uvec4 register values: the element in w0..w3
-            // (w0 shifted down by sub_shift bits for sub-dword formats) converted as on the static path, then
-            // swizzled by DST_SEL. Unknown formats read 0. Emitted once as its own function.
-            uint32_t emitTypedDecodeCall(uint32_t fmt, uint32_t sel, uint32_t sub_shift, const std::array<uint32_t, 4>& w)
-            {
-                if (typed_decode_fn_ == 0u)
-                {
-                    std::vector<uint32_t> saved;
-                    std::vector<uint32_t> a;
-                    typed_decode_fn_ = beginHelperFunction("typed_decode", ty_uvec4_, 7u, a, saved);
-                    std::array<uint32_t, 5> vars{};
-                    for (auto& v : vars)
-                    {
-                        v = allocId();
-                        pushInst(body_, spv::OpVariable, {ty_ptr_fn_u32_, v, spv::StorageClassFunction, constU32(0u)});
-                    }
-                    emitFormatSwitch(a[0], [&](const BufFormat& f, uint32_t channels) {
-                        std::array<uint32_t, 4> words{a[3], a[4], a[5], a[6]};
-                        if (f.bytes < 4u)
-                        {
-                            words[0] = emitBinop(spv::OpShiftRightLogical, ty_u32_, words[0], a[2]);
-                        }
-                        else if (channels != 0u && f.bits[0] < 32u)
-                        {
-                            // A narrower member of the case may be a sub-dword element.
-                            const uint32_t sub = emitBinop(spv::OpULessThan, ty_bool_,
-                                                            emitBinop(spv::OpIMul, ty_u32_, channels, constU32(f.bits[0])),
-                                                            constU32(32u));
-                            words[0] = emitSelect(ty_u32_, sub, emitBinop(spv::OpShiftRightLogical, ty_u32_, words[0], a[2]),
-                                                   words[0]);
-                        }
-                        for (uint32_t c = 0; c < f.channels; ++c)
-                        {
-                            const uint32_t word = f.bytes <= 4u ? words[0] : words[f.shift[c] / 32u];
-                            const uint32_t sh = f.bytes <= 4u ? f.shift[c] : f.shift[c] % 32u;
-                            uint32_t raw = sh == 0u ? word : emitBinop(spv::OpShiftRightLogical, ty_u32_, word, constU32(sh));
-                            if (f.bits[c] < 32u)
-                            {
-                                raw = laneAnd(raw, (1u << f.bits[c]) - 1u);
-                            }
-                            uint32_t v = emitChannelToReg(raw, f.bits[c], f.kind);
-                            if (channels != 0u && c > 0u)
-                            {
-                                // Channels a member lacks read 0.
-                                v = emitSelect(ty_u32_, emitBinop(spv::OpULessThan, ty_bool_, constU32(c), channels), v,
-                                                constU32(0u));
-                            }
-                            emitStore(vars[c], v);
-                        }
-                        emitStore(vars[4], constU32(isIntKind(f.kind) ? 1u : 0x3F800000u));
-                    });
-                    std::array<uint32_t, 4> conv{};
-                    for (uint32_t c = 0; c < 4u; ++c)
-                    {
-                        conv[c] = emitLoad(ty_u32_, vars[c]);
-                    }
-                    const uint32_t one = emitLoad(ty_u32_, vars[4]);
-                    std::vector<uint32_t> out;
-                    for (uint32_t c = 0; c < 4u; ++c)
-                    {
-                        // DST_SEL: 0 -> 0, 1 -> 1, 4..7 -> X..W (2 and 3 are reserved; read as 0 here).
-                        const uint32_t s = laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, a[1], constU32(3u * c)), 7u);
-                        uint32_t v = emitSelect(ty_u32_, emitBinop(spv::OpIEqual, ty_bool_, s, constU32(1u)), one,
-                                                 constU32(0u));
-                        for (uint32_t k = 0; k < 4u; ++k)
-                        {
-                            v = emitSelect(ty_u32_, emitBinop(spv::OpIEqual, ty_bool_, s, constU32(4u + k)), conv[k], v);
-                        }
-                        out.push_back(v);
-                    }
-                    pushInst(body_, spv::OpReturnValue, {makeVector(ty_u32_, out)});
-                    endHelperFunction(saved);
-                }
-                const uint32_t id = allocId();
-                ++helper_calls_;
-                pushInst(body_, spv::OpFunctionCall,
-                          {ty_uvec4_, id, typed_decode_fn_, fmt, sel, sub_shift, w[0], w[1], w[2], w[3]});
-                return id;
-            }
-
-            // typed_encode(fmt, x, y, z, w) -> {uvec4 words, element bytes}: register values packed as on the static
-            // path. Formats it cannot store (scaled, small floats, unknown) give 0 bytes, so nothing is written.
-            uint32_t emitTypedEncodeCall(uint32_t fmt, const std::array<uint32_t, 4>& vals)
-            {
-                if (typed_encode_fn_ == 0u)
-                {
-                    typed_encode_ret_ = allocId();
-                    pushInst(types_consts_, spv::OpTypeStruct, {typed_encode_ret_, ty_uvec4_, ty_u32_});
-                    std::vector<uint32_t> saved;
-                    std::vector<uint32_t> a;
-                    typed_encode_fn_ = beginHelperFunction("typed_encode", typed_encode_ret_, 5u, a, saved);
-                    std::array<uint32_t, 5> vars{};
-                    for (auto& v : vars)
-                    {
-                        v = allocId();
-                        pushInst(body_, spv::OpVariable, {ty_ptr_fn_u32_, v, spv::StorageClassFunction, constU32(0u)});
-                    }
-                    emitFormatSwitch(a[0], [&](const BufFormat& f, uint32_t channels) {
-                        std::vector<uint32_t> words(std::max<uint32_t>(1u, f.bytes / 4u), constU32(0u));
-                        for (uint32_t c = 0; c < f.channels; ++c)
-                        {
-                            auto raw = emitRegToChannel(a[1u + c], f.bits[c], f.kind);
-                            if (!raw.has_value())
-                            {
-                                return; // 0 bytes: not stored
-                            }
-                            if (channels != 0u && c > 0u)
-                            {
-                                raw = emitSelect(ty_u32_, emitBinop(spv::OpULessThan, ty_bool_, constU32(c), channels),
-                                                  *raw, constU32(0u));
-                            }
-                            const uint32_t w = f.bytes <= 4u ? 0u : f.shift[c] / 32u;
-                            const uint32_t sh = f.bytes <= 4u ? f.shift[c] : f.shift[c] % 32u;
-                            const uint32_t placed =
-                                sh == 0u ? *raw : emitBinop(spv::OpShiftLeftLogical, ty_u32_, *raw, constU32(sh));
-                            words[w] = emitBinop(spv::OpBitwiseOr, ty_u32_, words[w], placed);
-                        }
-                        for (size_t k = 0; k < words.size(); ++k)
-                        {
-                            emitStore(vars[k], words[k]);
-                        }
-                        emitStore(vars[4], channels == 0u ? constU32(f.bytes)
-                                                           : emitBinop(spv::OpIMul, ty_u32_, channels,
-                                                                        constU32(f.bits[0] / 8u)));
-                    });
-                    std::vector<uint32_t> words;
-                    for (uint32_t k = 0; k < 4u; ++k)
-                    {
-                        words.push_back(emitLoad(ty_u32_, vars[k]));
-                    }
-                    const uint32_t packed = makeVector(ty_u32_, words);
-                    const uint32_t bytes = emitLoad(ty_u32_, vars[4]);
-                    const uint32_t result = allocId();
-                    pushInst(body_, spv::OpCompositeConstruct, {typed_encode_ret_, result, packed, bytes});
-                    pushInst(body_, spv::OpReturnValue, {result});
-                    endHelperFunction(saved);
-                }
-                const uint32_t id = allocId();
-                ++helper_calls_;
-                pushInst(body_, spv::OpFunctionCall,
-                          {typed_encode_ret_, id, typed_encode_fn_, fmt, vals[0], vals[1], vals[2], vals[3]});
-                return id;
             }
 
             // A typed access whose format is only in the V# at run time, on a texel buffer lowered to a storage
@@ -6656,51 +4410,29 @@ namespace ame::shader
                     table = descriptors_.at(table_b->binding).var;
                     entry = constU32(rb.typed_table_slot);
                 }
-                const uint32_t base = emitBinop(spv::OpIMul, ty_u32_, entry, constU32(typed_buffer_table_layout::kEntryWords));
-                auto table_word = [&](uint32_t k) {
-                    return addressTableWord(table, k == 0u ? base : emitBinop(spv::OpIAdd, ty_u32_, base, constU32(k)));
-                };
-                const uint32_t vw1 = table_word(0u);
-                const uint32_t num_records = table_word(1u);
-                const uint32_t vw3 = table_word(2u);
-                const uint32_t delta = table_word(3u);
-                const uint32_t stride = laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, vw1, constU32(16u)), 0x3FFFu);
-                const uint32_t fmt = laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, vw3, constU32(12u)), 0x7Fu);
-                const uint32_t sel = laneAnd(vw3, 0xFFFu);
-                const uint32_t oob_raw =
-                    emitBinop(spv::OpIEqual, ty_bool_,
-                               laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, vw3, constU32(28u)), 3u), constU32(3u));
-                const uint32_t raw = emitBinop(spv::OpLogicalOr, ty_bool_, oob_raw,
-                                                emitBinop(spv::OpIEqual, ty_bool_, stride, constU32(0u)));
-                const uint32_t byte_addr = emitMubufByteAddr(ins, 0u, stride);
-                const uint32_t index = ins.mubuf_idxen ? emitLoad(ty_u32_, v_regs_[ins.vaddr]) : constU32(0u);
-                const uint32_t in_bounds = emitBinop(
-                    spv::OpLogicalAnd, ty_bool_, active,
-                    emitSelect(ty_bool_, raw, emitBinop(spv::OpULessThan, ty_bool_, byte_addr, num_records),
-                                emitBinop(spv::OpULessThan, ty_bool_, index, num_records)));
-                // Last dword of the V#'s range in the bound storage buffer (nonempty whenever inBounds holds).
-                const uint32_t limit =
-                    emitSelect(ty_u32_, raw, num_records, emitBinop(spv::OpIMul, ty_u32_, num_records, stride));
-                const uint32_t last_dw = emitBinop(
-                    spv::OpShiftRightLogical, ty_u32_,
-                    emitBinop(spv::OpISub, ty_u32_, emitBinop(spv::OpIAdd, ty_u32_, limit, delta), constU32(1u)),
-                    constU32(2u));
-                const uint32_t addr = emitBinop(spv::OpIAdd, ty_u32_, byte_addr, delta);
-                const uint32_t dw = emitBinop(spv::OpShiftRightLogical, ty_u32_, addr, constU32(2u));
-                const uint32_t is_float = emitIsFloatFormat(fmt);
-                auto dword_at = [&](uint32_t k) { return k == 0u ? dw : emitBinop(spv::OpIAdd, ty_u32_, dw, constU32(k)); };
-                auto open_if = [&](uint32_t cond) {
-                    const uint32_t then_lbl = allocId();
-                    const uint32_t merge = allocId();
-                    pushInst(body_, spv::OpSelectionMerge, {merge, 0u});
-                    pushInst(body_, spv::OpBranchConditional, {cond, then_lbl, merge});
-                    pushInst(body_, spv::OpLabel, {then_lbl});
-                    return merge;
-                };
-                auto close_if = [&](uint32_t merge) {
-                    pushInst(body_, spv::OpBranch, {merge});
-                    pushInst(body_, spv::OpLabel, {merge});
-                };
+                if (is_load && !ins.mem_d16)
+                {
+                    // The element's byte offset without the index term, which the helper scales by the V#'s stride.
+                    ir::Instruction rest = ins;
+                    if (ins.mubuf_idxen)
+                    {
+                        rest.mubuf_idxen = false;
+                        rest.vaddr = static_cast<uint8_t>(ins.vaddr + (ins.mubuf_offen ? 1u : 0u));
+                    }
+                    const uint32_t off = emitMubufByteAddr(rest, 1u);
+                    const uint32_t index = ins.mubuf_idxen ? emitLoad(ty_u32_, v_regs_[ins.vaddr]) : constU32(0u);
+                    const uint32_t array_index =
+                        buf.array_index != 0u ? emitSelect(ty_u32_, active, buf.array_index, constU32(0u)) : 0u;
+                    const uint32_t texel = emitTypedLoadCall(buf, table, entry, array_index, index, off);
+                    for (uint32_t c = 0; c < ins.fmt_channels; ++c)
+                    {
+                        writeVgprU32(static_cast<uint16_t>(ins.vdata + c), extract(ty_u32_, texel, c));
+                    }
+                    return true;
+                }
+                const TypedElement el = typedRuntimeElement(
+                    table, entry, active, [&](uint32_t stride) { return emitMubufByteAddr(ins, 0u, stride); },
+                    [&]() { return ins.mubuf_idxen ? emitLoad(ty_u32_, v_regs_[ins.vaddr]) : constU32(0u); });
                 const uint32_t channels = ins.fmt_channels;
 
                 if (is_load)
@@ -6709,15 +4441,15 @@ namespace ame::shader
                     pushInst(func_vars_, spv::OpVariable,
                               {typePtr(spv::StorageClassFunction, ty_uvec4_), result_var, spv::StorageClassFunction});
                     emitStore(result_var, makeVector(ty_u32_, {constU32(0u), constU32(0u), constU32(0u), constU32(0u)}));
-                    const uint32_t m = open_if(in_bounds);
+                    const uint32_t m = openIf(el.in_bounds);
                     std::array<uint32_t, 4> words{};
                     for (uint32_t k = 0; k < 4u; ++k)
                     {
-                        words[k] = emitLoad(ty_u32_, bufPtr(buf, emitGlsl2(GLSLstd450UMin, ty_u32_, dword_at(k), last_dw)));
+                        words[k] = emitLoad(ty_u32_, bufPtr(buf, emitGlsl2(GLSLstd450UMin, ty_u32_, el.dwordAt(*this, k), el.last_dw)));
                     }
-                    const uint32_t sub_shift = emitBinop(spv::OpShiftLeftLogical, ty_u32_, laneAnd(addr, 3u), constU32(3u));
-                    emitStore(result_var, emitTypedDecodeCall(fmt, sel, sub_shift, words));
-                    close_if(m);
+                    const uint32_t sub_shift = emitBinop(spv::OpShiftLeftLogical, ty_u32_, laneAnd(el.addr, 3u), constU32(3u));
+                    emitStore(result_var, emitTypedDecodeCall(el.fmt, el.sel, sub_shift, words));
+                    closeIf(m);
                     const uint32_t texel = emitLoad(ty_uvec4_, result_var);
                     std::array<uint32_t, 4> vals{};
                     for (uint32_t c = 0; c < 4u; ++c)
@@ -6737,7 +4469,7 @@ namespace ame::shader
                         {
                             const uint32_t lo = vals[c];
                             const uint32_t hi = (c + 1u < channels) ? vals[c + 1u] : constU32(0u);
-                            uint32_t packed = emitSelect(ty_u32_, is_float,
+                            uint32_t packed = emitSelect(ty_u32_, el.is_float,
                                                           emitPackHalf2x16(bitcastU32ToF32(lo), bitcastU32ToF32(hi)),
                                                           packU16x2(lo, hi));
                             if (ins.mem_d16_hi)
@@ -6758,36 +4490,14 @@ namespace ame::shader
                         const auto ints = read_channels(false);
                         for (uint32_t c = 0; c < 4u; ++c)
                         {
-                            vals[c] = emitSelect(ty_u32_, is_float, vals[c], ints[c]);
+                            vals[c] = emitSelect(ty_u32_, el.is_float, vals[c], ints[c]);
                         }
                     }
                     for (uint32_t c = channels; c < 4u; ++c)
                     {
                         vals[c] = constU32(0u);
                     }
-                    const uint32_t enc = emitTypedEncodeCall(fmt, vals);
-                    const uint32_t words = extract(ty_uvec4_, enc, 0u);
-                    const uint32_t bytes = extract(ty_u32_, enc, 1u);
-                    const uint32_t m = open_if(in_bounds);
-                    const uint32_t w0 = extract(ty_u32_, words, 0u);
-                    for (const uint32_t n : {1u, 2u})
-                    {
-                        const uint32_t mn = open_if(emitBinop(spv::OpIEqual, ty_bool_, bytes, constU32(n)));
-                        emitSubdwordStore(bufPtr(buf, dw), spv::ScopeDevice, addr, w0, n);
-                        close_if(mn);
-                    }
-                    for (uint32_t k = 0; k < 4u; ++k)
-                    {
-                        const uint32_t idx = dword_at(k);
-                        const uint32_t cond =
-                            emitBinop(spv::OpLogicalAnd, ty_bool_,
-                                       emitBinop(spv::OpUGreaterThan, ty_bool_, bytes, constU32(4u * k + 3u)),
-                                       emitBinop(spv::OpULessThanEqual, ty_bool_, idx, last_dw));
-                        const uint32_t mk = open_if(cond);
-                        emitStore(bufPtr(buf, idx), k == 0u ? w0 : extract(ty_u32_, words, k));
-                        close_if(mk);
-                    }
-                    close_if(m);
+                    typedRuntimeStore(buf, el, vals);
                 }
                 return true;
             }
@@ -6881,6 +4591,27 @@ namespace ame::shader
                     {
                         return failMsg(error, "Unsupported byte offset on a runtime-format typed buffer access");
                     }
+                    if (is_load && !info->indexed && !ins.mem_d16)
+                    {
+                        // No EXEC guard: the fetch runs for every lane and only the register writes are selected
+                        // on EXEC. The hardware bounds-checks a texel buffer fetch against NUM_RECORDS (out of range
+                        // reads 0), which active lanes already rely on, so any index from an inactive lane is safe;
+                        // only a bindless array index could be out of range, hence !indexed. Guarded, the RADV form
+                        // of ScreenProbes_ActivateRays had 1,915 `if (exec)` around fetches all branching on one
+                        // EXEC phi, and nir_opt_if's evaluate_condition_use, which visits every use of an if's
+                        // condition for each such if, took 12.5 s of its 25.5 s compile (drm-shim RADV, 2026-11-30).
+                        const uint32_t tb = loadDescriptor(info->binding, false, ins.srsrc, info->index_non_uniform);
+                        const uint32_t index = ins.mubuf_idxen ? emitLoad(ty_u32_, v_regs_[ins.vaddr]) : constU32(0u);
+                        const uint32_t texel = allocId();
+                        pushInst(body_, (di.kind == ResourceKind::storage_texel_buffer) ? spv::OpImageRead : spv::OpImageFetch,
+                                  {vec4TypeOf(di.stype), texel, tb, index});
+                        const auto vals = texelToU32(texel, di.stype);
+                        for (uint32_t c = 0; c < channels; ++c)
+                        {
+                            writeVgprU32(static_cast<uint16_t>(ins.vdata + c), vals[c]);
+                        }
+                        return true;
+                    }
                     uint32_t merge_lbl = 0;
                     beginExecGuard(merge_lbl);
                     const uint32_t tb = loadDescriptor(info->binding, info->indexed, ins.srsrc, info->index_non_uniform);
@@ -6928,7 +4659,7 @@ namespace ame::shader
                 uint32_t merge_lbl = 0;
                 beginExecGuard(merge_lbl);
                 const uint32_t byte_addr = emitMubufByteAddr(ins, info->stride_bytes, buf);
-                const uint32_t dw_idx = emitBinop(spv::OpShiftRightLogical, ty_u32_, byte_addr, constU32(2u));
+                const uint32_t dw_idx = elemIndex(byte_addr);
                 const uint32_t elem_dwords = std::max<uint32_t>(1u, fmt->bytes / 4u);
                 auto channel_word = [&](uint32_t c, const std::vector<uint32_t>& words) -> std::pair<uint32_t, uint32_t> {
                     // Returns (word, bit shift inside that word) holding channel c.
@@ -7090,11 +4821,13 @@ namespace ame::shader
                 {
                     return failMsg(error, "Unsupported image_store_mip (storage images bind a single mip level)");
                 }
-                const bool gather_lod = ins.op == Op::image_gather4 && (fl & (ir::mimg_flag::lod | ir::mimg_flag::bias)) != 0u;
+                // Hardware image_gather4 / _b take the LOD from the quad's derivatives like image_sample; only _lz
+                // reads the base level, which is all a plain OpImageGather can do.
+                const bool gather_implicit =
+                    ins.op == Op::image_gather4 && (fl & (ir::mimg_flag::lz | ir::mimg_flag::lod)) == 0u;
                 bool implicit_lod = (ins.op == Op::image_sample &&
                                      (fl & (ir::mimg_flag::lz | ir::mimg_flag::lod | ir::mimg_flag::deriv)) == 0u) ||
-                                    ins.op == Op::image_get_lod ||
-                                    (ins.op == Op::image_gather4 && (fl & ir::mimg_flag::bias) != 0u);
+                                    ins.op == Op::image_get_lod || gather_implicit;
                 if ((fl & ir::mimg_flag::deriv) != 0u && ins.mimg_a16)
                 {
                     return failMsg(error, "Unsupported image_sample_d with A16 coordinates");
@@ -7112,6 +4845,8 @@ namespace ame::shader
                 {
                     return false;
                 }
+                const bool gather_lod =
+                    ins.op == Op::image_gather4 && ((fl & ir::mimg_flag::lod) != 0u || (gather_implicit && implicit_lod));
                 // Vulkan only takes a non-constant Offset on gathers; a sample's offset must be a compile-time constant.
                 std::optional<uint32_t> const_offset{};
                 if ((fl & ir::mimg_flag::offset) != 0u && ins.mimg_addr_count > 0u)
@@ -7132,10 +4867,10 @@ namespace ame::shader
                     return failMsg(error, "Unsupported MIMG LOD clamp on a gather");
                 }
                 if (gather_lod && !opts_.features.gather_bias_lod_amd &&
-                    ((fl & ir::mimg_flag::bias) != 0u || (fl & ir::mimg_flag::compare) != 0u || ins.mimg_unrm ||
-                     shape.spv_dim != spv::Dim2D || shape.ms || di.stype != SampledType::f32))
+                    ((fl & ir::mimg_flag::compare) != 0u || ins.mimg_unrm || shape.spv_dim != spv::Dim2D || shape.ms ||
+                     di.stype != SampledType::f32))
                 {
-                    return failMsg(error, "Unsupported gather4 bias / compare / non-2D explicit LOD without "
+                    return failMsg(error, "Unsupported gather4 compare / non-2D with a LOD other than 0 without "
                                            "VK_AMD_texture_gather_bias_lod");
                 }
                 if (sampler_op && !info->has_sampler)
@@ -7455,7 +5190,25 @@ namespace ame::shader
                     }
                     else if (gather_lod && !opts_.features.gather_bias_lod_amd)
                     {
-                        comps = emitGatherLodFallback(si, img, fc, lod, offset_dw, const_offset, component, vec4_ty,
+                        uint32_t level = lod;
+                        if (level == 0u)
+                        {
+                            requireCap(spv::CapabilityImageQuery);
+                            const uint32_t query = allocId();
+                            pushInst(body_, spv::OpImageQueryLod,
+                                      {ty_vec2_f32_, query, si, makeVector(ty_f32_, {fc[0], fc[1]})});
+                            if (non_uniform)
+                            {
+                                decorateNonUniform(query);
+                            }
+                            // x already holds the sampler's bias and LOD clamp; the instruction's bias goes on top.
+                            level = extract(ty_f32_, query, 0u);
+                            if (bias != 0u)
+                            {
+                                level = emitBinop(spv::OpFAdd, ty_f32_, level, bias);
+                            }
+                        }
+                        comps = emitGatherLodFallback(si, img, fc, level, offset_dw, const_offset, component, vec4_ty,
                                                          st, non_uniform);
                     }
                     else
@@ -7471,7 +5224,8 @@ namespace ame::shader
                             }
                             else
                             {
-                                lod_ops[spv::ImageOperandsBiasMask] = {bias};
+                                // With the extension a Bias operand makes the gather select its LOD implicitly.
+                                lod_ops[spv::ImageOperandsBiasMask] = {(bias != 0u) ? bias : constF32(0.0f)};
                             }
                         }
                         if (dref != 0u)
@@ -7485,7 +5239,7 @@ namespace ame::shader
                         }
                         comps = texelToU32(result, st);
                     }
-                    if (non_uniform)
+                    if (non_uniform && !(gather_lod && !opts_.features.gather_bias_lod_amd))
                     {
                         decorateNonUniform(result);
                     }
@@ -7624,10 +5378,205 @@ namespace ame::shader
                 return emitBinop(spv::OpLogicalAnd, ty_bool_, same, emitUnop(spv::OpLogicalNot, ty_bool_, any_nan));
             }
 
+            // Float atomic min/max without native support, as one integer atomic on the bits: a value with the sign bit
+            // clear orders against the stored float like a signed integer, one with it set like an unsigned integer in
+            // reverse (https://stackoverflow.com/questions/17399119/how-do-i-use-atomicmax-on-floating-point-values-in-cuda,
+            // the signbit variant, which also orders -0 below +0). Unlike a compare-exchange loop it cannot spin, and
+            // it is far faster under contention. That is exact (emitFloatMinmaxBits) for a non-NaN operand, flushed,
+            // against a stored number that is not an fp32 denormal. The rest stays exact without contention: a stored
+            // NaN or denormal is corrected with one compare-exchange, a signalling NaN operand is an exchange with its
+            // quieted value, and a quiet NaN operand (which changes only a stored NaN or denormal) takes the loop.
+            uint32_t emitFloatMinmaxSignSplit(bool is_min, uint32_t ty, uint32_t ptr, uint32_t c_scope, uint32_t c_sem,
+                                              uint32_t c_sem_load, uint32_t val)
+            {
+                // Bounds reductions mostly leave the value as it is, and a load that shows that is far cheaper under
+                // contention than a read-modify-write (2-8x on the RTX against host memory); the op takes effect at
+                // the load then.
+                const uint32_t pre = allocId();
+                const uint32_t rmw_lbl = allocId();
+                const uint32_t outer = allocId();
+                pushInst(body_, spv::OpBranch, {pre});
+                pushInst(body_, spv::OpLabel, {pre});
+                const uint32_t seen = allocId();
+                pushInst(body_, spv::OpAtomicLoad, {ty, seen, ptr, c_scope, c_sem_load});
+                const uint32_t stays =
+                    emitBinop(spv::OpIEqual, ty_bool_, emitFloatMinmaxBits(is_min, ty, seen, val), seen);
+                pushInst(body_, spv::OpSelectionMerge, {outer, 0u});
+                pushInst(body_, spv::OpBranchConditional, {stays, outer, rmw_lbl});
+                pushInst(body_, spv::OpLabel, {rmw_lbl});
+
+                const FloatBits c = floatBitConsts(ty);
+                const uint32_t is_nan = floatBitsIsNan(ty, c, val);
+                const uint32_t num = floatBitsFlush(ty, c, val);
+                const uint32_t negative =
+                    emitBinop(spv::OpINotEqual, ty_bool_, emitBinop(spv::OpBitwiseAnd, ty, num, c.sign), constUint(ty, 0u));
+                const uint32_t nan_lbl = allocId();
+                const uint32_t snan_lbl = allocId();
+                const uint32_t qnan_lbl = allocId();
+                const uint32_t nan_merge = allocId();
+                const uint32_t num_lbl = allocId();
+                const uint32_t neg_lbl = allocId();
+                const uint32_t pos_lbl = allocId();
+                const uint32_t num_merge = allocId();
+                const uint32_t fix_lbl = allocId();
+                const uint32_t fix_cas = allocId();
+                const uint32_t fix_merge = allocId();
+                const uint32_t merge = allocId();
+                pushInst(body_, spv::OpSelectionMerge, {merge, 0u});
+                pushInst(body_, spv::OpBranchConditional, {is_nan, nan_lbl, num_lbl});
+
+                pushInst(body_, spv::OpLabel, {nan_lbl});
+                const uint32_t is_snan = floatBitsIsSnan(ty, c, val);
+                pushInst(body_, spv::OpSelectionMerge, {nan_merge, 0u});
+                pushInst(body_, spv::OpBranchConditional, {is_snan, snan_lbl, qnan_lbl});
+                pushInst(body_, spv::OpLabel, {snan_lbl});
+                const uint32_t old_snan = allocId();
+                pushInst(body_, spv::OpAtomicExchange,
+                         {ty, old_snan, ptr, c_scope, c_sem, emitBinop(spv::OpBitwiseOr, ty, val, c.quiet)});
+                pushInst(body_, spv::OpBranch, {nan_merge});
+                pushInst(body_, spv::OpLabel, {qnan_lbl});
+                uint32_t qnan_end = 0;
+                const uint32_t old_qnan = emitCasLoop(is_min ? ir::AtomicKind::fmin : ir::AtomicKind::fmax, ty, ptr,
+                                                      c_scope, c_sem, c_sem_load, val, 0u, qnan_end);
+                pushInst(body_, spv::OpBranch, {nan_merge});
+                pushInst(body_, spv::OpLabel, {nan_merge});
+                const uint32_t old_nan = allocId();
+                pushInst(body_, spv::OpPhi, {ty, old_nan, old_snan, snan_lbl, old_qnan, qnan_end});
+                pushInst(body_, spv::OpBranch, {merge});
+
+                pushInst(body_, spv::OpLabel, {num_lbl});
+                pushInst(body_, spv::OpSelectionMerge, {num_merge, 0u});
+                pushInst(body_, spv::OpBranchConditional, {negative, neg_lbl, pos_lbl});
+                pushInst(body_, spv::OpLabel, {neg_lbl});
+                const uint32_t old_neg = allocId();
+                pushInst(body_, is_min ? spv::OpAtomicUMax : spv::OpAtomicUMin, {ty, old_neg, ptr, c_scope, c_sem, num});
+                pushInst(body_, spv::OpBranch, {num_merge});
+                pushInst(body_, spv::OpLabel, {pos_lbl});
+                const uint32_t old_pos = allocId();
+                pushInst(body_, is_min ? spv::OpAtomicSMin : spv::OpAtomicSMax, {ty, old_pos, ptr, c_scope, c_sem, num});
+                pushInst(body_, spv::OpBranch, {num_merge});
+                pushInst(body_, spv::OpLabel, {num_merge});
+                const uint32_t old_num = allocId();
+                pushInst(body_, spv::OpPhi, {ty, old_num, old_neg, neg_lbl, old_pos, pos_lbl});
+                uint32_t odd = floatBitsIsNan(ty, c, old_num);
+                if (ty == ty_u32_ && kAtomicFp32DenormFlush)
+                {
+                    odd = emitBinop(spv::OpLogicalOr, ty_bool_, odd,
+                                    emitBinop(spv::OpINotEqual, ty_bool_, floatBitsFlush(ty, c, old_num), old_num));
+                }
+                pushInst(body_, spv::OpSelectionMerge, {fix_merge, 0u});
+                pushInst(body_, spv::OpBranchConditional, {odd, fix_lbl, fix_merge});
+                pushInst(body_, spv::OpLabel, {fix_lbl});
+                const uint32_t lt = emitBinop(spv::OpULessThan, ty_bool_, num, old_num);
+                const uint32_t slt = emitBinop(spv::OpSLessThan, ty_bool_, num, old_num);
+                const uint32_t pick = is_min ? emitSelect(ty_bool_, negative, emitUnop(spv::OpLogicalNot, ty_bool_, lt), slt)
+                                             : emitSelect(ty_bool_, negative, lt, emitUnop(spv::OpLogicalNot, ty_bool_, slt));
+                const uint32_t written = emitSelect(ty, pick, num, old_num);
+                const uint32_t want = emitFloatMinmaxBits(is_min, ty, old_num, val);
+                const uint32_t differs = emitBinop(spv::OpINotEqual, ty_bool_, want, written);
+                const uint32_t fix_do = allocId();
+                pushInst(body_, spv::OpSelectionMerge, {fix_cas, 0u});
+                pushInst(body_, spv::OpBranchConditional, {differs, fix_do, fix_cas});
+                pushInst(body_, spv::OpLabel, {fix_do});
+                // Lost to a newer value when it fails; that value already ordered against ours.
+                const uint32_t fixed = allocId();
+                pushInst(body_, spv::OpAtomicCompareExchange, {ty, fixed, ptr, c_scope, c_sem, c_sem_load, want, written});
+                pushInst(body_, spv::OpBranch, {fix_cas});
+                pushInst(body_, spv::OpLabel, {fix_cas});
+                pushInst(body_, spv::OpBranch, {fix_merge});
+                pushInst(body_, spv::OpLabel, {fix_merge});
+                pushInst(body_, spv::OpBranch, {merge});
+
+                pushInst(body_, spv::OpLabel, {merge});
+                const uint32_t old_val = allocId();
+                pushInst(body_, spv::OpPhi, {ty, old_val, old_nan, nan_merge, old_num, fix_merge});
+                pushInst(body_, spv::OpBranch, {outer});
+
+                pushInst(body_, spv::OpLabel, {outer});
+                const uint32_t result = allocId();
+                pushInst(body_, spv::OpPhi, {ty, result, seen, pre, old_val, merge});
+                return result;
+            }
+
+            // Compare-exchange loop for the atomics without a SPIR-V instruction; returns the pre-op value and the
+            // label of the block it ends in (`end`). Each retry starts from the value the failed exchange saw rather
+            // than a reload, so a load that disagrees with the exchange (a stale line, an out-of-bounds access under
+            // robustness, whose atomics return undefined values) cannot spin it, and kAtomicLoopTurns bounds it.
+            static constexpr uint32_t kAtomicLoopTurns = 1u << 16;
+
+            uint32_t emitCasLoop(ir::AtomicKind kind, uint32_t ty, uint32_t ptr, uint32_t c_scope, uint32_t c_sem,
+                                 uint32_t c_sem_load, uint32_t val, uint32_t cmp, uint32_t& end)
+            {
+                const uint32_t pre = allocId();
+                const uint32_t header = allocId();
+                const uint32_t body = allocId();
+                const uint32_t cont = allocId();
+                const uint32_t merge = allocId();
+                const uint32_t cur = allocId();
+                const uint32_t turns = allocId();
+                const uint32_t seen = allocId();
+                const uint32_t turns_next = allocId();
+                pushInst(body_, spv::OpBranch, {pre});
+                pushInst(body_, spv::OpLabel, {pre});
+                const uint32_t first = allocId();
+                pushInst(body_, spv::OpAtomicLoad, {ty, first, ptr, c_scope, c_sem_load});
+                pushInst(body_, spv::OpBranch, {header});
+                pushInst(body_, spv::OpLabel, {header});
+                pushInst(body_, spv::OpPhi, {ty, cur, first, pre, seen, cont});
+                pushInst(body_, spv::OpPhi, {ty_u32_, turns, constU32(0u), pre, turns_next, cont});
+                pushInst(body_, spv::OpLoopMerge, {merge, cont, 0u});
+                pushInst(body_, spv::OpBranch, {body});
+                pushInst(body_, spv::OpLabel, {body});
+                uint32_t next = 0;
+                switch (kind)
+                {
+                case ir::AtomicKind::inc:
+                    next = emitSelect(ty, emitBinop(spv::OpUGreaterThanEqual, ty_bool_, cur, val), constUint(ty, 0u),
+                                       emitBinop(spv::OpIAdd, ty, cur, constUint(ty, 1u)));
+                    break;
+                case ir::AtomicKind::dec:
+                {
+                    const uint32_t wrap = emitBinop(spv::OpLogicalOr, ty_bool_,
+                                                     emitBinop(spv::OpIEqual, ty_bool_, cur, constUint(ty, 0u)),
+                                                     emitBinop(spv::OpUGreaterThan, ty_bool_, cur, val));
+                    next = emitSelect(ty, wrap, val, emitBinop(spv::OpISub, ty, cur, constUint(ty, 1u)));
+                    break;
+                }
+                case ir::AtomicKind::csub:
+                    next = emitSelect(ty, emitBinop(spv::OpUGreaterThanEqual, ty_bool_, cur, val),
+                                       emitBinop(spv::OpISub, ty, cur, val), constUint(ty, 0u));
+                    break;
+                case ir::AtomicKind::fmin:
+                case ir::AtomicKind::fmax:
+                    next = emitFloatMinmaxBits(kind == ir::AtomicKind::fmin, ty, cur, val);
+                    break;
+                default: // fcmpswap
+                    next = emitSelect(ty, emitFloatBitsEqual(ty, cur, cmp), val, cur);
+                    break;
+                }
+                if (kind == ir::AtomicKind::fmin || kind == ir::AtomicKind::fmax)
+                {
+                    const uint32_t exchange = allocId();
+                    pushInst(body_, spv::OpBranchConditional, {emitBinop(spv::OpIEqual, ty_bool_, next, cur), merge, exchange});
+                    pushInst(body_, spv::OpLabel, {exchange});
+                }
+                pushInst(body_, spv::OpAtomicCompareExchange, {ty, seen, ptr, c_scope, c_sem, c_sem_load, next, cur});
+                pushInst(body_, spv::OpIAdd, {ty_u32_, turns_next, turns, constU32(1u)});
+                const uint32_t done =
+                    emitBinop(spv::OpLogicalOr, ty_bool_, emitBinop(spv::OpIEqual, ty_bool_, seen, cur),
+                               emitBinop(spv::OpUGreaterThanEqual, ty_bool_, turns_next, constU32(kAtomicLoopTurns)));
+                pushInst(body_, spv::OpBranchConditional, {done, merge, cont});
+                pushInst(body_, spv::OpLabel, {cont});
+                pushInst(body_, spv::OpBranch, {header});
+                pushInst(body_, spv::OpLabel, {merge});
+                end = merge;
+                return cur;
+            }
+
             // Emits an atomic read-modify-write on a u32 (or `ty`: u64) pointer and returns the pre-op value. inc/dec
             // use AMD wrapping semantics (inc: old >= src ? 0 : old + 1; dec: old == 0 || old > src ? src : old - 1),
-            // csub saturates at 0 and the float kinds compare as RDNA2 does. None has a SPIR-V equivalent, so they are
-            // lowered to a compare-exchange loop (fmin/fmax skip the exchange when the value stays).
+            // csub saturates at 0 and the float kinds compare as RDNA2 does. None has a SPIR-V equivalent: fmin/fmax
+            // become sign-split integer atomics (emitFloatMinmaxSignSplit), the others a compare-exchange loop.
             uint32_t emitAtomicRmw(ir::AtomicKind kind, uint32_t ptr, uint32_t scope, uint32_t val, uint32_t cmp,
                                      uint32_t ty = 0u, bool image_mem = false)
             {
@@ -7666,6 +5615,11 @@ namespace ame::shader
                     pushInst(body_, simple_op, {ty, old_val, ptr, c_scope, c_sem, val});
                     return old_val;
                 }
+                if (kind == ir::AtomicKind::fmin || kind == ir::AtomicKind::fmax)
+                {
+                    return emitFloatMinmaxSignSplit(kind == ir::AtomicKind::fmin, ty, ptr, c_scope, c_sem, c_sem_load,
+                                                    val);
+                }
                 if (kind == ir::AtomicKind::cmpswap)
                 {
                     const uint32_t old_val = allocId();
@@ -7674,59 +5628,8 @@ namespace ame::shader
                     return old_val;
                 }
 
-                const uint32_t header = allocId();
-                const uint32_t body = allocId();
-                const uint32_t cont = allocId();
-                const uint32_t merge = allocId();
-                pushInst(body_, spv::OpBranch, {header});
-                pushInst(body_, spv::OpLabel, {header});
-                pushInst(body_, spv::OpLoopMerge, {merge, cont, 0u});
-                pushInst(body_, spv::OpBranch, {body});
-                pushInst(body_, spv::OpLabel, {body});
-                const uint32_t cur = allocId();
-                pushInst(body_, spv::OpAtomicLoad, {ty, cur, ptr, c_scope, c_sem_load});
-                uint32_t next = 0;
-                switch (kind)
-                {
-                case ir::AtomicKind::inc:
-                    next = emitSelect(ty, emitBinop(spv::OpUGreaterThanEqual, ty_bool_, cur, val), constUint(ty, 0u),
-                                       emitBinop(spv::OpIAdd, ty, cur, constUint(ty, 1u)));
-                    break;
-                case ir::AtomicKind::dec:
-                {
-                    const uint32_t wrap = emitBinop(spv::OpLogicalOr, ty_bool_,
-                                                     emitBinop(spv::OpIEqual, ty_bool_, cur, constUint(ty, 0u)),
-                                                     emitBinop(spv::OpUGreaterThan, ty_bool_, cur, val));
-                    next = emitSelect(ty, wrap, val, emitBinop(spv::OpISub, ty, cur, constUint(ty, 1u)));
-                    break;
-                }
-                case ir::AtomicKind::csub:
-                    next = emitSelect(ty, emitBinop(spv::OpUGreaterThanEqual, ty_bool_, cur, val),
-                                       emitBinop(spv::OpISub, ty, cur, val), constUint(ty, 0u));
-                    break;
-                case ir::AtomicKind::fmin:
-                case ir::AtomicKind::fmax:
-                    next = emitFloatMinmaxBits(kind == ir::AtomicKind::fmin, ty, cur, val);
-                    break;
-                default: // fcmpswap
-                    next = emitSelect(ty, emitFloatBitsEqual(ty, cur, cmp), val, cur);
-                    break;
-                }
-                if (kind == ir::AtomicKind::fmin || kind == ir::AtomicKind::fmax)
-                {
-                    // Contended bounds updates mostly keep the value; the atomic load already linearizes those.
-                    const uint32_t exchange = allocId();
-                    pushInst(body_, spv::OpBranchConditional, {emitBinop(spv::OpIEqual, ty_bool_, next, cur), merge, exchange});
-                    pushInst(body_, spv::OpLabel, {exchange});
-                }
-                const uint32_t seen = allocId();
-                pushInst(body_, spv::OpAtomicCompareExchange, {ty, seen, ptr, c_scope, c_sem, c_sem_load, next, cur});
-                const uint32_t done = emitBinop(spv::OpIEqual, ty_bool_, seen, cur);
-                pushInst(body_, spv::OpBranchConditional, {done, merge, cont});
-                pushInst(body_, spv::OpLabel, {cont});
-                pushInst(body_, spv::OpBranch, {header});
-                pushInst(body_, spv::OpLabel, {merge});
-                return cur;
+                uint32_t end = 0;
+                return emitCasLoop(kind, ty, ptr, c_scope, c_sem, c_sem_load, val, cmp, end);
             }
 
             // Stores the low `bytes` bytes of `val` at byte address `byte_addr` inside the dword `ptr` without
@@ -7760,20 +5663,6 @@ namespace ame::shader
                 emitStore(v_regs_[ins.vdst], v);
             }
 
-            void emitSubdwordStore(uint32_t ptr, uint32_t scope, uint32_t byte_addr, uint32_t val, uint32_t bytes)
-            {
-                const uint32_t low_mask = (bytes == 1u) ? 0xFFu : 0xFFFFu;
-                const uint32_t sh = emitBinop(spv::OpShiftLeftLogical, ty_u32_, laneAnd(byte_addr, 3u), constU32(3u));
-                const uint32_t mask = emitBinop(spv::OpShiftLeftLogical, ty_u32_, constU32(low_mask), sh);
-                const uint32_t bits = emitBinop(spv::OpShiftLeftLogical, ty_u32_, laneAnd(val, low_mask), sh);
-                const uint32_t c_scope = constU32(scope);
-                const uint32_t c_sem = constU32(spv::MemorySemanticsMaskNone);
-                const uint32_t r0 = allocId();
-                pushInst(body_, spv::OpAtomicAnd, {ty_u32_, r0, ptr, c_scope, c_sem, emitUnop(spv::OpNot, ty_u32_, mask)});
-                const uint32_t r1 = allocId();
-                pushInst(body_, spv::OpAtomicOr, {ty_u32_, r1, ptr, c_scope, c_sem, bits});
-            }
-
             // Reads `val` from `src_lane` with DPP/permlane bounds semantics: a source lane is invalid when out
             // of range or EXEC-inactive (unless fetch-inactive); invalid lanes read 0 when bound_ctrl is set,
             // otherwise the destination lane is left unwritten.
@@ -7786,8 +5675,13 @@ namespace ame::shader
                 uint32_t valid = in_range;
                 if (!fi)
                 {
-                    const uint32_t src_active = emitShuffle(ty_bool_, emitLoad(ty_bool_, exec_var_), safe_lane);
-                    valid = emitBinop(spv::OpLogicalAnd, ty_bool_, valid, src_active);
+                    valid = emitBinop(spv::OpLogicalAnd, ty_bool_, valid, laneExecActive(safe_lane));
+                }
+                else if (simt_)
+                {
+                    // Fetch-inactive reads a lane whatever its EXEC bit, but a lane that is not running here has
+                    // no value to give.
+                    valid = emitBinop(spv::OpLogicalAnd, ty_bool_, valid, laneBit(emitBallotWord(const_true_, 0u), safe_lane));
                 }
                 const uint32_t value = emitSelect(ty_u32_, valid, fetched, constU32(0u));
                 uint32_t write_en = emitLoad(ty_bool_, exec_var_);
@@ -7798,6 +5692,26 @@ namespace ame::shader
                 return {value, write_en};
             }
 
+            // EXEC bit of wave lane `lane` (a dynamically uniform or per-invocation index below the wave size).
+            // simt_ reads it from a ballot: an invocation that is not running cannot be shuffled from, and its lane
+            // counts as inactive, as it is on the hardware.
+            uint32_t laneExecActive(uint32_t lane)
+            {
+                if (simt_)
+                {
+                    return laneBit(emitBallotWord(emitLoad(ty_bool_, exec_var_), 0u), lane);
+                }
+                return emitShuffle(ty_bool_, emitLoad(ty_bool_, exec_var_), lane);
+            }
+
+            uint32_t laneBit(uint32_t mask, uint32_t lane)
+            {
+                const uint32_t bit = emitBinop(spv::OpBitwiseAnd, ty_u32_,
+                                               emitBinop(spv::OpShiftRightLogical, ty_u32_, mask, laneAnd(lane, 31u)),
+                                               constU32(1u));
+                return emitBinop(spv::OpINotEqual, ty_bool_, bit, constU32(0u));
+            }
+
             void emitLaneFetchWrite(uint16_t dst_reg, uint32_t val, uint32_t src_lane, uint32_t in_range, bool fi,
                                        bool bc)
             {
@@ -7806,10 +5720,47 @@ namespace ame::shader
                 emitStore(v_regs_[dst_reg], emitSelect(ty_u32_, write_en, value, old_val));
             }
 
-            uint32_t laneAnd(uint32_t lane, uint32_t mask) { return emitBinop(spv::OpBitwiseAnd, ty_u32_, lane, constU32(mask)); }
+            // Per-thread fragments: the value `val` (f32 bits) has in the quad lane that `perm` selects for this
+            // fragment (2 bits per lane; lane = x parity + 2 * y parity). The fragment's own value is exact; a
+            // neighbour's is the own value stepped by the fine derivatives, which for the compiler's
+            // right-minus-left and below-minus-above differences yields the fragment's fine derivative.
+            uint32_t emitQuadNeighbor(uint32_t val, uint32_t perm)
+            {
+                requireCap(spv::CapabilityDerivativeControl);
+                const uint32_t coord = emitLoad(ty_vec4_f32_, gfx_frag_coord_var_);
+                const uint32_t px = laneAnd(emitUnop(spv::OpConvertFToU, ty_u32_, extract(ty_f32_, coord, 0u)), 1u);
+                const uint32_t py = laneAnd(emitUnop(spv::OpConvertFToU, ty_u32_, extract(ty_f32_, coord, 1u)), 1u);
+                const uint32_t own2 = emitBinop(
+                    spv::OpShiftLeftLogical, ty_u32_,
+                    emitBinop(spv::OpBitwiseOr, ty_u32_, px, emitBinop(spv::OpShiftLeftLogical, ty_u32_, py, constU32(1u))),
+                    constU32(1u));
+                const uint32_t k = laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, constU32(perm & 0xFFu), own2), 3u);
+                const uint32_t kx = laneAnd(k, 1u);
+                const uint32_t ky = emitBinop(spv::OpShiftRightLogical, ty_u32_, k, constU32(1u));
+                auto step = [&](uint32_t to, uint32_t from) {
+                    return emitUnop(spv::OpConvertSToF, ty_f32_,
+                                     emitUnop(spv::OpBitcast, ty_i32_, emitBinop(spv::OpISub, ty_u32_, to, from)));
+                };
+                const uint32_t f = bitcastU32ToF32(val);
+                const uint32_t dx = emitBinop(spv::OpFMul, ty_f32_, step(kx, px), emitUnop(spv::OpDPdxFine, ty_f32_, f));
+                const uint32_t dy = emitBinop(spv::OpFMul, ty_f32_, step(ky, py), emitUnop(spv::OpDPdyFine, ty_f32_, f));
+                const uint32_t there =
+                    emitBinop(spv::OpFAdd, ty_f32_, emitBinop(spv::OpFAdd, ty_f32_, f, dx), dy);
+                const uint32_t same = emitBinop(spv::OpLogicalAnd, ty_bool_, emitBinop(spv::OpIEqual, ty_bool_, kx, px),
+                                                 emitBinop(spv::OpIEqual, ty_bool_, ky, py));
+                return emitSelect(ty_u32_, same, val, bitcastF32ToU32(there));
+            }
 
             bool emitDppPrologue(const ir::Instruction& ins, std::string* error)
             {
+                if (thread_ && !simt_)
+                {
+                    // Only quad_perm reaches a per-thread program (lane_blocker::quad_permute).
+                    dpp_src_val_ = emitQuadNeighbor(readU32(ins.src[0]), ins.dpp_ctrl);
+                    dpp_write_en_ = emitLoad(ty_bool_, exec_var_);
+                    dpp_src_ref_ = &ins.src[0];
+                    return true;
+                }
                 const uint32_t lane = emitWaveLaneId();
                 uint32_t src_lane = 0;
                 uint32_t in_range = const_true_;
@@ -7900,68 +5851,6 @@ namespace ame::shader
                 return true;
             }
 
-            static bool isLdsMemoryOp(ir::OpKind op) noexcept
-            {
-                using K = ir::OpKind;
-                switch (op)
-                {
-                case K::ds_write_b32: case K::ds_read_b32: case K::ds_write2_b32: case K::ds_read2_b32:
-                case K::ds_write2st64_b32: case K::ds_read2st64_b32: case K::ds_write_b64: case K::ds_read_b64:
-                case K::ds_write_b128: case K::ds_read_b128: case K::ds_add_u32: case K::ds_add_rtn_u32:
-                case K::ds_atomic: case K::ds_atomic_rtn: case K::ds_write_b16: case K::ds_write_b8:
-                case K::ds_read_sub: case K::ds_write2_b64: case K::ds_write2st64_b64: case K::ds_read2_b64:
-                case K::ds_read2st64_b64: case K::ds_cmpst_rtn_b32:
-                    return true;
-                default:
-                    return false;
-                }
-            }
-
-            static bool isGlobalMemOp(ir::OpKind op) noexcept
-            {
-                using K = ir::OpKind;
-                switch (op)
-                {
-                case K::global_load: case K::global_store: case K::global_load_sub: case K::global_store_sub:
-                case K::global_atomic:
-                    return true;
-                default:
-                    return false;
-                }
-            }
-
-            static bool isBufferMemOp(ir::OpKind op) noexcept
-            {
-                using K = ir::OpKind;
-                switch (op)
-                {
-                case K::buffer_load: case K::buffer_store: case K::buffer_atomic_add: case K::buffer_atomic_sub:
-                case K::buffer_atomic_and: case K::buffer_atomic_or: case K::buffer_atomic_xor:
-                case K::buffer_atomic_umin: case K::buffer_atomic_umax: case K::buffer_atomic_smin:
-                case K::buffer_atomic_smax: case K::buffer_atomic_swap: case K::buffer_atomic_cmpswap:
-                case K::buffer_atomic_inc: case K::buffer_atomic_dec: case K::buffer_atomic:
-                case K::buffer_load_sub: case K::buffer_store_sub: case K::buffer_load_format:
-                case K::buffer_store_format:
-                    return true;
-                default:
-                    return false;
-                }
-            }
-
-            static bool isImageMemOp(ir::OpKind op) noexcept
-            {
-                using K = ir::OpKind;
-                switch (op)
-                {
-                case K::image_load: case K::image_store: case K::image_load_mip: case K::image_store_mip:
-                case K::image_sample: case K::image_gather4: case K::image_get_lod: case K::image_get_resinfo:
-                case K::image_atomic: case K::image_bvh_intersect_ray:
-                    return true;
-                default:
-                    return false;
-                }
-            }
-
             struct LaneShadow
             {
                 uint32_t val_var{0};
@@ -7987,205 +5876,14 @@ namespace ame::shader
                 {
                     return;
                 }
-                using Op = ir::OpKind;
-                using K = ir::ValueRef::Kind;
-                bool any_lane_op = false;
-                for (const auto& bb : prog_.blocks)
-                {
-                    for (const auto& ins : bb.insts)
-                    {
-                        if (ins.op == Op::v_writelane_b32 || ins.op == Op::v_readlane_b32)
-                        {
-                            any_lane_op = true;
-                            break;
-                        }
-                    }
-                    if (any_lane_op)
-                    {
-                        break;
-                    }
-                }
-                if (!any_lane_op)
+                const auto spills = findLaneSpills(prog_, opts_.stage, opts_.graphics, opts_.wave32, num_vgprs_);
+                if (!spills)
                 {
                     return;
                 }
-
-                const uint32_t lane_mask = opts_.wave32 ? 31u : 63u;
-                std::vector<uint8_t> non_pure(num_vgprs_, 0u);
-                std::vector<uint64_t> writelane_lanes(num_vgprs_, 0ull);
-                std::vector<uint64_t> readlane_lanes(num_vgprs_, 0ull);
-                auto mark_non_pure = [&](uint32_t first, uint32_t count) {
-                    for (uint32_t k = 0; k < count && first + k < num_vgprs_; ++k)
-                    {
-                        non_pure[first + k] = 1u;
-                    }
-                };
-                auto mark_ref = [&](const ir::ValueRef& ref) {
-                    if (ref.type == K::vgpr)
-                    {
-                        mark_non_pure(ref.reg, std::max<uint32_t>(1u, ref.dwords));
-                    }
-                };
-
-                // Stage-prologue VGPRs hold hardware inputs, so they are never pure SGPR spill registers.
-                switch (opts_.stage)
-                {
-                case ShaderStage::compute:
-                    mark_non_pure(0u, 3u);
-                    break;
-                case ShaderStage::vertex:
-                {
-                    const auto& g = gfx();
-                    mark_non_pure(g.legacy_es ? 5u : 0u, 1u);
-                    mark_non_pure(g.legacy_es ? 8u : 3u, 1u);
-                    for (const auto& a : g.vertex_attributes)
-                    {
-                        mark_non_pure(a.vgpr, std::min<uint32_t>(a.channels, 4u));
-                    }
-                    break;
-                }
-                case ShaderStage::pixel:
-                {
-                    static constexpr uint8_t kVgprs[16] = {2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
-                    uint32_t reg = 0u;
-                    const uint32_t addr = gfx().spi_ps_input_addr;
-                    for (uint32_t bit = 0; bit < 16u; ++bit)
-                    {
-                        if (((addr >> bit) & 1u) != 0u)
-                        {
-                            reg += kVgprs[bit];
-                        }
-                    }
-                    mark_non_pure(0u, reg);
-                    break;
-                }
-                case ShaderStage::geometry:
-                    mark_non_pure(0u, 5u);
-                    break;
-                case ShaderStage::mesh:
-                    mark_non_pure(5u, 1u);
-                    break;
-                }
-
-                for (const auto& bb : prog_.blocks)
-                {
-                    for (const auto& ins : bb.insts)
-                    {
-                        if (ins.op == Op::v_movrels_b32 || ins.op == Op::v_movreld_b32 ||
-                            ins.op == Op::v_movrelsd_b32)
-                        {
-                            std::fill(non_pure.begin(), non_pure.end(), 1u);
-                            continue;
-                        }
-                        if (ins.op == Op::v_writelane_b32)
-                        {
-                            const bool clean = ins.dst.type == K::vgpr && ins.dst.reg < num_vgprs_ &&
-                                               ins.src_count >= 2u && ins.src[0].type != K::vgpr &&
-                                               ins.src[1].type == K::imm_u32 && !ins.has_dpp16 && !ins.has_dpp8 &&
-                                               !ins.has_sdwa;
-                            if (clean)
-                            {
-                                const uint32_t lane = ins.src[1].imm & lane_mask;
-                                writelane_lanes[ins.dst.reg] |= (uint64_t{1} << lane);
-                            }
-                            else
-                            {
-                                mark_ref(ins.dst);
-                                for (uint8_t i = 0; i < ins.src_count; ++i)
-                                {
-                                    mark_ref(ins.src[i]);
-                                }
-                            }
-                            continue;
-                        }
-                        if (ins.op == Op::v_readlane_b32)
-                        {
-                            const bool clean = ins.src_count >= 2u && ins.src[0].type == K::vgpr &&
-                                               ins.src[0].reg < num_vgprs_ && ins.src[1].type == K::imm_u32 &&
-                                               ins.dst.type != K::vgpr && !ins.has_dpp16 && !ins.has_dpp8 &&
-                                               !ins.has_sdwa;
-                            if (clean)
-                            {
-                                const uint32_t lane = ins.src[1].imm & lane_mask;
-                                readlane_lanes[ins.src[0].reg] |= (uint64_t{1} << lane);
-                            }
-                            else
-                            {
-                                mark_ref(ins.dst);
-                                for (uint8_t i = 0; i < ins.src_count; ++i)
-                                {
-                                    mark_ref(ins.src[i]);
-                                }
-                            }
-                            continue;
-                        }
-                        if (ins.op == Op::s_swappc_b64 || ins.op == Op::s_setpc_b64)
-                        {
-                            // Vertex fetch attributes are already marked above; s_setpc_b64 writes no VGPRs.
-                            continue;
-                        }
-
-                        mark_ref(ins.dst);
-                        mark_ref(ins.sdst);
-                        for (uint8_t i = 0; i < ins.src_count; ++i)
-                        {
-                            mark_ref(ins.src[i]);
-                        }
-                        if (ins.op == Op::exp_export)
-                        {
-                            for (uint32_t i = 0; i < 4u; ++i)
-                            {
-                                if (((ins.exp_en >> i) & 1u) != 0u)
-                                {
-                                    const uint32_t slot = ins.exp_compr ? i / 2u : i;
-                                    mark_non_pure(ins.exp_vsrc[slot], 1u);
-                                }
-                            }
-                        }
-                        if (isGlobalMemOp(ins.op))
-                        {
-                            const uint32_t dw = std::max<uint32_t>(4u, static_cast<uint32_t>(ins.data_dwords));
-                            mark_non_pure(ins.vaddr, ins.saddr >= 106u ? 2u : 1u);
-                            mark_non_pure(ins.vdata, dw);
-                            if (ins.op == Op::global_atomic)
-                            {
-                                mark_non_pure(ins.vdst, std::max<uint32_t>(2u, static_cast<uint32_t>(ins.data_dwords)));
-                            }
-                        }
-                        if (isBufferMemOp(ins.op))
-                        {
-                            const uint32_t dw = std::max<uint32_t>({4u, static_cast<uint32_t>(ins.data_dwords),
-                                                                    static_cast<uint32_t>(ins.fmt_channels)});
-                            if (ins.mubuf_offen || ins.mubuf_idxen)
-                            {
-                                mark_non_pure(ins.vaddr, (ins.mubuf_offen && ins.mubuf_idxen) ? 2u : 1u);
-                            }
-                            mark_non_pure(ins.vdata, dw);
-                        }
-                        if (isImageMemOp(ins.op))
-                        {
-                            const uint32_t dw = std::max<uint32_t>(5u, static_cast<uint32_t>(ins.data_dwords));
-                            mark_non_pure(ins.vdata, dw);
-                            for (uint32_t c = 0; c < ins.mimg_addr_count && c < ins.mimg_addr_regs.size(); ++c)
-                            {
-                                mark_non_pure(ins.mimg_addr_regs[c], 1u);
-                            }
-                            if (ins.mimg_addr_count == 0u)
-                            {
-                                mark_non_pure(ins.vaddr, 4u);
-                            }
-                        }
-                        if (isLdsMemoryOp(ins.op) || ins.op == Op::ds_swizzle_b32 || ins.op == Op::ds_permute_b32 ||
-                            ins.op == Op::ds_bpermute_b32)
-                        {
-                            const uint32_t dw = std::max<uint32_t>(4u, static_cast<uint32_t>(ins.data_dwords));
-                            mark_non_pure(ins.vaddr, 1u);
-                            mark_non_pure(ins.vdata, dw);
-                            mark_non_pure(ins.vdata1, dw);
-                            mark_non_pure(ins.vdst, dw);
-                        }
-                    }
-                }
+                const std::vector<uint8_t>& non_pure = spills->non_pure;
+                const std::vector<uint64_t>& writelane_lanes = spills->write_lanes;
+                const std::vector<uint64_t>& readlane_lanes = spills->read_lanes;
 
                 pure_spill_vgpr_.assign(num_vgprs_, 0u);
                 vgpr_shadows_.assign(num_vgprs_, {});
@@ -8279,33 +5977,153 @@ namespace ame::shader
                 }
                 for (const uint32_t v : shadowed_vgprs_)
                 {
-                    bool writes = ir::mayWriteVgpr(ins, v);
-                    if (!writes && ins.op == Op::global_atomic && ins.dst.type == ir::ValueRef::Kind::vgpr)
-                    {
-                        const uint32_t dw = std::max<uint32_t>(2u, ins.dst.dwords);
-                        writes = v >= ins.vdst && v < ins.vdst + dw;
-                    }
-                    if (!writes && ins.op == Op::buffer_load_format)
-                    {
-                        const uint32_t dw = std::max<uint32_t>(static_cast<uint32_t>(ins.data_dwords),
-                                                               static_cast<uint32_t>(ins.fmt_channels));
-                        writes = v >= ins.vdata && v < ins.vdata + dw;
-                    }
-                    if (!writes && ins.op == Op::buffer_atomic && ins.mem_bytes == 8u)
-                    {
-                        const uint32_t dw = std::max<uint32_t>(2u, static_cast<uint32_t>(ins.data_dwords));
-                        writes = v >= ins.vdata && v < ins.vdata + dw;
-                    }
-                    if (!writes && ins.op == Op::image_bvh_intersect_ray)
-                    {
-                        const uint32_t dw = std::max<uint32_t>(4u, static_cast<uint32_t>(ins.data_dwords));
-                        writes = v >= ins.vdata && v < ins.vdata + dw;
-                    }
-                    if (writes)
+                    if (writesVgpr(ins, v))
                     {
                         clear_vgpr(v);
                     }
                 }
+            }
+
+            static bool writesVgpr(const ir::Instruction& ins, uint32_t v)
+            {
+                using Op = ir::OpKind;
+                if (ir::mayWriteVgpr(ins, v)) return true;
+                uint32_t first = 0u;
+                uint32_t dwords = 0u;
+                if (ins.op == Op::global_atomic && ins.dst.type == ir::ValueRef::Kind::vgpr)
+                {
+                    first = ins.vdst;
+                    dwords = std::max<uint32_t>(2u, ins.dst.dwords);
+                }
+                else if (ins.op == Op::buffer_load_format)
+                {
+                    first = ins.vdata;
+                    dwords = std::max<uint32_t>(ins.data_dwords, ins.fmt_channels);
+                }
+                else if (ins.op == Op::buffer_atomic && ins.mem_bytes == 8u)
+                {
+                    first = ins.vdata;
+                    dwords = std::max<uint32_t>(2u, ins.data_dwords);
+                }
+                else if (ins.op == Op::image_bvh_intersect_ray)
+                {
+                    first = ins.vdata;
+                    dwords = std::max<uint32_t>(4u, ins.data_dwords);
+                }
+                return v >= first && v < first + dwords;
+            }
+
+            // simt_: the subgroup operation a wave reduction step folds with (findWaveReductions), 0 if none fits.
+            static uint32_t simtReduceOp(ir::OpKind op) noexcept
+            {
+                using Op = ir::OpKind;
+                switch (op)
+                {
+                case Op::v_or_b32: return spv::OpGroupNonUniformBitwiseOr;
+                case Op::v_and_b32: return spv::OpGroupNonUniformBitwiseAnd;
+                case Op::v_xor_b32: return spv::OpGroupNonUniformBitwiseXor;
+                case Op::v_add_u32: return spv::OpGroupNonUniformIAdd;
+                case Op::v_min_u32: return spv::OpGroupNonUniformUMin;
+                case Op::v_max_u32: return spv::OpGroupNonUniformUMax;
+                case Op::v_min_i32: return spv::OpGroupNonUniformSMin;
+                case Op::v_max_i32: return spv::OpGroupNonUniformSMax;
+                case Op::v_add_f32: return spv::OpGroupNonUniformFAdd;
+                case Op::v_min_f32: return spv::OpGroupNonUniformFMin;
+                case Op::v_max_f32: return spv::OpGroupNonUniformFMax;
+                default: return 0u;
+                }
+            }
+
+            // Every reduction step folds with an operation simtReduceOp knows (a permlane step folds in the
+            // instruction after it, which is a step too).
+            bool simtReductionsSupported() const
+            {
+                // emitSimtReductionStep starts a chain at a register's first fold; one whose first step (in
+                // emission order) is the permlane copy has no fold op yet there.
+                for (const auto& bb : prog_.blocks)
+                {
+                    std::unordered_set<uint32_t> started;
+                    for (const ir::Instruction& ins : bb.insts)
+                    {
+                        if (!reduction_steps_.contains(&ins)) continue;
+                        if (ins.op == ir::OpKind::v_permlanex16_b32 || ins.op == ir::OpKind::v_permlane16_b32)
+                        {
+                            if (!started.contains(ins.src[0].reg)) return false;
+                            started.insert(ins.dst.reg);
+                        }
+                        else
+                        {
+                            started.insert(ins.dst.reg);
+                        }
+                    }
+                }
+                for (const ir::Instruction* ins : reduction_steps_)
+                {
+                    if (ins->op == ir::OpKind::v_permlanex16_b32 || ins->op == ir::OpKind::v_permlane16_b32) continue;
+                    const bool modified = ins->has_sdwa || ins->clamp || ins->omod != 0u || ins->src[0].abs ||
+                                          ins->src[0].neg || ins->src[1].abs || ins->src[1].neg;
+                    if (simtReduceOp(ins->op) == 0u || modified)
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            // simt_: a wave reduction runs as one subgroup reduction over the active invocations. The compiler
+            // gives every lane it does not want the operation's identity under whole-wave mode, and those are the
+            // lanes that are not running here, so the result is the hardware's. The first step on a register
+            // reduces it; the rest of its steps (and the permlane copy) only see the reduced value.
+            bool emitSimtReductionStep(const ir::Instruction& ins)
+            {
+                const bool permlane =
+                    ins.op == ir::OpKind::v_permlanex16_b32 || ins.op == ir::OpKind::v_permlane16_b32;
+                const uint32_t v = permlane ? ins.src[0].reg : ins.dst.reg;
+                if (!reduced_vgprs_.contains(v))
+                {
+                    if (permlane)
+                    {
+                        return false; // a chain that starts with permlane: its fold op comes later
+                    }
+                    const uint32_t op = simtReduceOp(ins.op);
+                    const bool f32 = op == spv::OpGroupNonUniformFAdd || op == spv::OpGroupNonUniformFMin ||
+                                     op == spv::OpGroupNonUniformFMax;
+                    requireCap(spv::CapabilityGroupNonUniform);
+                    requireCap(spv::CapabilityGroupNonUniformArithmetic);
+                    const uint32_t ty = f32 ? ty_f32_ : ty_u32_;
+                    uint32_t val = emitLoad(ty_u32_, v_regs_[v]);
+                    if (f32) val = emitUnop(spv::OpBitcast, ty_f32_, val);
+                    const uint32_t red = allocId();
+                    pushInst(body_, op, {ty, red, constU32(spv::ScopeSubgroup), spv::GroupOperationReduce, val});
+                    writeVgprU32(v, f32 ? emitUnop(spv::OpBitcast, ty_u32_, red) : red);
+                    reduced_vgprs_.insert(v);
+                }
+                if (permlane)
+                {
+                    writeVgprU32(ins.dst.reg, emitLoad(ty_u32_, v_regs_[v]));
+                    reduced_vgprs_.insert(ins.dst.reg);
+                }
+                return true;
+            }
+
+            static bool writesLds(ir::OpKind o) noexcept
+            {
+                using Op = ir::OpKind;
+                switch (o)
+                {
+                case Op::ds_write_b32: case Op::ds_write2_b32: case Op::ds_write2st64_b32: case Op::ds_write_b64:
+                case Op::ds_write_b128: case Op::ds_write_b16: case Op::ds_write_b8: case Op::ds_write2_b64:
+                case Op::ds_write2st64_b64: case Op::ds_add_u32: case Op::ds_add_rtn_u32: case Op::ds_atomic:
+                case Op::ds_atomic_rtn: case Op::ds_cmpst_rtn_b32:
+                    return true;
+                default:
+                    return false;
+                }
+            }
+
+            bool isReducedVgpr(const ir::ValueRef& r) const
+            {
+                return simt_ && r.type == ir::ValueRef::Kind::vgpr && reduced_vgprs_.contains(r.reg);
             }
 
             bool emitInstruction(const ir::Instruction& ins, std::string* error)
@@ -8317,6 +6135,19 @@ namespace ame::shader
                 if (thread_)
                 {
                     // EXEC is only known inside the instruction: branch conditions and block glue load it.
+                    if (simt_ && reduction_steps_.contains(&ins))
+                    {
+                        if (!emitSimtReductionStep(ins))
+                        {
+                            return failMsg(error, "wave reduction that starts with a permlane");
+                        }
+                        return true;
+                    }
+                    if (simt_ && !reduced_vgprs_.empty() && ins.op != ir::OpKind::v_readlane_b32 &&
+                        ins.op != ir::OpKind::v_readfirstlane_b32)
+                    {
+                        std::erase_if(reduced_vgprs_, [&](uint32_t v) { return writesVgpr(ins, v); });
+                    }
                     if (reduction_steps_.contains(&ins))
                     {
                         if (ins.op == ir::OpKind::v_permlanex16_b32 || ins.op == ir::OpKind::v_permlane16_b32)
@@ -8329,12 +6160,37 @@ namespace ame::shader
                     exec_stored_ = false;
                     const bool ok = emitBankInstruction(ins, error);
                     exec_known_ = false;
+                    if (ok && lds_sync_ && writesLds(ins.op))
+                    {
+                        emitLdsSubgroupSync();
+                    }
                     if (ok && exec_stored_ && !writesExec(ins))
                     {
                         return failMsg(error, "EXEC written by an instruction the per-thread analysis took as keeping it");
                     }
                     return ok;
                 }
+                if (!emitWaveInstruction(ins, error))
+                {
+                    return false;
+                }
+                // Wave-emulated control flow is uniform over the subgroup, so every invocation reaches the barrier.
+                if (lds_sync_ && writesLds(ins.op))
+                {
+                    emitLdsSubgroupSync();
+                }
+                return true;
+            }
+
+            void emitLdsSubgroupSync()
+            {
+                pushInst(body_, spv::OpControlBarrier,
+                         {constU32(spv::ScopeSubgroup), constU32(spv::ScopeSubgroup),
+                          constU32(spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask)});
+            }
+
+            bool emitWaveInstruction(const ir::Instruction& ins, std::string* error)
+            {
                 if (!dual_ || ins.op == ir::OpKind::barrier || ins.op == ir::OpKind::wait_vscnt)
                 {
                     return emitBankInstruction(ins, error);
@@ -9038,6 +6894,23 @@ namespace ame::shader
                         t = emitBinop(spv::OpBitwiseAnd, ty_u32_, t, constU32(0x11111111u));
                         return emitBinop(spv::OpIMul, ty_u32_, t, constU32(0xFu));
                     };
+                    if (thread_ && opts_.stage == ShaderStage::pixel && ins.dst.isExec())
+                    {
+                        // Whole-quad mode: the fragment runs whenever its quad does, as a helper if need be. Its
+                        // exports and stores happen after the program has dropped back to the live lanes. In a
+                        // loop that would bring a finished fragment back on every pass and the loop would never
+                        // end, so there the fragment only keeps its own bit: its quad loses it as a helper.
+                        if (!loop_insts_.contains(&ins))
+                        {
+                            emitStore(exec_var_, const_true_);
+                            emitStore(scc_var_, const_true_);
+                        }
+                        else
+                        {
+                            emitStore(scc_var_, emitLoad(ty_bool_, exec_var_));
+                        }
+                        return true;
+                    }
                     const uint32_t lo = wqm(readU32(ins.src[0]));
                     if (!opts_.wave32 && ins.dst.dwords == 1u)
                     {
@@ -9846,6 +7719,11 @@ namespace ame::shader
                 case Op::v_readfirstlane_b32:
                 {
                     const uint32_t val = readSrcU32(ins, 0);
+                    if (isReducedVgpr(ins.src[0]))
+                    {
+                        writeSgprU32(ins.dst, val); // every active invocation holds the reduction's result
+                        return true;
+                    }
                     if (plan_.isWaterfallReadfirstlane(ins.source_offset))
                     {
                         // Waterfall head: every lane takes its own value, so the loop body runs exactly once with
@@ -9861,6 +7739,12 @@ namespace ame::shader
 
                 case Op::v_readlane_b32:
                 {
+                    if (isReducedVgpr(ins.src[0]))
+                    {
+                        // The lane it names may not be running; every active invocation holds the same result.
+                        writeSgprU32(ins.dst, readU32(ins.src[0]));
+                        return true;
+                    }
                     const uint32_t mask = opts_.wave32 ? 31u : 63u;
                     const bool const_lane = ins.src_count >= 2u && ins.src[1].type == ir::ValueRef::Kind::imm_u32;
                     if (!dual_ && const_lane && ins.src[0].type == ir::ValueRef::Kind::vgpr)
@@ -11141,7 +9025,7 @@ namespace ame::shader
                         pushInst(body_, spv::OpBranchConditional, {is_code, code_lbl, data_lbl});
                         pushInst(body_, spv::OpLabel, {code_lbl});
                         const uint32_t code_addr = emitBinop(spv::OpIAdd, ty_u32_, emitLoad(ty_u32_, s_regs_[ins.sbase]), byte_addr);
-                        const uint32_t code_idx = emitBinop(spv::OpShiftRightLogical, ty_u32_, code_addr, constU32(2u));
+                        const uint32_t code_idx = elemIndex(code_addr);
                         for (uint32_t k = 0; k < ins.data_dwords; ++k)
                         {
                             const uint32_t word = emitBinop(spv::OpIAdd, ty_u32_, code_idx, constU32(k));
@@ -11158,7 +9042,7 @@ namespace ame::shader
                     }
                     else
                     {
-                        const uint32_t base_idx = emitBinop(spv::OpShiftRightLogical, ty_u32_, byte_addr, constU32(2u));
+                        const uint32_t base_idx = elemIndex(byte_addr);
                         for (uint32_t k = 0; k < ins.data_dwords; ++k)
                         {
                             const uint32_t idx =
@@ -11333,7 +9217,7 @@ namespace ame::shader
                     uint32_t merge_lbl = 0;
                     beginExecGuard(merge_lbl);
                     t.byte_addr = emitMubufByteAddr(ins, stride, t.buf);
-                    t.dword_idx = emitBinop(spv::OpShiftRightLogical, ty_u32_, t.byte_addr, constU32(2u));
+                    t.dword_idx = elemIndex(t.byte_addr);
                     const bool wide = ins.mem_bytes == 8u;
                     const auto [val, cmp] = atomicOperands(ins, ins.vdata, wide);
                     const uint32_t old_val = emitTargetAtomic(t, ins.atomic, wide, val, cmp);
@@ -11373,6 +9257,11 @@ namespace ame::shader
                 case Op::ds_swizzle_b32:
                 {
                     const uint32_t offset = (static_cast<uint32_t>(ins.ds_offset1) << 8) | ins.ds_offset0;
+                    if (thread_ && !simt_)
+                    {
+                        writeVgprU32(ins.vdst, emitQuadNeighbor(emitLoad(ty_u32_, v_regs_[ins.vaddr]), offset));
+                        return true;
+                    }
                     const uint32_t lane = emitWaveLaneId();
                     uint32_t src_lane = 0;
                     if (offset >= 0xC000u)
@@ -11443,7 +9332,7 @@ namespace ame::shader
                     {
                         const uint32_t ck = emitBinop(spv::OpBitwiseOr, ty_u32_, half_base, constU32(k));
                         const uint32_t t = emitShuffle(ty_u32_, my_target, ck);
-                        const uint32_t a = emitShuffle(ty_bool_, ex, ck);
+                        const uint32_t a = laneExecActive(ck);
                         const uint32_t v = emitShuffle(ty_u32_, data, ck);
                         const uint32_t hit = emitBinop(spv::OpLogicalAnd, ty_bool_, a,
                                                         emitBinop(spv::OpIEqual, ty_bool_, t, me));
@@ -11467,7 +9356,7 @@ namespace ame::shader
                     const uint32_t byte_off = (static_cast<uint32_t>(ins.ds_offset1) << 8) | ins.ds_offset0;
                     const uint32_t idx = emitDsDwordIdx(ins.vaddr, byte_off);
                     const uint32_t ptr = allocId();
-                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, idx});
+                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, ldsIndex(idx, true)});
                     const uint32_t val = emitLoad(ty_u32_, v_regs_[ins.vdata]);
                     const uint32_t old_val = emitAtomicRmw(ins.atomic, ptr, spv::ScopeWorkgroup, val, 0u);
                     if (ins.op == Op::ds_atomic_rtn)
@@ -11495,9 +9384,9 @@ namespace ame::shader
                     {
                         byte_addr = emitBinop(spv::OpIAdd, ty_u32_, byte_addr, constU32(byte_off));
                     }
-                    const uint32_t idx = emitBinop(spv::OpShiftRightLogical, ty_u32_, byte_addr, constU32(2u));
+                    const uint32_t idx = elemIndex(byte_addr);
                     const uint32_t ptr = allocId();
-                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, idx});
+                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, ldsIndex(idx, true)});
                     uint32_t data = emitLoad(ty_u32_, v_regs_[ins.vdata]);
                     if (ins.mem_d16_hi)
                     {
@@ -11527,7 +9416,7 @@ namespace ame::shader
                     const uint32_t ptr = allocId();
                     pushInst(body_, spv::OpAccessChain,
                               {ty_ptr_wg_u32_, ptr, lds_var_,
-                               emitBinop(spv::OpShiftRightLogical, ty_u32_, byte_addr, constU32(2u))});
+                               ldsIndex(elemIndex(byte_addr), false)});
                     const uint32_t sh = emitBinop(spv::OpShiftLeftLogical, ty_u32_, laneAnd(byte_addr, 3u), constU32(3u));
                     const uint32_t raw = emitBinop(spv::OpShiftRightLogical, ty_u32_, emitLoad(ty_u32_, ptr), sh);
                     const uint32_t value = extendSubdword(raw, ins.mem_bytes, ins.mem_signed);
@@ -11560,7 +9449,7 @@ namespace ame::shader
                         {
                             const uint32_t idx = (k == 0u) ? base_idx : emitBinop(spv::OpIAdd, ty_u32_, base_idx, constU32(k));
                             const uint32_t ptr = allocId();
-                            pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, idx});
+                            pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, ldsIndex(idx, !is_read)});
                             if (is_read)
                             {
                                 emitStore(v_regs_[ins.vdst + 2u * q + k], emitLoad(ty_u32_, ptr));
@@ -11588,7 +9477,7 @@ namespace ame::shader
                     pushInst(body_, spv::OpLabel, {then_lbl});
                     const uint32_t byte_off = (static_cast<uint32_t>(ins.ds_offset1) << 8) | ins.ds_offset0;
                     const uint32_t ptr = allocId();
-                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, emitDsDwordIdx(ins.vaddr, byte_off)});
+                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, ldsIndex(emitDsDwordIdx(ins.vaddr, byte_off), true)});
                     const uint32_t old_val = allocId();
                     const uint32_t c_sem = constU32(spv::MemorySemanticsMaskNone);
                     pushInst(body_, spv::OpAtomicCompareExchange,
@@ -11618,7 +9507,7 @@ namespace ame::shader
                     {
                         const uint32_t idx = (k == 0u) ? base_idx : emitBinop(spv::OpIAdd, ty_u32_, base_idx, constU32(k));
                         const uint32_t ptr = allocId();
-                        pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, idx});
+                        pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, ldsIndex(idx, true)});
                         const uint32_t val = emitLoad(ty_u32_, v_regs_[ins.vdata + k]);
                         emitStore(ptr, val);
                     }
@@ -11646,7 +9535,7 @@ namespace ame::shader
                     {
                         const uint32_t idx = (k == 0u) ? base_idx : emitBinop(spv::OpIAdd, ty_u32_, base_idx, constU32(k));
                         const uint32_t ptr = allocId();
-                        pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, idx});
+                        pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, ldsIndex(idx, false)});
                         const uint32_t val = emitLoad(ty_u32_, ptr);
                         emitStore(v_regs_[ins.vdst + k], val);
                     }
@@ -11670,10 +9559,10 @@ namespace ame::shader
                     const uint32_t idx0 = emitDsDwordIdx(ins.vaddr, static_cast<uint32_t>(ins.ds_offset0) * stride);
                     const uint32_t idx1 = emitDsDwordIdx(ins.vaddr, static_cast<uint32_t>(ins.ds_offset1) * stride);
                     const uint32_t ptr0 = allocId();
-                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr0, lds_var_, idx0});
+                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr0, lds_var_, ldsIndex(idx0, true)});
                     emitStore(ptr0, emitLoad(ty_u32_, v_regs_[ins.vdata]));
                     const uint32_t ptr1 = allocId();
-                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr1, lds_var_, idx1});
+                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr1, lds_var_, ldsIndex(idx1, true)});
                     emitStore(ptr1, emitLoad(ty_u32_, v_regs_[ins.vdata1]));
                     pushInst(body_, spv::OpBranch, {merge_lbl});
 
@@ -11695,10 +9584,10 @@ namespace ame::shader
                     const uint32_t idx0 = emitDsDwordIdx(ins.vaddr, static_cast<uint32_t>(ins.ds_offset0) * stride);
                     const uint32_t idx1 = emitDsDwordIdx(ins.vaddr, static_cast<uint32_t>(ins.ds_offset1) * stride);
                     const uint32_t ptr0 = allocId();
-                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr0, lds_var_, idx0});
+                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr0, lds_var_, ldsIndex(idx0, false)});
                     const uint32_t val0 = emitLoad(ty_u32_, ptr0);
                     const uint32_t ptr1 = allocId();
-                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr1, lds_var_, idx1});
+                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr1, lds_var_, ldsIndex(idx1, false)});
                     const uint32_t val1 = emitLoad(ty_u32_, ptr1);
                     emitStore(v_regs_[ins.vdst], val0);
                     emitStore(v_regs_[ins.vdst + 1u], val1);
@@ -11721,7 +9610,7 @@ namespace ame::shader
                     const uint32_t byte_off = (static_cast<uint32_t>(ins.ds_offset1) << 8) | ins.ds_offset0;
                     const uint32_t idx = emitDsDwordIdx(ins.vaddr, byte_off);
                     const uint32_t ptr = allocId();
-                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, idx});
+                    pushInst(body_, spv::OpAccessChain, {ty_ptr_wg_u32_, ptr, lds_var_, ldsIndex(idx, true)});
                     const uint32_t val = emitLoad(ty_u32_, v_regs_[ins.vdata]);
                     const uint32_t old_val = allocId();
                     pushInst(body_, spv::OpAtomicIAdd,
@@ -11759,438 +9648,14 @@ namespace ame::shader
                     return emitUnop(spv::OpLogicalNot, ty_bool_, waveAnyMask(true));
                 case ir::OpKind::cbranch_vccnz:
                     return waveAnyMask(true);
+                // simt_: EXEC-skip branches are per thread (see readMask, execz).
                 case ir::OpKind::cbranch_execz:
-                    return emitUnop(spv::OpLogicalNot, ty_bool_, waveAnyMask(false));
+                    return emitUnop(spv::OpLogicalNot, ty_bool_,
+                                    simt_ ? emitLoad(ty_bool_, exec_var_) : waveAnyMask(false));
                 case ir::OpKind::cbranch_execnz:
-                    return waveAnyMask(false);
+                    return simt_ ? emitLoad(ty_bool_, exec_var_) : waveAnyMask(false);
                 default:
                     return const_false_;
-                }
-            }
-
-            bool isGraphics() const noexcept { return opts_.stage != ShaderStage::compute; }
-            bool isLegacyEs() const noexcept { return opts_.stage == ShaderStage::vertex && gfx().legacy_es; }
-            bool legacyRingStage() const noexcept { return isLegacyEs() || opts_.stage == ShaderStage::geometry; }
-            bool hasWorkgroupBuiltins() const noexcept
-            {
-                return opts_.stage == ShaderStage::compute || opts_.stage == ShaderStage::mesh;
-            }
-            const GraphicsEmitConfig& gfx() const noexcept { return *opts_.graphics; }
-
-            uint32_t execModel() const noexcept
-            {
-                switch (opts_.stage)
-                {
-                case ShaderStage::vertex: return spv::ExecutionModelVertex;
-                case ShaderStage::pixel: return spv::ExecutionModelFragment;
-                case ShaderStage::mesh: return spv::ExecutionModelMeshEXT;
-                case ShaderStage::geometry: return spv::ExecutionModelGeometry;
-                case ShaderStage::compute: break;
-                }
-                return spv::ExecutionModelGLCompute;
-            }
-
-            uint32_t gfxNewVar(uint32_t& slot)
-            {
-                slot = allocId();
-                gfx_interface_.push_back(slot);
-                return slot;
-            }
-
-            static uint32_t popcount8(uint32_t v) noexcept { return static_cast<uint32_t>(std::popcount(v & 0xFFu)); }
-
-            // Allocates the ids of every interface variable so OpEntryPoint can list them; types and OpVariables
-            // follow in gfxDeclareInterface once the base types exist.
-            void gfxAllocInterface()
-            {
-                const auto& g = gfx();
-                switch (opts_.stage)
-                {
-                case ShaderStage::vertex:
-                    gfxNewVar(gfx_vertex_index_var_);
-                    gfxNewVar(gfx_instance_index_var_);
-                    if (!g.vertex_id_includes_base)
-                    {
-                        gfxNewVar(gfx_base_vertex_var_);
-                        gfxNewVar(gfx_base_instance_var_);
-                    }
-                    for (size_t i = 0; i < g.vertex_attributes.size(); ++i)
-                    {
-                        uint32_t id = 0;
-                        gfxNewVar(id);
-                        gfx_attr_in_vars_.push_back(id);
-                    }
-                    if (g.legacy_es)
-                    {
-                        for (uint32_t k = 0; k < g.esgs_item_dwords / 4u; ++k) gfxNewVar(gfx_esgs_vars_[k]);
-                        gfxNewVar(ring_var_);
-                    }
-                    break;
-                case ShaderStage::geometry:
-                    gfxNewVar(gfx_prim_id_var_);
-                    gfxNewVar(gfx_invocation_id_var_);
-                    for (uint32_t k = 0; k < g.esgs_item_dwords / 4u; ++k) gfxNewVar(gfx_esgs_vars_[k]);
-                    if (g.gs_position_row != 0xFFFFFFFFu) gfxNewVar(gfx_position_var_);
-                    for (size_t i = 0; i < g.gs_outputs.size(); ++i)
-                    {
-                        uint32_t id = 0;
-                        gfxNewVar(id);
-                        gfx_gs_out_vars_.push_back(id);
-                    }
-                    gfxNewVar(ring_var_);
-                    gfxNewVar(gs_count_var_);
-                    gfxNewVar(gs_cut_var_);
-                    break;
-                case ShaderStage::pixel:
-                    gfxNewVar(gfx_frag_coord_var_);
-                    gfxNewVar(gfx_front_facing_var_);
-                    gfxNewVar(gfx_helper_var_);
-                    gfxNewVar(gfx_sample_mask_in_var_);
-                    if (g.uses_sample_id)
-                    {
-                        gfxNewVar(gfx_sample_id_var_);
-                    }
-                    if (g.barycentric_fallback)
-                    {
-                        for (uint32_t bit = 0; bit < 7u; ++bit)
-                        {
-                            if (bit != 3u && ((g.spi_ps_input_addr >> bit) & 1u) != 0u) gfxNewVar(gfx_bary_vars_[bit]);
-                        }
-                    }
-                    for (uint32_t a = 0; a < GraphicsEmitConfig::kMaxParams; ++a)
-                    {
-                        if (g.attributes[a].used) gfxNewVar(gfx_ps_attr_vars_[a][0]);
-                        if (g.attributes[a].high_used) gfxNewVar(gfx_ps_attr_vars_[a][1]);
-                    }
-                    for (uint32_t m = 0; m < 8u; ++m)
-                    {
-                        if (((g.mrts_written >> m) & 1u) != 0u) gfxNewVar(gfx_mrt_vars_[m]);
-                    }
-                    if ((g.mrtz_components & 1u) != 0u && (g.db_shader_control & 1u) != 0u) gfxNewVar(gfx_frag_depth_var_);
-                    if ((g.mrtz_components & 2u) != 0u && (g.db_shader_control & 2u) != 0u) gfxNewVar(gfx_stencil_var_);
-                    if ((g.mrtz_components & 4u) != 0u && ((g.db_shader_control >> 8) & 1u) != 0u)
-                    {
-                        gfxNewVar(gfx_sample_mask_out_var_);
-                    }
-                    break;
-                case ShaderStage::mesh:
-                    gfxNewVar(gfx_local_index_var_);
-                    gfxNewVar(gfx_prim_indices_var_);
-                    gfxNewVar(gfx_cull_prim_var_);
-                    break;
-                case ShaderStage::compute: break;
-                }
-                if (!hasWorkgroupBuiltins())
-                {
-                    gfxNewVar(gfx_subgroup_lane_var_);
-                }
-                if (opts_.stage == ShaderStage::vertex || opts_.stage == ShaderStage::mesh)
-                {
-                    if ((g.pos_written & 1u) != 0u) gfxNewVar(gfx_position_var_);
-                    gfx_clip_mask_ = g.pa_cl_vs_out_cntl & 0xFFu;
-                    gfx_cull_mask_ = (g.pa_cl_vs_out_cntl >> 8) & 0xFFu;
-                    if ((g.pos_written & 0xEu) != 0u)
-                    {
-                        if (gfx_clip_mask_ != 0u) gfxNewVar(gfx_clip_var_);
-                        if (gfx_cull_mask_ != 0u) gfxNewVar(gfx_cull_var_);
-                    }
-                    for (uint32_t p = 0; p < GraphicsEmitConfig::kMaxParams; ++p)
-                    {
-                        if (((g.params_written >> p) & 1u) == 0u) continue;
-                        gfxNewVar(gfx_param_vars_[p][0]);
-                        if (g.param_fp16[p] == 2u) gfxNewVar(gfx_param_vars_[p][1]);
-                    }
-                }
-            }
-
-            uint32_t ioScalarType(IoType t) const noexcept
-            {
-                return (t == IoType::u32) ? ty_u32_ : ((t == IoType::i32) ? ty_i32_ : ty_f32_);
-            }
-
-            uint32_t ioVec4Type(IoType t) const noexcept
-            {
-                return (t == IoType::u32) ? ty_uvec4_ : ((t == IoType::i32) ? ty_ivec4_ : ty_vec4_f32_);
-            }
-
-            uint32_t typeArray(uint32_t elem, uint32_t n)
-            {
-                const uint64_t key = (static_cast<uint64_t>(elem) << 32) | n;
-                if (const auto it = gfx_array_types_.find(key); it != gfx_array_types_.end())
-                {
-                    return it->second;
-                }
-                const uint32_t id = allocId();
-                pushInst(types_consts_, spv::OpTypeArray, {id, elem, constU32(n)});
-                gfx_array_types_.emplace(key, id);
-                return id;
-            }
-
-            void declareVar(uint32_t id, uint32_t storage, uint32_t pointee, std::string_view name)
-            {
-                pushInst(types_consts_, spv::OpVariable, {typePtr(storage, pointee), id, storage});
-                emitName(id, name);
-            }
-
-            // Private variable starting as all zero bits.
-            void declarePrivateZeroed(uint32_t id, uint32_t pointee, std::string_view name)
-            {
-                const uint32_t init = allocId();
-                pushInst(types_consts_, spv::OpConstantNull, {pointee, init});
-                pushInst(types_consts_, spv::OpVariable,
-                          {typePtr(spv::StorageClassPrivate, pointee), id, spv::StorageClassPrivate, init});
-                emitName(id, name);
-            }
-
-            void decorateBuiltin(uint32_t id, uint32_t builtin)
-            {
-                pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationBuiltIn, builtin});
-            }
-
-            void decorateLocation(uint32_t id, uint32_t location)
-            {
-                pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationLocation, location});
-            }
-
-            void gfxDeclareInterface()
-            {
-                const auto& g = gfx();
-                const bool mesh = (opts_.stage == ShaderStage::mesh);
-                const uint32_t nv = std::max<uint32_t>(1u, g.mesh_max_vertices);
-                const uint32_t np = std::max<uint32_t>(1u, g.mesh_max_primitives);
-                // Mesh outputs are arrays indexed by the NGG thread (vertex or primitive slot).
-                auto per_vertex = [&](uint32_t t) { return mesh ? typeArray(t, nv) : t; };
-
-                if (gfx_subgroup_lane_var_ != 0u)
-                {
-                    declareVar(gfx_subgroup_lane_var_, spv::StorageClassInput, ty_u32_, "gl_SubgroupInvocationID");
-                    decorateBuiltin(gfx_subgroup_lane_var_, spv::BuiltInSubgroupLocalInvocationId);
-                    requireCap(spv::CapabilityGroupNonUniform);
-                    if (opts_.stage == ShaderStage::pixel)
-                    {
-                        pushInst(annotations_, spv::OpDecorate, {gfx_subgroup_lane_var_, spv::DecorationFlat});
-                    }
-                }
-                switch (opts_.stage)
-                {
-                case ShaderStage::vertex:
-                    declareVar(gfx_vertex_index_var_, spv::StorageClassInput, ty_i32_, "gl_VertexIndex");
-                    decorateBuiltin(gfx_vertex_index_var_, spv::BuiltInVertexIndex);
-                    declareVar(gfx_instance_index_var_, spv::StorageClassInput, ty_i32_, "gl_InstanceIndex");
-                    decorateBuiltin(gfx_instance_index_var_, spv::BuiltInInstanceIndex);
-                    if (gfx_base_vertex_var_ != 0u)
-                    {
-                        requireCap(spv::CapabilityDrawParameters);
-                        declareVar(gfx_base_vertex_var_, spv::StorageClassInput, ty_i32_, "gl_BaseVertex");
-                        decorateBuiltin(gfx_base_vertex_var_, spv::BuiltInBaseVertex);
-                        declareVar(gfx_base_instance_var_, spv::StorageClassInput, ty_i32_, "gl_BaseInstance");
-                        decorateBuiltin(gfx_base_instance_var_, spv::BuiltInBaseInstance);
-                    }
-                    for (size_t i = 0; i < g.vertex_attributes.size(); ++i)
-                    {
-                        const auto& a = g.vertex_attributes[i];
-                        declareVar(gfx_attr_in_vars_[i], spv::StorageClassInput, ioVec4Type(a.type),
-                                    "in_attr" + std::to_string(a.location));
-                        decorateLocation(gfx_attr_in_vars_[i], a.location);
-                    }
-                    if (g.legacy_es)
-                    {
-                        for (uint32_t k = 0; k < g.esgs_item_dwords / 4u; ++k)
-                        {
-                            declareVar(gfx_esgs_vars_[k], spv::StorageClassOutput, ty_uvec4_, "esgs_out" + std::to_string(k));
-                            decorateLocation(gfx_esgs_vars_[k], k);
-                        }
-                        ring_dwords_ = g.esgs_item_dwords;
-                        declarePrivateZeroed(ring_var_, typeArray(ty_u32_, ring_dwords_), "esgs_item");
-                    }
-                    break;
-                case ShaderStage::pixel:
-                {
-                    declareVar(gfx_frag_coord_var_, spv::StorageClassInput, ty_vec4_f32_, "gl_FragCoord");
-                    decorateBuiltin(gfx_frag_coord_var_, spv::BuiltInFragCoord);
-                    declareVar(gfx_front_facing_var_, spv::StorageClassInput, ty_bool_, "gl_FrontFacing");
-                    decorateBuiltin(gfx_front_facing_var_, spv::BuiltInFrontFacing);
-                    declareVar(gfx_helper_var_, spv::StorageClassInput, ty_bool_, "gl_HelperInvocation");
-                    decorateBuiltin(gfx_helper_var_, spv::BuiltInHelperInvocation);
-                    declareVar(gfx_sample_mask_in_var_, spv::StorageClassInput, typeArray(ty_i32_, 1u), "gl_SampleMaskIn");
-                    decorateBuiltin(gfx_sample_mask_in_var_, spv::BuiltInSampleMask);
-                    pushInst(annotations_, spv::OpDecorate, {gfx_sample_mask_in_var_, spv::DecorationFlat});
-                    if (gfx_sample_id_var_ != 0u)
-                    {
-                        requireCap(spv::CapabilitySampleRateShading);
-                        declareVar(gfx_sample_id_var_, spv::StorageClassInput, ty_i32_, "gl_SampleID");
-                        decorateBuiltin(gfx_sample_id_var_, spv::BuiltInSampleId);
-                        pushInst(annotations_, spv::OpDecorate, {gfx_sample_id_var_, spv::DecorationFlat});
-                    }
-                    for (uint32_t bit = 0; bit < 7u; ++bit)
-                    {
-                        const uint32_t id = gfx_bary_vars_[bit];
-                        if (id == 0u) continue;
-                        requireCap(spv::CapabilityFragmentBarycentricKHR);
-                        extensions_.insert("SPV_KHR_fragment_shader_barycentric");
-                        declareVar(id, spv::StorageClassInput, ty_vec3_f32_, "gl_BaryCoord" + std::to_string(bit));
-                        decorateBuiltin(id, bit < 3u ? spv::BuiltInBaryCoordKHR : spv::BuiltInBaryCoordNoPerspKHR);
-                        const uint32_t which = (bit < 3u) ? bit : bit - 4u;
-                        if (which == 0u)
-                        {
-                            requireCap(spv::CapabilitySampleRateShading);
-                            pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationSample});
-                        }
-                        else if (which == 2u)
-                        {
-                            pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationCentroid});
-                        }
-                    }
-                    for (uint32_t a = 0; a < GraphicsEmitConfig::kMaxParams; ++a)
-                    {
-                        const auto& use = g.attributes[a];
-                        for (uint32_t h = 0; h < 2u; ++h)
-                        {
-                            const uint32_t id = gfx_ps_attr_vars_[a][h];
-                            if (id == 0u) continue;
-                            const bool per_vertex_attr = g.barycentric_fallback && use.mode != InterpMode::flat;
-                            declareVar(id, spv::StorageClassInput, per_vertex_attr ? typeArray(ty_vec4_f32_, 3u) : ty_vec4_f32_,
-                                        "attr" + std::to_string(a) + (h != 0u ? "_hi" : ""));
-                            decorateLocation(id, (h != 0u) ? g.attr_high_location[a] : g.attr_location[a]);
-                            if (per_vertex_attr)
-                            {
-                                requireCap(spv::CapabilityFragmentBarycentricKHR);
-                                extensions_.insert("SPV_KHR_fragment_shader_barycentric");
-                                pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationPerVertexKHR});
-                                continue;
-                            }
-                            if (use.mode == InterpMode::flat)
-                            {
-                                pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationFlat});
-                                continue;
-                            }
-                            if (use.mode == InterpMode::linear)
-                            {
-                                pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationNoPerspective});
-                            }
-                            if (use.location == InterpLocation::centroid)
-                            {
-                                pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationCentroid});
-                            }
-                            else if (use.location == InterpLocation::sample)
-                            {
-                                requireCap(spv::CapabilitySampleRateShading);
-                                pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationSample});
-                            }
-                        }
-                    }
-                    for (uint32_t m = 0; m < 8u; ++m)
-                    {
-                        if (gfx_mrt_vars_[m] == 0u) continue;
-                        declareVar(gfx_mrt_vars_[m], spv::StorageClassOutput, ioVec4Type(g.rt_types[m]),
-                                    "out_mrt" + std::to_string(m));
-                        decorateLocation(gfx_mrt_vars_[m], m);
-                    }
-                    if (gfx_frag_depth_var_ != 0u)
-                    {
-                        declareVar(gfx_frag_depth_var_, spv::StorageClassOutput, ty_f32_, "gl_FragDepth");
-                        decorateBuiltin(gfx_frag_depth_var_, spv::BuiltInFragDepth);
-                        pushInst(entry_sec_, spv::OpExecutionMode, {main_fn_, spv::ExecutionModeDepthReplacing});
-                    }
-                    if (gfx_stencil_var_ != 0u)
-                    {
-                        requireCap(spv::CapabilityStencilExportEXT);
-                        extensions_.insert("SPV_EXT_shader_stencil_export");
-                        declareVar(gfx_stencil_var_, spv::StorageClassOutput, ty_i32_, "gl_FragStencilRefARB");
-                        decorateBuiltin(gfx_stencil_var_, spv::BuiltInFragStencilRefEXT);
-                    }
-                    if (gfx_sample_mask_out_var_ != 0u)
-                    {
-                        declareVar(gfx_sample_mask_out_var_, spv::StorageClassOutput, typeArray(ty_i32_, 1u), "gl_SampleMask");
-                        decorateBuiltin(gfx_sample_mask_out_var_, spv::BuiltInSampleMask);
-                    }
-                    pushInst(entry_sec_, spv::OpExecutionMode, {main_fn_, spv::ExecutionModeOriginUpperLeft});
-                    // DEPTH_BEFORE_SHADER is D3D [earlydepthstencil]; it is never combined with a Z export.
-                    if (((g.db_shader_control >> 12) & 1u) != 0u && gfx_frag_depth_var_ == 0u)
-                    {
-                        pushInst(entry_sec_, spv::OpExecutionMode, {main_fn_, spv::ExecutionModeEarlyFragmentTests});
-                    }
-                    break;
-                }
-                case ShaderStage::mesh:
-                {
-                    requireCap(spv::CapabilityMeshShadingEXT);
-                    extensions_.insert("SPV_EXT_mesh_shader");
-                    pushInst(entry_sec_, spv::OpExecutionMode, {main_fn_, spv::ExecutionModeOutputVertices, nv});
-                    pushInst(entry_sec_, spv::OpExecutionMode, {main_fn_, spv::ExecutionModeOutputPrimitivesEXT, np});
-                    pushInst(entry_sec_, spv::OpExecutionMode, {main_fn_, spv::ExecutionModeOutputTrianglesEXT});
-                    declareVar(gfx_local_index_var_, spv::StorageClassInput, ty_u32_, "gl_LocalInvocationIndex");
-                    decorateBuiltin(gfx_local_index_var_, spv::BuiltInLocalInvocationIndex);
-                    declareVar(gfx_prim_indices_var_, spv::StorageClassOutput, typeArray(ty_uvec3_, np),
-                                "gl_PrimitiveTriangleIndicesEXT");
-                    decorateBuiltin(gfx_prim_indices_var_, spv::BuiltInPrimitiveTriangleIndicesEXT);
-                    declareVar(gfx_cull_prim_var_, spv::StorageClassOutput, typeArray(ty_bool_, np), "gl_CullPrimitiveEXT");
-                    decorateBuiltin(gfx_cull_prim_var_, spv::BuiltInCullPrimitiveEXT);
-                    pushInst(annotations_, spv::OpDecorate, {gfx_cull_prim_var_, spv::DecorationPerPrimitiveEXT});
-                    break;
-                }
-                case ShaderStage::geometry:
-                {
-                    requireCap(spv::CapabilityGeometry);
-                    pushInst(entry_sec_, spv::OpExecutionMode, {main_fn_, g.gs_input_mode});
-                    pushInst(entry_sec_, spv::OpExecutionMode, {main_fn_, spv::ExecutionModeInvocations, g.gs_instances});
-                    pushInst(entry_sec_, spv::OpExecutionMode, {main_fn_, g.gs_output_mode});
-                    pushInst(entry_sec_, spv::OpExecutionMode,
-                              {main_fn_, spv::ExecutionModeOutputVertices, std::max<uint32_t>(1u, g.gs_max_vertices)});
-                    declareVar(gfx_prim_id_var_, spv::StorageClassInput, ty_i32_, "gl_PrimitiveIDIn");
-                    decorateBuiltin(gfx_prim_id_var_, spv::BuiltInPrimitiveId);
-                    declareVar(gfx_invocation_id_var_, spv::StorageClassInput, ty_i32_, "gl_InvocationID");
-                    decorateBuiltin(gfx_invocation_id_var_, spv::BuiltInInvocationId);
-                    for (uint32_t k = 0; k < g.esgs_item_dwords / 4u; ++k)
-                    {
-                        declareVar(gfx_esgs_vars_[k], spv::StorageClassInput, typeArray(ty_uvec4_, g.gs_input_vertices),
-                                    "esgs_in" + std::to_string(k));
-                        decorateLocation(gfx_esgs_vars_[k], k);
-                    }
-                    for (size_t i = 0; i < g.gs_outputs.size(); ++i)
-                    {
-                        declareVar(gfx_gs_out_vars_[i], spv::StorageClassOutput, ty_vec4_f32_,
-                                    "param" + std::to_string(g.gs_outputs[i].location));
-                        decorateLocation(gfx_gs_out_vars_[i], g.gs_outputs[i].location);
-                    }
-                    ring_dwords_ = g.gs_max_vertices * g.gsvs_vertex_dwords;
-                    declarePrivateZeroed(ring_var_, typeArray(ty_u32_, ring_dwords_), "gsvs_ring");
-                    declarePrivateZeroed(gs_count_var_, ty_u32_, "gs_emitted");
-                    declarePrivateZeroed(gs_cut_var_, typeArray(ty_u32_, (g.gs_max_vertices + 31u) / 32u), "gs_cut_after");
-                    break;
-                }
-                case ShaderStage::compute: break;
-                }
-
-                if (gfx_position_var_ != 0u)
-                {
-                    declareVar(gfx_position_var_, spv::StorageClassOutput, per_vertex(ty_vec4_f32_), "gl_Position");
-                    decorateBuiltin(gfx_position_var_, spv::BuiltInPosition);
-                }
-                if (gfx_clip_var_ != 0u)
-                {
-                    requireCap(spv::CapabilityClipDistance);
-                    declareVar(gfx_clip_var_, spv::StorageClassOutput,
-                                per_vertex(typeArray(ty_f32_, popcount8(gfx_clip_mask_))), "gl_ClipDistance");
-                    decorateBuiltin(gfx_clip_var_, spv::BuiltInClipDistance);
-                }
-                if (gfx_cull_var_ != 0u)
-                {
-                    requireCap(spv::CapabilityCullDistance);
-                    declareVar(gfx_cull_var_, spv::StorageClassOutput,
-                                per_vertex(typeArray(ty_f32_, popcount8(gfx_cull_mask_))), "gl_CullDistance");
-                    decorateBuiltin(gfx_cull_var_, spv::BuiltInCullDistance);
-                }
-                for (uint32_t p = 0; p < GraphicsEmitConfig::kMaxParams; ++p)
-                {
-                    for (uint32_t h = 0; h < 2u; ++h)
-                    {
-                        const uint32_t id = gfx_param_vars_[p][h];
-                        if (id == 0u) continue;
-                        declareVar(id, spv::StorageClassOutput, per_vertex(ty_vec4_f32_),
-                                    "param" + std::to_string(p) + (h != 0u ? "_hi" : ""));
-                        decorateLocation(id, (h != 0u) ? g.param_high_location[p] : g.param_location[p]);
-                    }
                 }
             }
 
@@ -12198,16 +9663,6 @@ namespace ame::shader
             {
                 const uint32_t v = emitLoad(ty, var);
                 return (ty == ty_u32_) ? v : emitUnop(spv::OpBitcast, ty_u32_, v);
-            }
-
-            uint32_t access(uint32_t ptr_ty, uint32_t base, std::initializer_list<uint32_t> idx)
-            {
-                const uint32_t id = allocId();
-                std::vector<uint32_t> ops{ptr_ty, id, base};
-                ops.insert(ops.end(), idx.begin(), idx.end());
-                body_.push_back((static_cast<uint32_t>(1u + ops.size()) << 16) | spv::OpAccessChain);
-                body_.insert(body_.end(), ops.begin(), ops.end());
-                return id;
             }
 
             void storeVgprInit(uint32_t reg, uint32_t value)
@@ -13205,6 +10660,8 @@ namespace ame::shader
                 }
                 using Sop = cfg::Step::Op;
                 uint32_t cond = 0;
+                uint32_t loop_bail = 0;      // merge label the next branch leaves to when the loop budget is spent
+                uint32_t loop_bail_cond = 0; // budget left
                 for (const cfg::Step& s : sp.steps)
                 {
                     switch (s.kind)
@@ -13255,6 +10712,12 @@ namespace ame::shader
                         break;
                     }
                     case Sop::branch:
+                        if (loop_bail != 0u)
+                        {
+                            pushInst(body_, spv::OpBranchConditional, {loop_bail_cond, labels[s.a], loop_bail});
+                            loop_bail = 0u;
+                            break;
+                        }
                         pushInst(body_, spv::OpBranch, {labels[s.a]});
                         break;
                     case Sop::branch_cond:
@@ -13264,6 +10727,23 @@ namespace ame::shader
                         pushInst(body_, spv::OpSelectionMerge, {labels[s.a], 0u});
                         break;
                     case Sop::loop_merge:
+                        // Loop budget: a program whose loops have gone round kLoopBudget times in one invocation
+                        // leaves every loop at its header from then on. A loop that never ends (guest data the
+                        // traversal does not expect, a translation fault) would otherwise hang the GPU until the
+                        // kernel resets it, which costs the whole session.
+                        if (loop_budget_ != 0u && cfg::loopMergeReachable(sp, s.a))
+                        {
+                            if (loop_budget_var_ == 0u)
+                            {
+                                loop_budget_var_ = allocId();
+                                pushInst(func_vars_, spv::OpVariable,
+                                          {ty_ptr_fn_u32_, loop_budget_var_, spv::StorageClassFunction, constU32(0u)});
+                            }
+                            const uint32_t turns = emitLoad(ty_u32_, loop_budget_var_);
+                            emitStore(loop_budget_var_, emitBinop(spv::OpIAdd, ty_u32_, turns, constU32(1u)));
+                            loop_bail_cond = emitBinop(spv::OpULessThan, ty_bool_, turns, constU32(loop_budget_));
+                            loop_bail = labels[s.a];
+                        }
                         pushInst(body_, spv::OpLoopMerge, {labels[s.a], labels[s.b], 0u});
                         break;
                     case Sop::switch_default:
@@ -13289,93 +10769,11 @@ namespace ame::shader
                 return true;
             }
 
-            void assemble(std::vector<uint32_t>& out) const
-            {
-                out.clear();
-                out.reserve(5 + 2 * caps_.size() + header_sec_.size() + entry_sec_.size() + debug_names_.size() +
-                            annotations_.size() + types_consts_.size() + func_header_.size() +
-                            func_vars_.size() + body_.size() + extra_functions_.size());
-
-                // 5-word SPIR-V 1.5 header
-                out.push_back(kSpvMagic);
-                out.push_back(kSpvVersion15);
-                out.push_back(0u); // Generator magic
-                out.push_back(next_id_);
-                out.push_back(0u); // Schema
-
-                auto append = [&](const std::vector<uint32_t>& sec) {
-                    out.insert(out.end(), sec.begin(), sec.end());
-                };
-                for (const uint32_t cap : caps_)
-                {
-                    out.push_back((2u << 16) | spv::OpCapability);
-                    out.push_back(cap);
-                }
-                for (const auto& ext : extensions_)
-                {
-                    std::vector<uint32_t> tmp;
-                    pushString(tmp, ext);
-                    out.push_back((static_cast<uint32_t>(1u + tmp.size()) << 16) | spv::OpExtension);
-                    out.insert(out.end(), tmp.begin(), tmp.end());
-                }
-                append(header_sec_);
-                append(entry_sec_);
-                append(debug_names_);
-                append(annotations_);
-                append(types_consts_);
-                append(func_header_);
-                append(func_vars_);
-                append(body_);
-                append(extra_functions_);
-            }
-
-            const ir::Program& prog_;
-            const CompileOptions& opts_;
-            ResourcePlan plan_{};
-            uint32_t next_id_{1u};
-
-            // Sections in strict SPIR-V logical layout order
-            std::set<uint32_t> caps_{};
-            std::vector<uint32_t> header_sec_{};
-            std::vector<uint32_t> entry_sec_{};
-            std::vector<uint32_t> debug_names_{};
-            std::vector<uint32_t> annotations_{};
-            std::vector<uint32_t> types_consts_{};
-            std::vector<uint32_t> func_header_{};
-            std::vector<uint32_t> func_vars_{};
-            std::vector<uint32_t> body_{};
-
-            // Common IDs
-            uint32_t glsl_ext_{0};
-            uint32_t main_fn_{0};
             uint32_t in_buf_var_{0};
             uint32_t out_buf_var_{0};
             uint32_t push_const_var_{0};
-            uint32_t user_data_var_{0};
-            uint32_t heap_typed_table_var_{0};
             uint32_t local_id_var_{0};
             uint32_t workgroup_id_var_{0};
-            std::unordered_map<uint32_t, uint32_t> binding_vars_{};
-            struct DescriptorInfo
-            {
-                ResourceKind kind{ResourceKind::unknown};
-                bool is_array{false};
-                SampledType stype{SampledType::f32};
-                ImageShape shape{};
-                uint32_t storage{0};
-                uint32_t elem_type{0};
-                uint32_t elem_ptr_type{0};
-                uint32_t var{0};
-            };
-            std::unordered_map<uint32_t, DescriptorInfo> descriptors_{};
-            std::map<std::array<uint32_t, 6>, uint32_t> image_types_{};
-            std::unordered_map<uint32_t, uint32_t> sampled_image_types_{};
-            std::unordered_map<uint64_t, uint32_t> ptr_types_{};
-            uint32_t ty_sampler_{0};
-            uint32_t ty_ivec2_{0};
-            uint32_t ty_ivec3_{0};
-            uint32_t ty_ivec4_{0};
-            uint32_t ty_vec3_f32_{0};
             bool need_lds_{false};
             std::set<size_t> alloc_barriers_{}; // source offsets of the mesh barriers findAllocBarriers drops
 
@@ -13424,51 +10822,9 @@ namespace ame::shader
                     }
                 }
             }
+
             uint32_t lds_dwords_{0};
             uint32_t lds_var_{0};
-
-            uint32_t ty_void_{0};
-            uint32_t ty_fn_void_{0};
-            uint32_t ty_bool_{0};
-            uint32_t ty_u32_{0};
-            uint32_t ty_i32_{0};
-            uint32_t ty_f32_{0};
-            uint32_t ty_vec2_f32_{0};
-            uint32_t ty_f16_{0};
-            uint32_t ty_v2f16_{0};
-            uint32_t ty_vec4_f32_{0};
-            uint32_t ty_uvec2_{0};
-            uint32_t ty_uvec3_{0};
-            uint32_t ty_uvec4_{0};
-            uint32_t ty_u32_pair_{0};
-            uint32_t ty_rt_arr_u32_{0};
-            uint32_t ty_in_struct_{0};
-            uint32_t ty_out_struct_{0};
-            uint32_t ty_coherent_in_struct_{0};
-            uint32_t ty_coherent_out_struct_{0};
-            bool has_device_coherence_{false};
-            std::set<uint32_t> coherent_bindings_{};
-            uint32_t ty_arr_u32_4_{0};
-            uint32_t ty_pc_struct_{0};
-            uint32_t ty_arr_lds_{0};
-            uint32_t ty_ptr_sb_in_{0};
-            uint32_t ty_ptr_sb_out_{0};
-            uint32_t ty_ptr_sb_u32_{0};
-            uint32_t ty_ptr_pc_struct_{0};
-            uint32_t ty_ptr_pc_u32_{0};
-            uint32_t ty_ptr_in_uvec3_{0};
-            uint32_t ty_ptr_wg_arr_{0};
-            uint32_t ty_ptr_wg_u32_{0};
-            uint32_t ty_ptr_fn_u32_{0};
-            uint32_t ty_ptr_fn_bool_{0};
-
-            uint32_t const_true_{0};
-            uint32_t const_false_{0};
-            std::unordered_map<uint32_t, uint32_t> u32_consts_{};
-            std::unordered_map<uint32_t, uint32_t> i32_consts_{};
-            std::unordered_map<uint32_t, uint32_t> f32_consts_{};
-            std::unordered_map<uint32_t, uint32_t> f16_consts_{};
-
             uint32_t num_vgprs_{0};
             uint32_t num_sgprs_{0};
             std::vector<uint32_t> v_regs_{};
@@ -13487,71 +10843,11 @@ namespace ame::shader
 
             bool texel_write_masked_{false};
             bool derivatives_enabled_{false};
-            std::set<std::string> extensions_{};
 
-            // Raw global addresses (PhysicalStorageBuffer64), set up on first use.
-            bool uses_bda_{false};
-            size_t addressing_model_word_{0};
-            uint32_t ty_u64_{0};
-            uint32_t ty_f64_{0};
             uint32_t two_over_pi_var_{0};
-            uint32_t translate_fn_{0};
-            size_t translate_control_word_{0};
-            uint32_t translate_calls_{0};
-            uint32_t bvh_fn_{0};
-            size_t bvh_control_word_{0}; // FunctionControl word of bvh_intersect in extra_functions_
-            uint32_t bvh_calls_{0};
-            uint32_t typed_decode_fn_{0};
-            uint32_t typed_encode_fn_{0};
-            uint32_t typed_encode_ret_{0};
-            std::vector<uint32_t> extra_functions_{}; // functions after main
-            std::vector<size_t> helper_control_words_{}; // FunctionControl word of each typed helper in extra_functions_
-            uint32_t helper_calls_{0};
-            static constexpr uint32_t kHelperCallsNotInlined = 24;
-            // bvh_intersect is a few thousand instructions; more than one inlined copy only grows the module.
-            static constexpr uint32_t kBvhCallsNotInlined = 2;
-            static constexpr uint32_t kTranslateCallsNotInlined = 128;
-            std::unordered_map<uint64_t, uint32_t> u64_consts_{};
             // Storage-buffer variables aliasing a binding with another element type (64-bit and float atomics).
             std::map<std::pair<uint32_t, uint32_t>, uint32_t> buffer_views_{};
 
-            // Graphics interface (0 = not declared)
-            std::vector<uint32_t> gfx_interface_{};
-            std::map<uint64_t, uint32_t> gfx_array_types_{};
-            uint32_t gfx_subgroup_lane_var_{0};
-            uint32_t gfx_vertex_index_var_{0};
-            uint32_t gfx_instance_index_var_{0};
-            uint32_t gfx_base_vertex_var_{0};
-            uint32_t gfx_base_instance_var_{0};
-            std::vector<uint32_t> gfx_attr_in_vars_{};
-            uint32_t gfx_frag_coord_var_{0};
-            std::array<uint32_t, 7> gfx_bary_vars_{};
-            uint32_t gfx_front_facing_var_{0};
-            uint32_t gfx_helper_var_{0};
-            uint32_t gfx_sample_mask_in_var_{0};
-            uint32_t gfx_sample_id_var_{0};
-            std::array<std::array<uint32_t, 2>, GraphicsEmitConfig::kMaxParams> gfx_ps_attr_vars_{};
-            std::array<uint32_t, 8> gfx_mrt_vars_{};
-            uint32_t gfx_frag_depth_var_{0};
-            uint32_t gfx_stencil_var_{0};
-            uint32_t gfx_sample_mask_out_var_{0};
-            uint32_t gfx_position_var_{0};
-            uint32_t gfx_clip_var_{0};
-            uint32_t gfx_cull_var_{0};
-            uint32_t gfx_clip_mask_{0};
-            uint32_t gfx_cull_mask_{0};
-            std::array<std::array<uint32_t, 2>, GraphicsEmitConfig::kMaxParams> gfx_param_vars_{};
-            uint32_t gfx_local_index_var_{0};
-            uint32_t gfx_prim_indices_var_{0};
-            uint32_t gfx_cull_prim_var_{0};
-            uint32_t gfx_prim_id_var_{0};
-            uint32_t gfx_invocation_id_var_{0};
-            std::array<uint32_t, GraphicsEmitConfig::kMaxParams> gfx_esgs_vars_{};
-            std::vector<uint32_t> gfx_gs_out_vars_{};
-            uint32_t ring_var_{0};     // ES: its ESGS item; GS: its GSVS ring slice (Private u32 arrays)
-            uint32_t ring_dwords_{0};
-            uint32_t gs_count_var_{0}; // GS: vertices emitted
-            uint32_t gs_cut_var_{0};   // GS: bit i = strip ends after vertex i
             uint32_t ps_alive_var_{0};
 
             // Program code words [code_base_words_, code_base_words_ + code_words_) exposed as a Private constant
@@ -13582,11 +10878,24 @@ namespace ame::shader
             bool dual_{false};
             bool half_wave_{false}; // wave64 compute run as half waves on 32-wide subgroups (wave64LaneLocal)
             uint32_t thread_blockers_{0}; // lane_blocker bits: why lanes cannot each run alone
+            BlockerSites blocker_sites_{};  // the instructions behind thread_blockers_
             // Compute program whose lanes cannot observe each other (laneBlockers): every invocation is a lane alone
             // in its wave, masks are its one bit and "any lane" is that bit, so nothing needs subgroups.
             bool thread_{false};
-            std::unordered_set<const ir::Instruction*> exec_true_{}; // findExecTrue
-            std::unordered_set<const ir::Instruction*> reduction_steps_{}; // findWaveReductions
+            // thread_ with the wave operations as subgroup operations over the active invocations; maximal
+            // reconvergence keeps those the lanes EXEC would hold (TargetFeatures::maximal_reconvergence).
+            bool simt_{false};
+            std::unordered_set<uint32_t> reduced_vgprs_{}; // simt_: VGPRs that hold a finished wave reduction
+            // lane_blocker::lds_lockstep in simt_ or wave-emulated compute: lanes read what other lanes of the wave
+            // wrote to LDS with no s_barrier, which works on the hardware because a wave's LDS operations run in
+            // order. Each LDS write is followed by a subgroup barrier over the running invocations.
+            bool lds_sync_{false};
+            InstructionSet exec_true_{};       // findExecTrue
+            InstructionSet reduction_steps_{}; // findWaveReductions
+            InstructionSet loop_insts_{};      // findLoopInstructions (per-thread pixel shaders)
+            // AME_SHADER_LOOP_BUDGET: loop turns per invocation before every loop is left (0: unlimited).
+            uint32_t loop_budget_{loopBudget()};
+            uint32_t loop_budget_var_{0};
             bool exec_known_{false};  // the instruction being emitted runs with EXEC set
             bool exec_stored_{false}; // it stored EXEC
             uint32_t bank_{0};
@@ -13663,6 +10972,7 @@ namespace ame::shader
             info->half_wave = emitter.halfWave();
             info->thread_blockers = emitter.threadBlockers();
             info->per_thread = emitter.perThread();
+            info->simt = emitter.simt();
         }
         return words;
     }

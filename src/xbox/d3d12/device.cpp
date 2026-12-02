@@ -5,12 +5,17 @@
 #include "shader/compiler.hpp"
 #include "shader/dxbc.hpp"
 #include "xbox/d3d12/d3d12x_internal.hpp"
+#include "xbox/d3d12/frame_dump.hpp"
+#include "xbox/d3d12/gpu_profile.hpp"
 #include "xbox/d3d12/memory_wait.hpp"
 #include "xbox/d3d12/overlay.hpp"
 #include "xbox/d3d12/renderdoc.hpp"
+#include "xbox/d3d12/aftermath.hpp"
 #include "xbox/d3d12/shader_dump.hpp"
 #include "xbox/d3d12/texture_layout.hpp"
 #include "xbox/hle_modules.hpp"
+
+#include "nt/memory_space.hpp"
 
 #include "platform/host_window.hpp"
 
@@ -53,6 +58,50 @@ namespace ame::xbox::d3d12
         Device* g_device = nullptr;
 
         const uint64_t* deviceTable();
+
+        // For VkBackend's coarse imports: the MEM_64K_PAGES reservation around `va`, else the run of committed,
+        // accessible, non-image pages of one allocation containing it.
+        bool guestRegionOf(uint64_t va, VkGuestRegion& out)
+        {
+            uint64_t base = 0;
+            uint64_t size = 0;
+            if (xmemPlaceholderRegion(va, base, size))
+            {
+                out = {base, size, true};
+                return true;
+            }
+            nt::MemorySpace* mem = environment().memory;
+            nt::MemoryBasicInformation mbi{};
+            auto usable = [](const nt::MemoryBasicInformation& m) {
+                return m.state == nt::kMemCommit && m.type != nt::kMemImage && (m.protect & 0xFF) != nt::kPageNoAccess &&
+                       (m.protect & nt::kPageGuard) == 0;
+            };
+            if (!mem || mem->query(va, mbi) != nt::kStatusSuccess || !usable(mbi))
+            {
+                return false;
+            }
+            uint64_t start = mbi.base_address;
+            const uint64_t end = mbi.base_address + mbi.region_size;
+            // A query describes the run from the queried page onwards, so the start is found by walking the
+            // allocation's runs up to `va` (few: the title commits whole blocks).
+            uint64_t p = mbi.allocation_base;
+            for (int i = 0; i < 64 && p < mbi.base_address; ++i)
+            {
+                nt::MemoryBasicInformation run{};
+                if (mem->query(p, run) != nt::kStatusSuccess || run.region_size == 0)
+                {
+                    break;
+                }
+                if (run.base_address + run.region_size > mbi.base_address)
+                {
+                    start = usable(run) ? run.base_address : mbi.base_address;
+                    break;
+                }
+                p = run.base_address + run.region_size;
+            }
+            out = {start, end - start, false};
+            return true;
+        }
     } // namespace
 
     bool traceCalls() noexcept
@@ -62,6 +111,15 @@ namespace ame::xbox::d3d12
             return v && v[0] == '1';
         }();
         return on;
+    }
+
+    bool traceCallsArmed() noexcept
+    {
+        static const bool snap = [] {
+            const char* v = std::getenv("AME_D3D12_TRACE");
+            return v && std::string_view(v) == "snap";
+        }();
+        return snap && passDumps().armed.load(std::memory_order_relaxed);
     }
 
     uint32_t objectAddRef(uint32_t& count) noexcept
@@ -587,6 +645,7 @@ namespace ame::xbox::d3d12
         d.tsharp_sw_mode = t ? t->sw_mode : 0u;
         d.resource_format = r.format;
         d.resource_layout = r.layout;
+        d.writable = (r.flags & (kResourceFlagAllowRenderTarget | kResourceFlagAllowUnorderedAccess)) != 0;
         return d;
     }
 
@@ -802,13 +861,45 @@ namespace ame::xbox::d3d12
         }
         else if (dev && dev->vk)
         {
-            // CreatePlacedResourceX: the title owns the memory; stop the GPU from holding stale pages.
-            dev->vk->forget(va, size);
+            // CreatePlacedResourceX: the title owns the memory and it stays allocated, so only imports made for
+            // this resource alone go; shared windows and page-following views stay.
+            dev->vk->forget(va, size, VkBackend::Forget::contained);
+        }
+    }
+
+    void prioritizePipelineCompiles(Device& dev, const PipelineStateObj& pso)
+    {
+        if (pso.compute_shader)
+        {
+            dev.vk->prioritizeCompile(pso.compute_shader->async);
+        }
+        if (pso.graphics)
+        {
+            for (const auto& sh : pso.graphics->shaders)
+            {
+                dev.vk->prioritizeCompile(sh->async);
+            }
+            for (const auto& sh : {pso.graphics->rect_vs, pso.graphics->rect_gs})
+            {
+                if (sh)
+                {
+                    dev.vk->prioritizeCompile(sh->async);
+                }
+            }
         }
     }
 
     ComputeShaderObject::~ComputeShaderObject()
     {
+        if (async)
+        {
+            bool dropped = false;
+            shader = async->take(&dropped);
+            if (dropped)
+            {
+                psoCompileEnd(false); // the job that would have reported it never runs
+            }
+        }
         if (vk && shader != VK_NULL_HANDLE)
         {
             // W5: never call vkDeviceWaitIdle in Release; retire once all current/recording queue marks pass.
@@ -1408,6 +1499,7 @@ namespace ame::xbox::d3d12
                 l->stream->referenced_psos.push_back(pso);
                 l->stream->commands.push_back(
                     {.op = RecordedCommand::Kind::set_pipeline, .a = reinterpret_cast<uint64_t>(pso)});
+                prioritizePipelineCompiles(*self, *pso);
             }
             return returnObject(l, riid, out);
         }
@@ -2454,6 +2546,8 @@ namespace ame::xbox::d3d12
                 return;
             }
             pso.program = tc->program;
+            pso.code_hash = shader::programCodeHash(pso.program.code);
+            gpuProfileNoteProgram(pso.code_hash, tc->compiled.spirv);
             pso.wave_size = tc->program.wave32 ? 32 : 64;
             if (tc->program.wave32)
             {
@@ -2619,7 +2713,6 @@ namespace ame::xbox::d3d12
                         if (auto shared = it->second.lock())
                         {
                             pso.compute_shader = std::move(shared);
-                            pso.shader = pso.compute_shader->shader;
                             return;
                         }
                     }
@@ -2650,15 +2743,35 @@ namespace ame::xbox::d3d12
             noteUniqueShaderObject();
             auto object = std::make_shared<ComputeShaderObject>();
             object->vk = &vk;
-            if (VkResult r = vk.createShader(si, spirv->dispatch_blocks, &object->shader); r != VK_SUCCESS)
-            {
-                AME_LOG_WARN("d3d12_xs", "CreateComputePipelineState: vkCreateShadersEXT failed (%d) (CS %016llx)", r,
-                             static_cast<unsigned long long>(shader::programCodeHash(tc->program.code)));
-                shaderDumpRecord(tc->program, tc->bytecode, spirv->words,
-                                   "vkCreateShadersEXT failed (" + std::to_string(r) + ")");
-                return;
-            }
-            pso.shader = object->shader;
+            // The driver compile runs on the backend's pool; the first dispatch that binds the shader waits for it.
+            psoCompileBegin();
+            object->async = vk.compileAsync(
+                // The translation is shared and cached; holding it costs nothing, a copy of its SPIR-V per queued
+                // compile added up to gigabytes.
+                [&vk, si, tc, sets = pipeline_sets, pc, required = sg, blocks = spirv->dispatch_blocks,
+                 code_hash = pso.code_hash]() mutable {
+                    const auto& code = tc->compiled.spirv.words;
+                    const auto& program = tc->program;
+                    const auto& bytecode = tc->bytecode;
+                    si.pNext = &required;
+                    si.pCode = code.data();
+                    si.pSetLayouts = sets.data();
+                    si.pPushConstantRanges = &pc;
+                    aftermathNoteShader(code, code_hash, si.stage);
+                    VkShaderEXT shader = VK_NULL_HANDLE;
+                    const auto started = std::chrono::steady_clock::now();
+                    const VkResult r = vk.createShader(si, blocks, &shader);
+                    logSlowCompile(code_hash, code.size(), started);
+                    if (r != VK_SUCCESS)
+                    {
+                        AME_LOG_WARN("d3d12_xs", "CreateComputePipelineState: vkCreateShadersEXT failed (%d) (CS %016llx)",
+                                     r, static_cast<unsigned long long>(code_hash));
+                        shaderDumpRecord(program, bytecode, code, "vkCreateShadersEXT failed (" + std::to_string(r) + ")");
+                        shader = VK_NULL_HANDLE;
+                    }
+                    psoCompileEnd(r != VK_SUCCESS);
+                    return shader;
+                });
             {
                 std::lock_guard lock(dev.shader_mutex);
                 dev.compute_shaders[shader_key] = object;
@@ -2710,17 +2823,6 @@ namespace ame::xbox::d3d12
             return kHrNotImpl;
         }
 
-        // GTA 6 only feeds the results to its frame-timing profiler, and only on S_OK; no statistics are kept.
-        Hresult AME_WINABI dev_get_frame_statistics_x(Device* /*self*/, FramePipelineToken /*token*/, uint32_t /*types*/,
-                                                      uint32_t* count, void* /*stats*/)
-        {
-            if (count)
-            {
-                *count = 0;
-            }
-            return kHrNotImpl;
-        }
-
         Hresult AME_WINABI dev_get_device_removed_reason(Device* self)
         {
             return self->vk->deviceLost() ? kHrDeviceHung : kHrOk;
@@ -2751,7 +2853,6 @@ namespace ame::xbox::d3d12
                 t.stub<slots::ID3D12Device::CreateDerivedGraphicsPipelineStateX, &dev_no_derived_pso>();
                 t.stub<slots::ID3D12Device::DeserializeGraphicsPipelineStateX, &dev_no_serialized_pso>();
                 t.stub<slots::ID3D12Device::DeserializeComputePipelineStateX, &dev_no_serialized_pso>();
-                t.stub<slots::ID3D12Device::GetFrameStatisticsX, &dev_get_frame_statistics_x>();
                 t.impl<slots::ID3D12Device::CopyDescriptors, &dev_copy_descriptors>();
                 t.impl<slots::ID3D12Device::CopyDescriptorsSimple, &dev_copy_descriptors_simple>();
                 t.impl<slots::ID3D12Device::GetResourceAllocationInfo, &dev_get_resource_allocation_info>();
@@ -2792,6 +2893,7 @@ namespace ame::xbox::d3d12
                 t.impl<slots::ID3D12Device::SetFrameIntervalX, &devSetFrameIntervalX>();
                 t.stub<slots::ID3D12Device::ScheduleFrameEventX, &devScheduleFrameEventX>();
                 t.impl<slots::ID3D12Device::WaitFrameEventX, &devWaitFrameEventX>();
+                t.impl<slots::ID3D12Device::GetFrameStatisticsX, &devGetFrameStatisticsX>();
                 t.impl<slots::ID3D12Device10::CreateCommittedResource3, &dev_create_committed_resource3>();
                 t.impl<slots::ID3D12Device11::CreatePlacedResourceX1, &dev_create_placed_resource_x1>();
                 return t;
@@ -2874,7 +2976,7 @@ namespace ame::xbox::d3d12
         }
         psoCompileBegin();
         buildComputePipeline(*self, *pso, reinterpret_cast<const uint8_t*>(desc.cs.bytecode), desc.cs.length);
-        psoCompileEnd(pso->shader == VK_NULL_HANDLE);
+        psoCompileEnd(!pso->compute_shader);
         return returnObject(pso, riid, out);
     }
 
@@ -2927,16 +3029,15 @@ namespace ame::xbox::d3d12
         }
         dev->vk->setPageSource([](uint64_t va, size_t pages, VkHostPage* out) {
             std::vector<XmemPageView> views(pages);
-            if (!xmemPageViews(va, pages, views.data()))
-            {
-                return false;
-            }
+            const bool all = xmemPageViews(va, pages, views.data());
             for (size_t i = 0; i < pages; ++i)
             {
                 out[i] = VkHostPage{views[i].host, views[i].section, views[i].offset};
             }
-            return true;
+            return all;
         });
+        dev->vk->setRegionSource([](uint64_t va, VkGuestRegion& out) { return guestRegionOf(va, out); });
+        dev->vk->setBackingPinHook([](uint64_t host, uint64_t size) { xmemPinBacking(host, size); });
         dev->vk->setHostImportHook([dev](uint64_t va, uint64_t size) {
             if (dev->images)
             {
@@ -2976,18 +3077,29 @@ namespace ame::xbox::d3d12
             }
             return VkImageCache::RangeMapping::unmapped;
         });
-        xmemSetMappingChangeHook([](uint64_t va, uint64_t size) {
+        xmemSetMappingChangeHook([](const XmemRange* ranges, size_t count) {
             if (g_device && g_device->bindless)
             {
-                g_device->bindless->onMappingChanged(va, size);
+                for (size_t i = 0; i < count; ++i)
+                {
+                    g_device->bindless->onMappingChanged(ranges[i].va, ranges[i].size);
+                }
             }
             if (g_device && g_device->vk)
             {
-                g_device->vk->forget(va, size);
+                std::vector<std::pair<uint64_t, uint64_t>> changed(count);
+                for (size_t i = 0; i < count; ++i)
+                {
+                    changed[i] = {ranges[i].va, ranges[i].size};
+                }
+                g_device->vk->remapped(changed);
             }
             if (g_device && g_device->images)
             {
-                g_device->images->mappingChanged(va, size);
+                for (size_t i = 0; i < count; ++i)
+                {
+                    g_device->images->mappingChanged(ranges[i].va, ranges[i].size);
+                }
             }
         });
         xmemSetPageReleaseHook([](uint64_t host) {

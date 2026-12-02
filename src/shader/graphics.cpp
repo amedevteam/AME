@@ -4,6 +4,7 @@
 #include "shader/ir.hpp"
 #include "shader/spirv_emit.hpp"
 #include "shader/spirv_optimize.hpp"
+#include "shader/tir.hpp"
 
 #include <spirv/unified1/spirv.hpp>
 
@@ -743,13 +744,31 @@ namespace ame::shader
         }
 
         EmitInfo info{};
-        auto words = emitSpirv(*lifted, opts, error, &out.resources, &info);
+        std::optional<std::vector<uint32_t>> words;
+        if (options.shader_ir == kShaderIrOn ||
+            (options.shader_ir == kShaderIrEnvironment && tir::enabledByEnvironment()))
+        {
+            tir::Decline decline{};
+            words = tir::compileGraphics(*lifted, opts, out.resources, &info, &decline);
+            out.tir = words.has_value();
+            if (!out.tir)
+            {
+                out.tir_decline = decline.reason;
+                const auto it = std::find_if(decoded->begin(), decoded->end(), [&](const gfx10::Instruction& i) {
+                    return i.offset_bytes == decline.source_offset;
+                });
+                if (it != decoded->end()) out.tir_decline += std::string(": ") + std::string(it->name);
+            }
+        }
+        if (!words) words = emitSpirv(*lifted, opts, error, &out.resources, &info);
         if (!words) return std::nullopt;
         optimizeForDriver(*words);
         out.spirv = std::move(*words);
         out.dispatch_blocks = info.dispatch_blocks;
         out.cfg = info.form;
         out.cfg_fallback = std::move(info.cfg_fallback);
+        out.per_thread = info.per_thread;
+        out.thread_blockers = info.thread_blockers;
         out.disassembly = gfx10::disassembleProgram(*decoded);
 
         // Interface description.

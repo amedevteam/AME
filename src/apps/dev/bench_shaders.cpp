@@ -2,6 +2,7 @@
 
 #include "apps/dev/shader_archive.hpp"
 #include "common/log.hpp"
+#include "common/text.hpp"
 #include "shader/compiler.hpp"
 #include "shader/dxbc.hpp"
 #include "shader/gfx10_isa.hpp"
@@ -63,9 +64,11 @@ namespace ame::dev
             std::optional<std::filesystem::path> out{};
             std::optional<std::filesystem::path> dump_dir{};
             std::optional<std::filesystem::path> after_from{};
+            std::optional<bool> target_radv{}; // --target nvidia|radv; unset: follows --device, else nvidia
             bool subgroup32{false}; // translate as for a device without 64-wide subgroups
             bool no_texel_buffers{false}; // runtime-format typed buffers as storage buffers (as on NVIDIA)
             bool strict_waves{false};     // TargetFeatures::per_thread_wave_ops off
+            bool no_dispatch_limits{false}; // compute without the runtime's DispatchX thread limits
         };
 
         struct DriverResult
@@ -204,17 +207,38 @@ namespace ame::dev
             return stem;
         }
 
+        // The features the runtime translates with on the target GPU (VkBackend::shaderFeatures), so the modules
+        // measured are the ones the title compiles there.
+        shader::TargetFeatures toolFeatures(const Options& opt)
+        {
+            const bool radv = opt.target_radv.value_or(containsIcase(opt.device, "amd") ||
+                                                       containsIcase(opt.device, "radeon") ||
+                                                       containsIcase(opt.device, "radv"));
+            shader::TargetFeatures f =
+                d3d::shaderFeaturesFor(radv ? d3d::ShaderTargetFacts::radv() : d3d::ShaderTargetFacts::nvidia());
+            if (opt.subgroup32) f.subgroup64 = false;
+            if (opt.no_texel_buffers) f.texel_buffers = false;
+            f.per_thread_wave_ops = !opt.strict_waves;
+            return f;
+        }
+
         void compileAndOptimize(const Options& opt, ProgramResult& r,
                                   const shader::SpirvOptimizeOptions& opt_opts)
         {
             std::string err;
             if (r.program.stage == shader::HwStage::cs)
             {
-                shader::TargetFeatures features{};
-                features.subgroup64 = !opt.subgroup32;
-                features.texel_buffers = !opt.no_texel_buffers;
-                features.per_thread_wave_ops = !opt.strict_waves;
-                auto c = shader::compileXboxProgram(r.program, &err, features);
+                const shader::TargetFeatures features = toolFeatures(opt);
+                // The runtime's translation (compileXboxCompute) unless --no-dispatch-limits.
+                std::optional<shader::CompiledSpirv> c;
+                if (opt.no_dispatch_limits)
+                {
+                    c = shader::compileXboxProgram(r.program, &err, features);
+                }
+                else if (auto cc = shader::compileXboxCompute(r.program, &err, features))
+                {
+                    c = std::move(cc->spirv);
+                }
                 if (!c)
                 {
                     r.error = err;
@@ -228,7 +252,7 @@ namespace ame::dev
                 {
                     auto plan = shader::analyzeResources(*decoded, r.program.root_layout, r.program.used_resources,
                                                           r.program.compute_pgm_rsrc2);
-                    if (opt.no_texel_buffers) shader::lowerTypedBuffersToStorage(plan);
+                    if (!features.texel_buffers) shader::lowerTypedBuffersToStorage(plan);
                     r.target.bindings = std::move(plan.bindings);
                 }
                 r.target.subgroup_size = c->subgroup_size;
@@ -241,9 +265,7 @@ namespace ame::dev
             else
             {
                 shader::GraphicsCompileOptions gopts{};
-                gopts.features.subgroup64 = !opt.subgroup32;
-                gopts.features.texel_buffers = !opt.no_texel_buffers;
-                gopts.features.per_thread_wave_ops = !opt.strict_waves;
+                gopts.features = toolFeatures(opt);
                 auto c = shader::compileGraphicsStage(r.program, gopts, &err);
                 if (!c)
                 {
@@ -578,9 +600,20 @@ namespace ame::dev
                     opt.driver_timeout_s = static_cast<unsigned>(std::atoi(argv[++a]));
                 }
                 else if (arg == "--device" && has_value) opt.device = argv[++a];
+                else if (arg == "--target" && has_value)
+                {
+                    const std::string_view t = argv[++a];
+                    if (t != "nvidia" && t != "radv")
+                    {
+                        std::fprintf(stderr, "error: --target takes nvidia or radv\n");
+                        return false;
+                    }
+                    opt.target_radv = t == "radv";
+                }
                 else if (arg == "--subgroup32") opt.subgroup32 = true;
                 else if (arg == "--no-texel-buffers") opt.no_texel_buffers = true;
                 else if (arg == "--strict-waves") opt.strict_waves = true;
+                else if (arg == "--no-dispatch-limits") opt.no_dispatch_limits = true;
                 else if (arg == "--out" && has_value) opt.out = argv[++a];
                 else if (arg == "--dump" && has_value) opt.dump_dir = argv[++a];
                 else if (arg == "--after-from" && has_value) opt.after_from = argv[++a];
@@ -631,9 +664,12 @@ namespace ame::dev
                      "  --driver-before-only  as --driver, without compiling the optimized module\n"
                      "  --driver-timeout S    per driver compile (default 600)\n"
                      "  --device NAME         Vulkan device index or name substring (default $AME_VK_DEVICE)\n"
+                     "  --target nvidia|radv  translate with the features the runtime uses on that GPU (default: the\n"
+                     "                        --device GPU, else nvidia)\n"
                      "  --subgroup32          translate wave64 for 32-wide subgroups (dual-bank), as on NVIDIA\n"
                      "  --no-texel-buffers    runtime-format typed buffers as storage buffers, converted in the shader (NVIDIA)\n"
                      "  --strict-waves        run compute per thread only where lanes provably cannot observe the wave\n"
+                     "  --no-dispatch-limits  compute without the runtime's DispatchX thread-limit EXEC mask\n"
                      "  --out FILE            write the TSV there instead of stdout\n"
                      "  --dump DIR            write <label>.before.spv / .after.spv / .isa.txt into DIR\n"
                      "  --after-from DIR      use DIR/<label>.after.spv, where present, as the optimized module\n",

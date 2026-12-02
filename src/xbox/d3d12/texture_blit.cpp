@@ -199,7 +199,7 @@ namespace ame::xbox::d3d12
                 if (fi.vk != VK_FORMAT_UNDEFINED && !is_depth && is_bc == img.desc.block_compressed &&
                     fi.bytes == img.desc.texel_bytes)
                 {
-                    return fi.vk;
+                    return VkImageCache::viewFormat(img, fi.vk);
                 }
             }
             return img.desc.format;
@@ -357,6 +357,29 @@ namespace ame::xbox::d3d12
             return result;
         }
 
+        static std::atomic<int> described{0};
+        if (described.fetch_add(1) < 4)
+        {
+            // Which shadow images live at the blit's addresses: a source that is not the image the GPU wrote (same
+            // memory under another key) reads stale guest memory on devices without zero-copy images.
+            auto describe = [&](const char* what, uint64_t va, const VkGuestImage* chosen) {
+                std::string others;
+                dev.images->eachImage([&](VkGuestImage& img) {
+                    if (img.desc.va == va)
+                    {
+                        char buf[96];
+                        std::snprintf(buf, sizeof(buf), " [%ux%u fmt %d %s%s]", img.desc.width, img.desc.height,
+                                      static_cast<int>(img.desc.format), &img == chosen ? "chosen " : "",
+                                      img.gpu_written ? "gpu-written" : (img.loaded ? "loaded" : "empty"));
+                        others += buf;
+                    }
+                });
+                AME_LOG_INFO("d3d12_xs", "texture blit %s 0x%llX:%s", what, static_cast<unsigned long long>(va),
+                             others.c_str());
+            };
+            describe("src", p.src_va, src_img);
+            describe("dst", p.dst_va, dst_img);
+        }
         const uint32_t src_w = p.src_width ? std::min(p.src_width, src_img->desc.width) : src_img->desc.width;
         const uint32_t src_h = p.src_height ? std::min(p.src_height, src_img->desc.height) : src_img->desc.height;
         const uint32_t dst_w = p.dst_width ? std::min(p.dst_width, dst_img->desc.width) : dst_img->desc.width;
@@ -394,6 +417,22 @@ namespace ame::xbox::d3d12
                                  (src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0 &&
                                  (dst_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
         const bool src_linear = (src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        auto trace = [&](const char* how) {
+            if (rgb9e5Trace() && (src_img->rgb9e5_as_b10g11r11 || dst_img->rgb9e5_as_b10g11r11 ||
+                                  src_view_fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
+                                  dst_view_fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32))
+            {
+                static std::atomic<int> n{0};
+                if (n.fetch_add(1) < 16)
+                {
+                    AME_LOG_INFO("d3d12_xs", "rgb9e5: texture blit 0x%llX (view %d%s) -> 0x%llX (view %d%s) by %s",
+                                 static_cast<unsigned long long>(p.src_va), static_cast<int>(src_view_fmt),
+                                 src_img->rgb9e5_as_b10g11r11 ? " substitute" : "",
+                                 static_cast<unsigned long long>(p.dst_va), static_cast<int>(dst_view_fmt),
+                                 dst_img->rgb9e5_as_b10g11r11 ? " substitute" : "", how);
+                }
+            }
+        };
 
         if (can_vk_blit)
         {
@@ -408,6 +447,7 @@ namespace ame::xbox::d3d12
             region.dstOffsets[1] = {static_cast<int32_t>(dst_w), static_cast<int32_t>(dst_h), 1};
             vkCmdBlitImage(cb, src_img->image, VK_IMAGE_LAYOUT_GENERAL, dst_img->image, VK_IMAGE_LAYOUT_GENERAL, 1,
                            &region, src_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+            trace("vkCmdBlitImage");
             dst_img->loaded = dst_img->gpu_written = true;
             result.dst_image = dst_img;
             return result;
@@ -424,6 +464,7 @@ namespace ame::xbox::d3d12
             dispatchComputeBlit(dev, cb, *src_img, src_view_fmt, *dst_img, dst_view_fmt, src_w, src_h, dst_w, dst_h,
                                 src_linear, completions))
         {
+            trace("compute");
             dst_img->loaded = dst_img->gpu_written = true;
             result.dst_image = dst_img;
             result.rebound_descriptors = true;
@@ -443,6 +484,20 @@ namespace ame::xbox::d3d12
             region.extent = {std::min(src_w, dst_w), std::min(src_h, dst_h), 1};
             vkCmdCopyImage(cb, src_img->image, VK_IMAGE_LAYOUT_GENERAL, dst_img->image, VK_IMAGE_LAYOUT_GENERAL, 1,
                            &region);
+            // Between a substitute and a native RGB9E5 image the copy must also change the encoding.
+            const VkGuestImage& native = src_img->rgb9e5_as_b10g11r11 ? *dst_img : *src_img;
+            if (src_img->rgb9e5_as_b10g11r11 != dst_img->rgb9e5_as_b10g11r11 &&
+                native.desc.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&
+                dev.images->convertRgb9e5(cb, *dst_img, region.dstSubresource, region.dstOffset, region.extent,
+                                          src_img->rgb9e5_as_b10g11r11, completions))
+            {
+                result.rebound_descriptors = true;
+                trace("vkCmdCopyImage, converted");
+            }
+            else
+            {
+                trace("vkCmdCopyImage (bits unchanged)");
+            }
             dst_img->loaded = dst_img->gpu_written = true;
             result.dst_image = dst_img;
             return result;

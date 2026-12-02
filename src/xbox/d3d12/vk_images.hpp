@@ -41,6 +41,7 @@ namespace ame::xbox::d3d12
         uint32_t tsharp_sw_mode{0};            // SW_MODE of the T# the image was first viewed through
         uint32_t resource_format{0};           // DXGI format and layout of the resource desc (logs)
         uint32_t resource_layout{0};
+        bool writable{false}; // the resource allows render target or unordered access
     };
 
     // Residency role for shadow images: targets stay at top VRAM priority; sampled textures start medium and are
@@ -53,6 +54,14 @@ namespace ame::xbox::d3d12
     };
 
     struct VkImageSlab;
+
+    // Why an image is uploaded again (bits): platform::write_cause in the low byte, and these.
+    namespace reload_cause
+    {
+        constexpr uint16_t mapping = 1u << 8;     // xmem remapped pages under it
+        constexpr uint16_t fingerprint = 1u << 9; // its unwatched bytes hash differently
+        constexpr uint16_t watch_stale = 1u << 10;
+    } // namespace reload_cause
 
     struct VkGuestImage
     {
@@ -67,6 +76,9 @@ namespace ame::xbox::d3d12
         VkImageUsageFlags usage{0};
         bool cube_compatible{false};
         bool mutable_format{false};
+        // Written as RGB9E5 where the device cannot: its texels are B10G11R11 bits, and RGB9E5 views of it are
+        // B10G11R11 views (VkImageCache::substituteRgb9e5Locked).
+        bool rgb9e5_as_b10g11r11{false};
         ImageRole role{ImageRole::sampled};
         float memory_priority{memory_priority::kSampled};
         bool device_local{false};
@@ -91,6 +103,8 @@ namespace ame::xbox::d3d12
         uint64_t fingerprint{0};
         uint64_t checked_frame{0};
         uint64_t checked_submission{0};
+        uint16_t reload_causes{0}; // reload_cause bits of the pending upload again
+        bool uploaded{false};      // guest memory was copied in at least once
 
         struct ViewKey
         {
@@ -102,6 +116,29 @@ namespace ame::xbox::d3d12
             bool operator<(const ViewKey& o) const noexcept;
         };
         std::map<ViewKey, VkImageView> views{};
+    };
+
+    // AME_RGB9E5_TRACE=1: log how RGB9E5 images and their B10G11R11 substitutes are created, viewed, uploaded,
+    // copied, cleared and read back.
+    bool rgb9e5Trace() noexcept;
+
+    // VkImageCache's lock, which every queue's translation takes; AME_GPU_PROFILE reports the time spent waiting.
+    class ImageCacheMutex
+    {
+      public:
+        void lock()
+        {
+            if (!mutex_.try_lock())
+            {
+                lockContended();
+            }
+        }
+        bool try_lock() { return mutex_.try_lock(); }
+        void unlock() { mutex_.unlock(); }
+
+      private:
+        void lockContended();
+        std::mutex mutex_{};
     };
 
     class VkImageCache
@@ -122,6 +159,13 @@ namespace ame::xbox::d3d12
         VkImageView view(VkGuestImage& img, VkImageViewType type, VkFormat format, VkImageAspectFlags aspects,
                          VkComponentMapping components, uint32_t mip, uint32_t mips, uint32_t layer, uint32_t layers,
                          VkImageUsageFlags required_usage = 0);
+        // The format view() uses for a view of `img` requested as `format` (RGB9E5 on a substitute is B10G11R11).
+        static VkFormat viewFormat(const VkGuestImage& img, VkFormat format) noexcept
+        {
+            return img.rgb9e5_as_b10g11r11 && format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
+                       ? VK_FORMAT_B10G11R11_UFLOAT_PACK32
+                       : format;
+        }
 
         // Records what `img` needs before use in `cb`: the one-time transition to GENERAL and, when `load` is set
         // and the GPU has not produced the contents, the upload of its guest memory. LINEAR levels are copied as
@@ -146,17 +190,26 @@ namespace ame::xbox::d3d12
                           std::vector<std::function<void()>>* after_submission = nullptr,
                           const PrepareSplit* split = nullptr);
         bool needsPrepare(VkGuestImage& img, bool load) noexcept;
+        // For RGB9E5 substitutes: converts a region of `img` in place between B10G11R11 and RGB9E5 bits (to_rgb9e5
+        // picks the direction), or with `dst` writes the region as RGB9E5 rows `dst_row_bytes` apart at that device
+        // address and leaves `img` as it is. Binds a compute shader and push constants; false when it cannot.
+        bool convertRgb9e5(VkCommandBuffer cb, VkGuestImage& img, const VkImageSubresourceLayers& sub,
+                           VkOffset3D offset, VkExtent3D extent, bool to_rgb9e5,
+                           std::vector<std::function<void()>>& after_submission, VkDeviceAddress dst = 0,
+                           uint32_t dst_row_bytes = 0);
         // PresentX: fingerprinted images are compared with guest memory again on their next use, and cold shadow
         // images / idle device-local staging buffers are demoted or trimmed under VRAM pressure.
         void nextFrame();
         uint64_t currentFrame() const noexcept { return frame_.load(std::memory_order_relaxed); }
         // ExecuteCommandLists: watched images are checked again on their next use.
         void nextSubmission() noexcept { submission_.fetch_add(1, std::memory_order_relaxed); }
-        // Coalesced guest-write harvest (caller holds mutex()): sweeps all uffd_wp ranges in contiguous spans,
-        // marks affected images needing re-upload, and appends them to `dirty_out`. Returns false when the active
-        // write tracker does not support coalesced harvesting.
+        // Coalesced guest-write harvest (caller holds mutex()): sweeps all uffd_wp ranges in contiguous spans once
+        // per started submission, marks affected images needing re-upload, and appends those not handed out yet to
+        // `dirty_out`. Returns false when the active write tracker does not support coalesced harvesting.
         bool harvestGuestWrites(std::vector<VkGuestImage*>& dirty_out,
                                 platform::WriteTracker::HarvestStats* stats = nullptr);
+        // harvestGuestWrites() without handing out the dirty images (caller holds mutex()).
+        bool harvestLocked(platform::WriteTracker::HarvestStats* stats = nullptr);
         // Monotonic counter bumped whenever the image map inserts, replaces, or forgets entries.
         uint64_t generation() const noexcept { return generation_.load(std::memory_order_relaxed); }
         // Monotonic counter bumped only when an existing image is replaced or forgotten (never on brand-new inserts).
@@ -189,6 +242,7 @@ namespace ame::xbox::d3d12
             uint64_t reuploads{0};
             uint64_t hashed_bytes{0};
             uint64_t watch_checks{0};
+            uint64_t retired_overwritten{0}; // retireOverwrittenLocked
         };
         WriteStats takeWriteStats() noexcept;
         // Uploads done by the detile pass since startup (levels) and levels left as rows because their swizzle
@@ -209,7 +263,7 @@ namespace ame::xbox::d3d12
             return sampler(std::array<uint32_t, 8>{key[0], key[1], key[2], key[3], 0u, 0u, 0u, 0u}, info);
         }
 
-        std::mutex& mutex() noexcept { return mutex_; }
+        ImageCacheMutex& mutex() noexcept { return mutex_; }
         // Frame dumps read images without the lock; while pinned, retired images are not destroyed.
         void pin() noexcept { pins_.fetch_add(1, std::memory_order_acq_rel); }
         void unpin() noexcept { pins_.fetch_sub(1, std::memory_order_acq_rel); }
@@ -246,6 +300,7 @@ namespace ame::xbox::d3d12
             bool partial{false};
             std::vector<platform::WriteRange> watch_ranges{};
             std::vector<platform::WriteRange> partial_ranges{};
+            bool rearm{false}; // an existing watch to re-arm (WriteTracker::rearmBatch), not a new one
         };
 
         struct ExtImageFmtKey
@@ -283,6 +338,8 @@ namespace ame::xbox::d3d12
         void slabFreeLocked(VkImageSlab* slab, VkDeviceSize offset, VkDeviceSize size) noexcept;
         const std::vector<VkDrmFormatModifierPropertiesEXT>& drmModPropsLocked(VkFormat format);
         const VkFormatProperties& formatPropsLocked(VkFormat format);
+        // Whether images the title writes as RGB9E5 are created as B10G11R11 (the device cannot write RGB9E5).
+        bool substituteRgb9e5Locked();
         void destroy(VkGuestImage& img) noexcept;
         void unwatchLocked(VkGuestImage& img) noexcept;
         void detachImageLocked(VkGuestImage& img) noexcept;
@@ -291,9 +348,21 @@ namespace ame::xbox::d3d12
         void retireImagePtrLocked(VkGuestImage* target, std::vector<std::unique_ptr<VkGuestImage>>& retired_imgs,
                                   std::vector<std::pair<uint64_t, uint64_t>>& retired_vas);
         void reapLocked();
+        // Sampled images overlapping a new image at [va, va + span) whose guest memory was rewritten since their
+        // upload: a streamer reusing the memory for another texture leaves no other trace of the old one. They are
+        // retired at the next frame (retireOverwrittenLocked), not while a caller may still hold them.
+        void noteOverwrittenLocked(uint64_t va, uint64_t span);
+        bool isStaleLocked(const VkGuestImage& img) const;
+        void retireOverwrittenLocked();
         void trimDeviceLocalStaging();
         // Marks a loaded, CPU-written image for upload when its guest memory changed since (once per frame).
         void checkGuestWrites(VkGuestImage& img, bool apply_changes = true) noexcept;
+        void markReloadLocked(VkGuestImage& img, uint16_t causes) noexcept;
+        // Counts an upload of `img` by cause; with AME_UPLOAD_HASH=1 also whether the bytes changed since the last
+        // upload at that address. `bytes` 0: a partial upload, not hashed.
+        void noteUploadLocked(VkGuestImage& img, uint64_t bytes);
+        // Every 10 s (nextFrame): the uploads by cause and the write tracker's size.
+        void logUploadCausesLocked();
         // Watches the pages of an uploaded range, or fingerprints it when they cannot be watched (`watchable` false:
         // the GPU's own use of the import would read as writes). When `pending_watches` is non-null, defers new
         // tracker.watch() registrations into `pending_watches` for batched flushing via WriteTracker::watchBatch().
@@ -304,6 +373,10 @@ namespace ame::xbox::d3d12
                                      bool watchable, std::vector<PendingWatch>* pending_watches = nullptr);
         void applyMappingChangesLocked();
         bool detileReady();
+        bool rgb9e5ConvertReady();
+        // prepareBatch() without the RGB9E5 conversion of uploaded substitutes; `cb` follows submission splits.
+        void uploadBatch(VkCommandBuffer& cb, std::span<const std::pair<VkGuestImage*, bool>> items,
+                         std::vector<std::function<void()>>* after_submission, const PrepareSplit* split);
         std::optional<StagingBuffer> acquireStaging(VkDeviceSize size);
         void releaseStaging(const StagingBuffer& s);
         void destroyStaging(const StagingBuffer& s) noexcept;
@@ -316,7 +389,7 @@ namespace ame::xbox::d3d12
         VkBackend& vk_;
         float max_sampler_anisotropy_{16.0f};
         float max_sampler_lod_bias_{15.0f};
-        std::mutex mutex_{};
+        ImageCacheMutex mutex_{};
         std::multimap<uint64_t, std::unique_ptr<VkGuestImage>> images_{}; // by VA
         struct Retired
         {
@@ -336,6 +409,8 @@ namespace ame::xbox::d3d12
         std::unordered_map<OptImageFmtKey, std::optional<VkImageFormatProperties>, OptImageFmtKeyHash>
             opt_img_fmt_cache_{};
         std::unordered_map<VkFormat, VkFormatProperties> format_props_cache_{};
+        // VAs whose RGB9E5 bits the title also accesses in another format: never substituted.
+        std::unordered_set<uint64_t> rgb9e5_native_vas_{};
         std::map<std::array<uint32_t, 8>, VkSampler> samplers_{};
 
         // The detile pass: one compute shader object, its push-constant layout, and a pool of device-local staging
@@ -343,6 +418,10 @@ namespace ame::xbox::d3d12
         bool detile_tried_{false};
         VkShaderEXT detile_shader_{VK_NULL_HANDLE};
         VkPipelineLayout detile_layout_{VK_NULL_HANDLE};
+        bool rgb9e5_tried_{false};
+        VkShaderEXT rgb9e5_shader_{VK_NULL_HANDLE};
+        VkPipelineLayout rgb9e5_layout_{VK_NULL_HANDLE};
+        std::vector<VkGuestImage*> rgb9e5_uploaded_{}; // substitutes uploaded by the current prepareBatch()
         std::mutex staging_mutex_{};
         std::vector<StagingBuffer> staging_free_{};
         VkDeviceSize staging_free_bytes_{0};
@@ -365,6 +444,7 @@ namespace ame::xbox::d3d12
         std::atomic<uint64_t> reuploads_{0};
         std::atomic<uint64_t> hashed_bytes_{0};
         std::atomic<uint64_t> watch_checks_{0};
+        std::atomic<uint64_t> retired_overwritten_{0};
         std::atomic<uint64_t> generation_{1};
         std::atomic<uint64_t> replace_generation_{1};
         AliasSource alias_source_{};
@@ -386,6 +466,47 @@ namespace ame::xbox::d3d12
         std::atomic<bool> mapping_changes_pending_{false};
         std::unordered_map<platform::WriteTracker::WatchId, VkGuestImage*> by_watch_{};
         std::unordered_set<VkGuestImage*> dirty_images_{};
+        std::unordered_set<VkGuestImage*> overwritten_images_{};
+        std::vector<std::unique_ptr<VkGuestImage>> overwritten_retired_{}; // out of the map, not yet marked
+        std::atomic<bool> overwritten_pending_{false};
+        uint64_t overwritten_log_count_{0};
+        std::chrono::steady_clock::time_point overwritten_log_time_{std::chrono::steady_clock::now()};
         uint64_t harvested_submission_{0};
+
+        enum UploadKind : uint8_t
+        {
+            upload_new,
+            upload_mapping,
+            upload_lost,
+            upload_producer,
+            upload_reported,
+            upload_scan,
+            upload_rearm,
+            upload_own,
+            upload_epoch,
+            upload_fingerprint,
+            upload_stale,
+            upload_other,
+            upload_kinds,
+        };
+        struct UploadCount
+        {
+            uint64_t images{0};
+            uint64_t alias_only{0}; // only the aliases of its watch were written
+            uint64_t unchanged{0};  // AME_UPLOAD_HASH: the same bytes as the last upload at its address
+            uint64_t bytes{0};
+        };
+        std::array<UploadCount, upload_kinds> upload_counts_{};
+        bool upload_hash_{false};
+        struct UploadedBytes
+        {
+            uint64_t size{0};
+            uint64_t hash{0};
+        };
+        std::unordered_map<uint64_t, UploadedBytes> upload_hashes_{}; // AME_UPLOAD_HASH: last upload per address
+        double track_ms_{0.0};
+        double rearm_ms_{0.0};
+        double arm_ms_{0.0};
+        std::chrono::steady_clock::time_point upload_log_time_{std::chrono::steady_clock::now()};
     };
 } // namespace ame::xbox::d3d12

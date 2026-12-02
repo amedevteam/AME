@@ -795,6 +795,7 @@ namespace ame::xbox
                 {kPackageProvider, kPackageIid2026, &packageObject},
                 {kGameSaveProvider, kGameSaveProvider, &xgamesaveRuntimeObject},
                 {kGameSaveProvider, kGameSaveIid2026, &xgamesaveRuntimeObject},
+                {kPlsProvider, kPlsIid, &xplsRuntimeObject},
                 {kDisplayHdrProvider, kDisplayHdrIid, &xdisplayHdrRuntimeObject},
                 {kDisplayTimeoutProvider, kDisplayTimeoutProvider, &xdisplayTimeoutRuntimeObject},
             };

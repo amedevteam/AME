@@ -1,6 +1,7 @@
 #include "apps/dev/shader_archive.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <zlib.h>
@@ -178,6 +179,42 @@ namespace ame::dev
                 }
             }
             ++i;
+        }
+        return out;
+    }
+
+    std::string hexOffset(size_t off)
+    {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "0x%zX", off);
+        return buf;
+    }
+
+    std::string jsonEscape(std::string_view s)
+    {
+        std::string out;
+        out.reserve(s.size() + 2);
+        for (const char c : s)
+        {
+            switch (c)
+            {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20u)
+                {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                }
+                else
+                {
+                    out += c;
+                }
+            }
         }
         return out;
     }

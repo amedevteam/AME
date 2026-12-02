@@ -36,7 +36,7 @@ namespace
                      "\n"
                      "Options:\n"
                      "  --sysroot <dir>   Path to Windows/GameOS system DLL root\n"
-                     "  --save-dir <dir>  Host directory backing XGameSave (default: ./ame-saves)\n"
+                     "  --save-dir <dir>  Host directory backing XGameSave and persistent local storage (default: ./ame-saves)\n"
                      "  --dry-run         Map executable + dependencies and report bindings without executing\n"
                      "  --no-window       Run headless: no window, no keyboard/mouse/gamepad input, no audio\n"
                      "  --no-audio        Discard the title's audio output\n"
@@ -128,10 +128,72 @@ namespace
         return {};
     }
 
+    // AME_PEEK=[+]<hex va>[:bytes],...: title globals sampled once a second and logged when they change. A leading
+    // '+' makes the address relative to the title image base (an IDA address minus 0x140000000).
+    void startGuestPeeks(uint64_t title_base)
+    {
+        const char* v = std::getenv("AME_PEEK");
+        std::vector<std::pair<uint64_t, uint32_t>> peeks;
+        for (const char* p = v; p && *p;)
+        {
+            const bool relative = *p == '+';
+            char* end = nullptr;
+            uint64_t va = std::strtoull(p + (relative ? 1 : 0), &end, 16);
+            va += relative ? title_base : 0;
+            uint32_t bytes = 4;
+            if (end && *end == ':')
+            {
+                bytes = static_cast<uint32_t>(std::strtoul(end + 1, &end, 10));
+            }
+            peeks.emplace_back(va, std::clamp<uint32_t>(bytes, 1, 64));
+            p = (end && *end == ',') ? end + 1 : nullptr;
+        }
+        if (peeks.empty())
+        {
+            return;
+        }
+        std::thread([peeks] {
+            std::vector<std::string> last(peeks.size());
+            const auto start = std::chrono::steady_clock::now();
+            for (;;)
+            {
+                for (size_t i = 0; i < peeks.size(); ++i)
+                {
+                    const auto [va, bytes] = peeks[i];
+                    uint8_t data[64];
+                    std::string hex;
+                    if (ame::platform::vmRead(va, data, bytes))
+                    {
+                        char part[4];
+                        for (uint32_t b = 0; b < bytes; ++b)
+                        {
+                            std::snprintf(part, sizeof(part), "%02x", data[b]);
+                            hex += part;
+                        }
+                    }
+                    else
+                    {
+                        hex = "(unreadable)";
+                    }
+                    if (hex != last[i])
+                    {
+                        const auto t = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now() - start);
+                        AME_LOG_INFO("peek", "t=%llds 0x%016" PRIX64 ": %s", static_cast<long long>(t.count()), va,
+                                     hex.c_str());
+                        last[i] = std::move(hex);
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+        }).detach();
+    }
+
     struct GameConfig
     {
         uint32_t title_id{0};
         std::string display_name{};
+        uint32_t pls_size_mb{0}; // <PersistentLocalStorage><SizeMB>; 0 when the title asks for none
     };
 
     // Lightweight scan of MicrosoftGame.Config for <TitleId>, <Executable OverrideDisplayName="..."> matching
@@ -161,6 +223,19 @@ namespace
             {
                 const std::string value(sv.substr(begin + kTitleOpen.size(), end - begin - kTitleOpen.size()));
                 cfg.title_id = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 16));
+            }
+        }
+
+        constexpr std::string_view kPlsOpen = "<PersistentLocalStorage>";
+        constexpr std::string_view kSizeOpen = "<SizeMB>";
+        if (const size_t pls = sv.find(kPlsOpen); pls != std::string_view::npos)
+        {
+            const size_t pls_end = sv.find("</PersistentLocalStorage>", pls);
+            const size_t begin = sv.find(kSizeOpen, pls);
+            if (begin != std::string_view::npos && begin < pls_end)
+            {
+                const std::string value(sv.substr(begin + kSizeOpen.size(), 16));
+                cfg.pls_size_mb = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
             }
         }
 
@@ -493,6 +568,25 @@ static int runTitle(const LaunchOptions& options, ame::nt::WindowsRuntime& rt, a
     hle_env.filesystem = &rt.filesystem();
     hle_env.memory = &rt.memory();
     hle_env.save_root = std::filesystem::absolute(save_dir, ec);
+    if (game_cfg.pls_size_mb != 0 && !hle_env.save_root.empty())
+    {
+        // Each title gets its own PLS volume, as on the console.
+        char title_dir[16];
+        std::snprintf(title_dir, sizeof(title_dir), "%08X", game_cfg.title_id);
+        const std::filesystem::path pls_dir = hle_env.save_root / "PersistentLocalStorage" / title_dir;
+        std::filesystem::create_directories(pls_dir, ec);
+        if (ec)
+        {
+            std::fprintf(stderr, "warning: cannot create persistent local storage %s: %s\n", pls_dir.string().c_str(),
+                         ec.message().c_str());
+        }
+        else
+        {
+            rt.filesystem().mountDrive('S', pls_dir);
+            hle_env.pls_path = "S:\\";
+            hle_env.pls_size_bytes = static_cast<uint64_t>(game_cfg.pls_size_mb) << 20;
+        }
+    }
     hle_env.title_id = game_cfg.title_id;
     hle_env.console = console;
     hle_env.title_image_base = mod->base_va;
@@ -514,6 +608,11 @@ static int runTitle(const LaunchOptions& options, ame::nt::WindowsRuntime& rt, a
 
     std::printf("Mapped %s at 0x%016" PRIX64 " (size=0x%" PRIX64 ", entry=0x%016" PRIX64 ", modules=%zu)\n",
                 mod->name.c_str(), mod->base_va, mod->size, mod->entry_point_va, rt.loader().loadedModules().size());
+
+    if (!dry_run)
+    {
+        startGuestPeeks(mod->base_va);
+    }
 
     if (dry_run)
     {

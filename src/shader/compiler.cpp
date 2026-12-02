@@ -5,6 +5,7 @@
 #include "shader/resource_tracker.hpp"
 #include "shader/spirv_emit.hpp"
 #include "shader/spirv_optimize.hpp"
+#include "shader/tir.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -14,7 +15,12 @@ namespace ame::shader
     std::span<const std::string_view> translatorEnvironmentVariables() noexcept
     {
         static constexpr std::string_view kNames[] = {"AME_SHADER_CFG", "AME_SHADER_SSA", "AME_SPIRV_OPT",
-                                                      "AME_SHADER_PER_THREAD"};
+                                                      "AME_SHADER_PER_THREAD", "AME_SHADER_LOOP_BUDGET",
+                                                      "AME_SHADER_INLINE", "AME_SHADER_SIMT", "AME_SHADER_IR",
+                                                      "AME_SHADER_IR_QUAD", "AME_SHADER_IR_CS",
+                                                      // Output-neutral, but it prints only while translating, so
+                                                      // setting it must miss the cache.
+                                                      "AME_SHADER_EXPLAIN_BLOCKERS"};
         return kNames;
     }
 
@@ -76,6 +82,7 @@ namespace ame::shader
         out.half_wave = info.half_wave;
         out.thread_blockers = info.thread_blockers;
         out.per_thread = info.per_thread;
+        out.simt = info.simt;
         if (const auto* table = resources.addressTable())
         {
             out.address_table_binding = table->binding;
@@ -139,14 +146,30 @@ namespace ame::shader
             }
 
             EmitInfo info{};
-            auto spirv_words = emitSpirv(*lifted, opts, error, &resources, &info);
+            std::optional<std::vector<uint32_t>> spirv_words;
+            CompiledSpirv out{};
+            if (features.compute_ir == kShaderIrOn ||
+                (features.compute_ir == kShaderIrEnvironment && tir::computeByEnvironment()))
+            {
+                tir::Decline decline{};
+                spirv_words = tir::compileCompute(*lifted, opts, resources, &info, &decline);
+                out.tir = spirv_words.has_value();
+                if (!out.tir)
+                {
+                    out.tir_decline = decline.reason;
+                    const auto it = std::find_if(decoded->begin(), decoded->end(), [&](const gfx10::Instruction& i) {
+                        return i.offset_bytes == decline.source_offset;
+                    });
+                    if (it != decoded->end()) out.tir_decline += std::string(": ") + std::string(it->name);
+                }
+            }
+            if (!spirv_words) spirv_words = emitSpirv(*lifted, opts, error, &resources, &info);
             if (!spirv_words.has_value())
             {
                 return std::nullopt;
             }
             optimizeForDriver(*spirv_words);
 
-            CompiledSpirv out{};
             out.words = std::move(*spirv_words);
             out.disassembly = gfx10::disassembleProgram(*decoded);
             out.dispatch_blocks = info.dispatch_blocks;
@@ -158,6 +181,7 @@ namespace ame::shader
             out.half_wave = info.half_wave;
             out.thread_blockers = info.thread_blockers;
             out.per_thread = info.per_thread;
+            out.simt = info.simt;
             if (const auto* table = resources.addressTable())
             {
                 out.address_table_binding = table->binding;

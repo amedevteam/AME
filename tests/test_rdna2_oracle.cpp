@@ -112,6 +112,85 @@ namespace
                     const std::vector<uint32_t>& expected,
                     std::string_view preferred_vk_device);
 
+    // The case as one thread: the Radeon runs it as a wave with a single lane launched, which is what per-thread
+    // compute with per_thread_wave_ops emulates for every thread. There is no CPU reference for this form, so
+    // only the Radeon and the translation are compared.
+    bool verifyLaneAlone(const DispatchSpec& spec, std::string_view preferred_vk_device)
+    {
+        DispatchSpec one = spec;
+        one.name += "@lane1";
+        if (const char* filter = std::getenv("AME_ORACLE_CASES");
+            filter != nullptr && one.name.find(filter) == std::string::npos)
+        {
+            return true;
+        }
+        // Opt-in (AME_ORACLE_LANE1=1): a case that hangs the Radeon in this form ends in a GPU reset, which every
+        // other context on the device loses. The cases known to hang (they wait on lanes that were not launched)
+        // are never run this way.
+        static constexpr std::string_view kHangs[] = {"dpp16_dpp8_exec",          "lane_permute_wave32",
+                                                      "wave64_lane_and_mask_ops", "wave64_half_mask_prefix_sum",
+                                                      "wave64_cross_lane_sweep",  "ssa_loop_partial_exec_wave64"};
+        const char* enabled = std::getenv("AME_ORACLE_LANE1");
+        if (enabled == nullptr || enabled[0] != '1' ||
+            std::find(std::begin(kHangs), std::end(kHangs), spec.name) != std::end(kHangs))
+        {
+            return true;
+        }
+        if (spec.lds_bytes != 0u || spec.compile_opts.lds_bytes != 0u || spec.name.find("ds_") != std::string::npos)
+        {
+            return true; // LDS the other lanes would have written is uninitialized memory on the Radeon
+        }
+        one.compile_opts.workgroup_size = {1u, 1u, 1u};
+        one.grid_size = {1u, 1u, 1u};
+        one.compile_opts.features.per_thread_wave_ops = true;
+        const auto res = validateComputeShader(one, preferred_vk_device);
+        if (!res.hw_ok)
+        {
+            // Cases that wait for or loop over lanes that were not launched.
+            std::cout << "[SKIP] " << one.name << ": " << res.error << "\n";
+            return true;
+        }
+        if (!res.vk_ok)
+        {
+            std::cerr << "[FAIL] " << one.name << ": " << res.error << "\n";
+            return false;
+        }
+        if (res.wave_layout != "per-thread")
+        {
+            return true; // lane shuffles: the wave emulation is checked on full waves
+        }
+        size_t ignored = 0;
+        if (!res.exact_match)
+        {
+            // What a case reads from lanes that were not launched is whatever their registers held: only dwords
+            // the Radeon reproduces are compared.
+            const auto again = validateComputeShader(one, preferred_vk_device);
+            if (!again.hw_ok || again.hw_output.size() != res.hw_output.size() || res.vk_output.size() != res.hw_output.size())
+            {
+                std::cerr << "[FAIL] " << one.name << ": " << again.error << "\n";
+                return false;
+            }
+            for (size_t i = 0; i < res.hw_output.size(); ++i)
+            {
+                if (res.hw_output[i] != again.hw_output[i])
+                {
+                    ++ignored;
+                }
+                else if (res.hw_output[i] != res.vk_output[i])
+                {
+                    std::cerr << "[FAIL] " << one.name << " (HW vs VK, " << res.wave_layout << "): dword " << i << std::hex
+                              << " hw=0x" << res.hw_output[i] << " vk=0x" << res.vk_output[i] << std::dec << "\n";
+                    return false;
+                }
+            }
+        }
+        std::cout << "[PASS] " << one.name << " (Radeon HW == Vulkan SPIR-V"
+                  << (res.wave_layout.empty() ? "" : ", " + res.wave_layout);
+        if (ignored != 0) std::cout << ", " << ignored << " unreproducible dwords ignored";
+        std::cout << ")\n";
+        return true;
+    }
+
     bool verifyCase(const DispatchSpec& spec,
                      const std::vector<uint32_t>& expected,
                      std::string_view preferred_vk_device)
@@ -124,6 +203,7 @@ namespace
             dual.compile_opts.features.subgroup64 = false;
             ok &= verifyOne(dual, expected, preferred_vk_device);
         }
+        ok &= verifyLaneAlone(spec, preferred_vk_device);
         return ok;
     }
 

@@ -100,6 +100,7 @@ namespace ame::xbox::d3d12
             {
                 objectAddRef(pso->refCount());
                 self->stream->referenced_psos.push_back(pso);
+                prioritizePipelineCompiles(*self->dev, *pso);
             }
             recordLocked(self, {.op = Cmd::Kind::set_pipeline, .a = reinterpret_cast<uint64_t>(pso)});
         }

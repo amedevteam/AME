@@ -1,12 +1,17 @@
 // platform::WriteTracker on private memory, section views and their aliases: untouched pages stay clean, written
 // ones are reported once, overlapping watches all see a write, remapped ranges read as written, soft-dirty epochs,
-// and watch() refusing when tracking is off. The mode comes from AME_WRITE_TRACKER (one ctest per mode).
+// and watch() refusing when tracking is off; IntervalSet against the sorted lists it replaced, the overlap index
+// against brute force, and unlocked scans racing consumers. The mode comes from AME_WRITE_TRACKER (one ctest per mode).
 
 #include "platform/host_vm.hpp"
 #include "platform/host_write_tracker.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <random>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -273,6 +278,19 @@ namespace
         CHECK(tracker().takePending(w1));
         CHECK(!tracker().takePending(w1));
         CHECK(!tracker().takePending(w2));
+
+        // Reported writes are byte exact: a write to another part of a watched page does not mark a watch that
+        // covers only part of it.
+        const WriteRange half{addr(p + 12 * kPage), kPage / 2};
+        const WriteTracker::WatchId wh = tracker().watch(std::span(&half, 1));
+        CHECK(wh != 0);
+        const WriteRange other_half{addr(p + 12 * kPage) + kPage / 2, kPage / 4};
+        tracker().markWritten(std::span(&other_half, 1));
+        CHECK(!tracker().takePending(wh));
+        const WriteRange inside{addr(p + 12 * kPage) + 16, 16};
+        tracker().markWritten(std::span(&inside, 1));
+        CHECK(tracker().takePending(wh));
+        tracker().unwatch(wh);
 
         if (tracker().mode() == WriteTracking::uffd_wp)
         {
@@ -653,7 +671,7 @@ namespace
 #endif
     }
 
-    // Spatial 1 MiB bucket index + >16 MiB large-range list accuracy in markWritten() / unwatch().
+    // Spatial index accuracy in markWritten() / unwatch() for a range over 16 MiB and ranges straddling buckets.
     void testMarkWrittenSpatialBucketsAndLargeRanges()
     {
         constexpr size_t kMiB = 1ull << 20;
@@ -672,7 +690,7 @@ namespace
         CHECK(w_tmp != 0);
         tracker().unwatch(w_tmp);
 
-        const WriteRange r_large{addr(p), 20 * kMiB};                          // > 16 MiB -> large_entries_
+        const WriteRange r_large{addr(p), 20 * kMiB};                          // > 16 MiB
         const WriteRange r_small_lo{addr(p + 20 * kMiB + 4096), kPage};        // single bucket
         const WriteRange r_small_cross{addr(p + 22 * kMiB - 65536), 131072};   // straddles 1 MiB bucket boundary
         const WriteRange r_small_hi{addr(p + 23 * kMiB + 512 * 1024), kPage};  // distinct upper bucket
@@ -734,7 +752,7 @@ namespace
         tracker().markWritten(std::span(&mark, 1));
         checkPending(true, true, true, true);
 
-        // Unwatch w_large and w_small_cross and verify they are cleanly removed from both index structures.
+        // Unwatch w_large and w_small_cross and verify they are cleanly removed from the index.
         tracker().unwatch(w_large);
         tracker().unwatch(w_small_cross);
         tracker().markWritten(std::span(&mark, 1));
@@ -997,6 +1015,443 @@ namespace
         ::munmap(p, kTotal);
 #endif
     }
+
+    // Pages the producer wrote whole are watched without page protection: only its reports count there. A watch
+    // reaching past them, or made after they were dropped, is protected as usual.
+    void testProducerWrites()
+    {
+        auto* p = static_cast<uint8_t*>(vmReserve(nullptr, kSize));
+        CHECK(p && vmCommit(p, kSize, VmProt::read | VmProt::write));
+        if (!p)
+        {
+            return;
+        }
+        std::memset(p, 1, kSize);
+        settle();
+        // Pages 1-8 whole; pages 0 and 9 only in part.
+        const WriteRange loaded{addr(p) + kPage - 16, 8 * kPage + 32};
+        tracker().noteProducerWrites(std::span(&loaded, 1));
+
+        const WriteRange inside{addr(p) + 2 * kPage, 4 * kPage};
+        const WriteRange edge{addr(p) + 8 * kPage, 2 * kPage};
+        const WriteTracker::WatchId wi = tracker().watch(std::span(&inside, 1));
+        const WriteTracker::WatchId we = tracker().watch(std::span(&edge, 1));
+        std::vector<std::vector<WriteRange>> batch{{inside}, {edge}};
+        std::vector<WriteTracker::WatchId> ids(2, 0);
+        tracker().watchBatch(batch, ids);
+        CHECK(wi != 0 && we != 0 && ids[0] != 0 && ids[1] != 0);
+        CHECK(!written(wi) && !written(we) && !written(ids[0]) && !written(ids[1]));
+
+        p[3 * kPage] = 2; // the assumption: the title does not store to loaded data
+        CHECK(!written(wi));
+        CHECK(!written(ids[0]));
+        p[9 * kPage + 8] = 2; // page 9 was only partly loaded, so it stays protected
+        CHECK(written(we));
+        CHECK(written(ids[1]));
+
+        const WriteRange reload{addr(p) + 4 * kPage, kPage};
+        tracker().noteProducerWrites(std::span(&reload, 1));
+        CHECK(written(wi));
+        CHECK(written(ids[0]));
+        CHECK(!written(wi));
+
+        tracker().dropProducerRange(addr(p), 16 * kPage);
+        const WriteTracker::WatchId wd = tracker().watch(std::span(&inside, 1));
+        CHECK(wd != 0 && !written(wd));
+        p[5 * kPage] = 3;
+        CHECK(written(wd));
+
+        for (const WriteTracker::WatchId id : {wi, we, ids[0], ids[1], wd})
+        {
+            tracker().unwatch(id);
+        }
+        vmRelease(p, kSize);
+    }
+
+    // rearmBatch acknowledges writes made before it, like takeWritten, and later writes are reported again; a
+    // write it finds still reaches an overlapping watch outside the batch.
+    void testRearmBatch()
+    {
+        auto* p = static_cast<uint8_t*>(vmReserve(nullptr, kSize));
+        CHECK(p && vmCommit(p, kSize, VmProt::read | VmProt::write));
+        if (!p)
+        {
+            return;
+        }
+        std::memset(p, 1, kSize);
+        settle();
+        const WriteRange a{addr(p), 4 * kPage};
+        const WriteRange b{addr(p) + 4 * kPage, 4 * kPage};
+        const WriteRange c{addr(p) + 2 * kPage, 4 * kPage};
+        const WriteTracker::WatchId wa = tracker().watch(std::span(&a, 1));
+        const WriteTracker::WatchId wb = tracker().watch(std::span(&b, 1));
+        const WriteTracker::WatchId wc = tracker().watch(std::span(&c, 1));
+        CHECK(wa != 0 && wb != 0 && wc != 0);
+        p[kPage] = 2;
+        p[3 * kPage] = 2;
+        p[5 * kPage] = 2;
+        const WriteTracker::WatchId batch[] = {wa, wb};
+        tracker().rearmBatch(batch);
+        CHECK(written(wc)); // pages 3 and 5 are in c too
+        if (softDirty())
+        {
+            // Bits only clear at an epoch end, so this epoch's writes come back once after it.
+            settle();
+            (void)tracker().takeWritten(wa);
+            (void)tracker().takeWritten(wb);
+        }
+        CHECK(!written(wa));
+        CHECK(!written(wb));
+        p[6 * kPage] = 3;
+        CHECK(written(wb));
+        CHECK(!written(wa));
+        for (const WriteTracker::WatchId id : {wa, wb, wc})
+        {
+            tracker().unwatch(id);
+        }
+        vmRelease(p, kSize);
+    }
+
+    // The sorted-vector interval lists IntervalSet replaced, as the reference for its results.
+    namespace interval_ref
+    {
+        using List = std::vector<ame::Interval>;
+
+        bool insert(List& list, uint64_t start, uint64_t end)
+        {
+            if (end <= start)
+            {
+                return false;
+            }
+            auto it = std::lower_bound(list.begin(), list.end(), start,
+                                       [](const ame::Interval& iv, uint64_t val) { return iv.end < val; });
+            if (it != list.end() && it->start <= start && it->end >= end)
+            {
+                return false;
+            }
+            uint64_t new_start = start;
+            uint64_t new_end = end;
+            auto merge_end = it;
+            while (merge_end != list.end() && merge_end->start <= new_end)
+            {
+                new_start = std::min(new_start, merge_end->start);
+                new_end = std::max(new_end, merge_end->end);
+                ++merge_end;
+            }
+            if (it == merge_end)
+            {
+                list.insert(it, {new_start, new_end});
+            }
+            else
+            {
+                *it = {new_start, new_end};
+                list.erase(it + 1, merge_end);
+            }
+            return true;
+        }
+
+        bool subtract(List& list, uint64_t start, uint64_t end)
+        {
+            if (end <= start)
+            {
+                return false;
+            }
+            auto it = std::lower_bound(list.begin(), list.end(), start,
+                                       [](const ame::Interval& iv, uint64_t val) { return iv.end <= val; });
+            if (it == list.end() || it->start >= end)
+            {
+                return false;
+            }
+            if (it->start < start && it->end > end)
+            {
+                const uint64_t tail_end = it->end;
+                it->end = start;
+                list.insert(it + 1, {end, tail_end});
+                return true;
+            }
+            if (it->start < start)
+            {
+                it->end = start;
+                ++it;
+            }
+            auto erase_end = it;
+            while (erase_end != list.end() && erase_end->end <= end)
+            {
+                ++erase_end;
+            }
+            if (erase_end != list.end() && erase_end->start < end)
+            {
+                erase_end->start = end;
+            }
+            list.erase(it, erase_end);
+            return true;
+        }
+
+        bool contains(const List& list, uint64_t start, uint64_t end)
+        {
+            if (end <= start)
+            {
+                return false;
+            }
+            const auto it = std::lower_bound(list.begin(), list.end(), end,
+                                             [](const ame::Interval& iv, uint64_t val) { return iv.end < val; });
+            return it != list.end() && it->start <= start;
+        }
+
+        bool intersects(const List& list, uint64_t start, uint64_t end)
+        {
+            if (end <= start)
+            {
+                return false;
+            }
+            const auto it = std::lower_bound(list.begin(), list.end(), start,
+                                             [](const ame::Interval& iv, uint64_t val) { return iv.end <= val; });
+            return it != list.end() && it->start < end;
+        }
+
+        void intersect(const List& list, uint64_t start, uint64_t end, List& out)
+        {
+            if (end <= start)
+            {
+                return;
+            }
+            auto it = std::lower_bound(list.begin(), list.end(), start,
+                                       [](const ame::Interval& iv, uint64_t val) { return iv.end <= val; });
+            for (; it != list.end() && it->start < end; ++it)
+            {
+                const uint64_t lo = std::max(it->start, start);
+                const uint64_t hi = std::min(it->end, end);
+                if (hi > lo)
+                {
+                    out.push_back({lo, hi});
+                }
+            }
+        }
+
+        bool same(const List& a, const List& b)
+        {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const auto& x, const auto& y) {
+                       return x.start == y.start && x.end == y.end;
+                   });
+        }
+    } // namespace interval_ref
+
+    // IntervalSet gives the old lists' answers and contents for random inserts, subtractions and queries, with
+    // touching, nested and empty ranges and ranges at both ends of the address space.
+    void testIntervalSet()
+    {
+        std::mt19937_64 rng(1234);
+        auto coord = [&]() -> uint64_t {
+            const uint64_t v = rng() % 65;
+            return rng() % 16 == 0 ? UINT64_MAX - (64 - v) : v;
+        };
+        int mismatches = 0;
+        for (int round = 0; round < 20; ++round)
+        {
+            ame::IntervalSet set;
+            interval_ref::List ref;
+            for (int op = 0; op < 400; ++op)
+            {
+                uint64_t a = coord();
+                uint64_t b = coord();
+                if (a > b)
+                {
+                    std::swap(a, b);
+                }
+                if (rng() % 8 == 0)
+                {
+                    b = a; // empty
+                }
+                const uint64_t kind = rng() % 5;
+                int got = 0;
+                int want = 0;
+                if (kind < 2)
+                {
+                    got = set.insert(a, b);
+                    want = interval_ref::insert(ref, a, b);
+                }
+                else if (kind < 4)
+                {
+                    got = set.subtract(a, b);
+                    want = interval_ref::subtract(ref, a, b);
+                }
+                else
+                {
+                    interval_ref::List got_parts;
+                    interval_ref::List want_parts;
+                    set.intersect(a, b, got_parts);
+                    interval_ref::intersect(ref, a, b, want_parts);
+                    mismatches += !interval_ref::same(got_parts, want_parts);
+                    got = int(set.contains(a, b)) * 2 + int(set.intersects(a, b));
+                    want = int(interval_ref::contains(ref, a, b)) * 2 + int(interval_ref::intersects(ref, a, b));
+                }
+                interval_ref::List contents;
+                set.forEach([&](const ame::Interval& iv) { contents.push_back(iv); });
+                mismatches += got != want || !interval_ref::same(contents, ref) || set.size() != ref.size();
+            }
+        }
+        CHECK(mismatches == 0);
+    }
+
+    // watchesOverlapping() and markWritten() agree with a brute-force overlap test for ranges at and across the
+    // index's bucket edges (64 KiB, 1 MiB, 16 MiB), overlapping watches and multi-range watches, and report each
+    // watch once, before and after some watches leave.
+    void testIndexAgainstBruteForce()
+    {
+        constexpr uint64_t kMiB = 1ull << 20;
+        constexpr uint64_t kSpan = 96 * kMiB;
+        auto* raw = static_cast<uint8_t*>(vmReserve(nullptr, kSpan));
+        CHECK(raw && vmCommit(raw, kSpan, VmProt::read | VmProt::write));
+        if (!raw)
+        {
+            return;
+        }
+        settle();
+        const uint64_t base = (addr(raw) + 16 * kMiB - 1) & ~(16 * kMiB - 1);
+        const uint64_t limit = addr(raw) + kSpan;
+        struct Watch
+        {
+            std::vector<WriteRange> ranges;
+            WriteTracker::WatchId id{0};
+        };
+        std::vector<Watch> watches = {
+            {{{base, 64 * 1024}}},                                       // one 64 KiB bucket
+            {{{base + 128 * 1024 - kPage, 64 * 1024}}},                  // across a 64 KiB edge
+            {{{base + kMiB - 8 * kPage, 17 * kPage}}},                   // across a 1 MiB edge
+            {{{base + kPage, 16 * kMiB}}},                               // across a 16 MiB edge
+            {{{base + 120 * 1024, kMiB}}},                               // overlaps the first three
+            {{{base + 3 * kMiB, kPage}, {base + 5 * kMiB - kPage, 2 * kPage}, {base + 40 * kMiB, 20 * kMiB}}},
+            {{{base + 32 * kMiB - 64 * 1024, 128 * 1024}}},              // across a 16 MiB and a 1 MiB edge
+        };
+        std::mt19937_64 rng(99);
+        for (int i = 0; i < 40; ++i)
+        {
+            const uint64_t at = base + (rng() % ((limit - base - 2 * kMiB) / kPage)) * kPage;
+            watches.push_back({{{at, (1 + rng() % 300) * kPage}}});
+        }
+        for (Watch& w : watches)
+        {
+            w.id = tracker().watch(w.ranges);
+            CHECK(w.id != 0);
+        }
+
+        int mismatches = 0;
+        auto check = [&](const WriteRange& q) {
+            std::vector<WriteTracker::WatchId> want;
+            for (const Watch& w : watches)
+            {
+                for (const WriteRange& r : w.ranges)
+                {
+                    if (w.id != 0 && r.addr < q.addr + q.size && q.addr < r.addr + r.size)
+                    {
+                        want.push_back(w.id);
+                        break;
+                    }
+                }
+            }
+            std::vector<WriteTracker::WatchId> got;
+            tracker().watchesOverlapping(std::span(&q, 1), got);
+            std::sort(got.begin(), got.end());
+            std::sort(want.begin(), want.end());
+            mismatches += got != want;
+
+            tracker().markWritten(std::span(&q, 1));
+            for (const Watch& w : watches)
+            {
+                if (w.id != 0)
+                {
+                    const bool hit = std::binary_search(want.begin(), want.end(), w.id);
+                    mismatches += tracker().takePending(w.id) != hit;
+                }
+            }
+        };
+        auto sweep = [&] {
+            const uint64_t edges[] = {base, base + 64 * 1024, base + 128 * 1024, base + kMiB, base + 16 * kMiB,
+                                      base + 32 * kMiB, base + 48 * kMiB};
+            for (const uint64_t e : edges)
+            {
+                check({e - kPage, kPage});
+                check({e, kPage});
+                check({e - 1, 2});
+            }
+            for (int i = 0; i < 300; ++i)
+            {
+                const uint64_t at = base + rng() % (limit - base - 4 * kMiB);
+                check({at, 1 + rng() % (rng() % 4 == 0 ? 3 * kMiB : 64 * 1024)});
+            }
+            check({base, limit - base});
+        };
+        sweep();
+        for (size_t i = 0; i < watches.size(); i += 2)
+        {
+            tracker().unwatch(watches[i].id);
+            watches[i].id = 0;
+        }
+        sweep();
+        CHECK(mismatches == 0);
+        for (const Watch& w : watches)
+        {
+            tracker().unwatch(w.id);
+        }
+        vmRelease(raw, kSpan);
+    }
+
+    // harvest() and rearmBatch() scan with the tracker unlocked. A write made before takeWritten() or harvest()
+    // starts is still reported when another thread's scan of an overlapping watch re-armed the page first.
+    void testScansRacingConsumers()
+    {
+        if (tracker().mode() != WriteTracking::uffd_wp)
+        {
+            return;
+        }
+        auto* p = static_cast<uint8_t*>(vmReserve(nullptr, kSize));
+        CHECK(p && vmCommit(p, kSize, VmProt::read | VmProt::write));
+        if (!p)
+        {
+            return;
+        }
+        std::memset(p, 1, kSize);
+        const WriteRange whole{addr(p), 64 * kPage};
+        const WriteRange one{addr(p) + 8 * kPage, kPage};
+        const WriteTracker::WatchId w_whole = tracker().watch(std::span(&whole, 1));
+        const WriteTracker::WatchId w_one = tracker().watch(std::span(&one, 1));
+        CHECK(w_whole != 0 && w_one != 0);
+
+        std::atomic<bool> stop{false};
+        std::thread rearmer([&] {
+            while (!stop.load(std::memory_order_relaxed))
+            {
+                tracker().rearmBatch(std::span(&w_whole, 1));
+            }
+        });
+        std::thread harvester([&] {
+            std::vector<WriteTracker::WatchId> out;
+            while (!stop.load(std::memory_order_relaxed))
+            {
+                tracker().harvest(out);
+            }
+        });
+        int missed_take = 0;
+        int missed_harvest = 0;
+        std::vector<WriteTracker::WatchId> pending;
+        for (int i = 0; i < 2000; ++i)
+        {
+            p[8 * kPage + (i % 64)] = static_cast<uint8_t>(i);
+            missed_take += !tracker().takeWritten(w_one);
+            p[8 * kPage + (i % 64)] = static_cast<uint8_t>(i + 1);
+            tracker().harvest(pending);
+            missed_harvest += std::find(pending.begin(), pending.end(), w_one) == pending.end();
+            tracker().takePending(w_one);
+        }
+        stop = true;
+        rearmer.join();
+        harvester.join();
+        CHECK(missed_take == 0);
+        CHECK(missed_harvest == 0);
+        tracker().unwatch(w_whole);
+        tracker().unwatch(w_one);
+        vmRelease(p, kSize);
+    }
 } // namespace
 
 int main()
@@ -1013,9 +1468,11 @@ int main()
         std::vector<WriteTracker::WatchId> ids(1, 42);
         tracker().watchBatch(batch, ids);
         CHECK(ids[0] == 0);
+        testIntervalSet();
     }
     else
     {
+        testIntervalSet();
         testPrivate();
         testSectionViews();
         testOverlappingWatches();
@@ -1028,6 +1485,10 @@ int main()
         testMarkWrittenSpatialBucketsAndLargeRanges();
         testWatchBatch();
         testExcludeBridgedRange();
+        testProducerWrites();
+        testRearmBatch();
+        testIndexAgainstBruteForce();
+        testScansRacingConsumers();
         CHECK(tracker().watchCount() == 0);
     }
     if (g_failures != 0)

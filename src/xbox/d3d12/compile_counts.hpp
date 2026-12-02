@@ -2,6 +2,8 @@
 
 // PSO creation counters behind the compile overlay, without its Vulkan dependencies.
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 
 namespace ame::xbox::d3d12
@@ -31,6 +33,9 @@ namespace ame::xbox::d3d12
     void psoCompileBegin() noexcept;
     void psoCompileEnd(bool failed) noexcept;
     CompileCounts psoCompileCounts() noexcept;
+    // Logs a shader object's driver compile (admission wait included) that took 5 s or more, with the game
+    // program's code hash, so the modules behind a slow or memory-hungry startup can be named.
+    void logSlowCompile(uint64_t code_hash, size_t spirv_words, std::chrono::steady_clock::time_point started) noexcept;
 
     void noteUniqueTranslation() noexcept;
     void noteUniqueShaderObject() noexcept;

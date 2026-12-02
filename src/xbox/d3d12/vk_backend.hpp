@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <array>
 #include <deque>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -161,6 +163,30 @@ namespace ame::xbox::d3d12
         uint64_t offset{0};
     };
 
+    // Where a guest address lies, for imports made coarser than the requested range: a MEM_64K_PAGES reservation
+    // whose pages are physical pages mapped one by one (`physical`), or a run of committed pages of one allocation.
+    struct VkGuestRegion
+    {
+        uint64_t base{0};
+        uint64_t size{0};
+        bool physical{false};
+    };
+
+    // Process-wide guest import activity (VkBackend::importCounters), for the periodic log and tests.
+    struct VkImportCounters
+    {
+        uint64_t allocations{0};   // vkAllocateMemory of resolve-side imports (backing slabs included)
+        uint64_t frees{0};         // vkFreeMemory of them
+        uint64_t binds{0};         // VkSparseMemoryBind entries submitted
+        uint64_t bind_calls{0};    // vkQueueBindSparse calls
+        uint64_t bind_ns{0};       // time in those calls, fence wait included
+        uint64_t slabs{0};         // backing slabs imported
+        uint64_t views_created{0}; // imports_ insertions
+        uint64_t views_retired{0}; // imports_ removals
+        uint64_t remap_rebinds{0}; // sparse views rebound by a mapping change (instead of retired)
+        uint64_t page_list_hits{0}; // ranges served by an existing import of the same physical pages
+    };
+
     // Memory residency priorities passed to VK_EXT_memory_priority and vkSetDeviceMemoryPriorityEXT so hot targets
     // stay resident in VRAM while cold textures and transient staging buffers page out first.
     namespace memory_priority
@@ -234,6 +260,85 @@ namespace ame::xbox::d3d12
     CompilePolicy chooseCompilePolicy(bool nvidia, uint64_t memory_bytes, uint32_t hardware_threads,
                                       std::optional<MachineTier> tier_override = std::nullopt) noexcept;
 
+    // A shader object whose driver compile was handed to the backend's compile pool (VkBackend::compileAsync), so
+    // creating a pipeline state does not wait for the driver. The title creates its PSOs on a few threads of its
+    // own; the pool uses the machine's.
+    class AsyncShader
+    {
+    public:
+        // The shader, VK_NULL_HANDLE when its compile failed. Waits for a compile that is running; one that no
+        // worker has picked up yet runs on the calling thread, so a draw never queues behind unrelated compiles.
+        // The compile becomes urgent: it is admitted to the driver ahead of the backlog.
+        VkShaderEXT get();
+        // For destruction: the shader if it exists or is being compiled; a compile that has not started is dropped
+        // (`*dropped`), its job never runs.
+        VkShaderEXT take(bool* dropped = nullptr);
+
+    private:
+        friend class VkBackend;
+        enum class State : uint8_t
+        {
+            queued,
+            running,
+            done,
+        };
+        std::mutex mutex_{};
+        std::condition_variable cv_{};
+        State state_{State::queued};
+        std::atomic<bool> ready_{false};
+        std::atomic<bool> prioritized_{false};
+        // Needed by recorded or executing work (get(), VkBackend::prioritizeCompile): the admission gate lets urgent
+        // compiles in before any backlog compile, and re-reads this while the compile waits there.
+        std::atomic<bool> urgent_{false};
+        VkShaderEXT wait(bool urgent);
+        VkShaderEXT shader_{VK_NULL_HANDLE};
+        std::function<VkShaderEXT()> job_{};
+    };
+
+    // What a device offers the shader translator (VkBackend::create derives it). The offline dev tools translate
+    // with the presets, so they compile what the title compiles on that GPU.
+    struct ShaderTargetFacts
+    {
+        bool gather_bias_lod_amd{false};
+        bool atomic_float32_min_max{false};
+        bool atomic_float64_min_max{false};
+        bool subgroup64{false};
+        bool texel_buffers{false};
+        bool maximal_reconvergence{false};
+
+        static constexpr ShaderTargetFacts nvidia() noexcept
+        {
+            ShaderTargetFacts t{};
+            t.maximal_reconvergence = true;
+            return t;
+        }
+
+        static constexpr ShaderTargetFacts radv() noexcept
+        {
+            ShaderTargetFacts t{};
+            t.gather_bias_lod_amd = true;
+            t.atomic_float32_min_max = true;
+            t.atomic_float64_min_max = true;
+            t.subgroup64 = true;
+            t.texel_buffers = true;
+            t.maximal_reconvergence = true;
+            return t;
+        }
+    };
+
+    inline shader::TargetFeatures shaderFeaturesFor(const ShaderTargetFacts& t) noexcept
+    {
+        shader::TargetFeatures f{};
+        f.gather_bias_lod_amd = t.gather_bias_lod_amd;
+        f.atomic_float32_min_max = t.atomic_float32_min_max;
+        f.atomic_float64_min_max = t.atomic_float64_min_max;
+        f.subgroup64 = t.subgroup64;
+        f.texel_buffers = t.texel_buffers;
+        f.per_thread_wave_ops = true;
+        f.maximal_reconvergence = t.maximal_reconvergence;
+        return f;
+    }
+
     class VkBackend
     {
       public:
@@ -252,6 +357,18 @@ namespace ame::xbox::d3d12
         bool supportsSubgroupSize(uint32_t size) const noexcept;
         // Stages that accept requiredSubgroupSize (RADV: not the vertex stage).
         VkShaderStageFlags subgroupSizeStages() const noexcept { return subgroup_size_stages_; }
+        // Descriptor memory outside the backend's arenas (the bindless pools) for the device fault report, which
+        // looks for the descriptor whose buffer address a faulting read falls behind. `source` calls its argument
+        // once per mapped region.
+        using FaultScanVisitor = std::function<void(const char* name, const uint8_t* mapped, size_t size)>;
+        void setFaultScanSource(std::function<void(const FaultScanVisitor&)> source)
+        {
+            fault_scan_source_ = std::move(source);
+        }
+        // Queues `job` (a createShader call with everything it needs captured) on the compile pool.
+        std::shared_ptr<AsyncShader> compileAsync(std::function<VkShaderEXT()> job);
+        // Moves a compile that is still queued to the front: the title has bound a pipeline that needs it.
+        void prioritizeCompile(const std::shared_ptr<AsyncShader>& shader);
         bool nullDescriptors() const noexcept { return null_descriptor_; }
         // Whether `f` (a core format) can back a uniform / storage texel buffer on this device.
         bool texelBufferFormat(VkFormat f, bool storage) const noexcept
@@ -295,15 +412,15 @@ namespace ame::xbox::d3d12
         // Optional SPIR-V features the shader translator may use on this device.
         shader::TargetFeatures shaderFeatures() const noexcept
         {
-            shader::TargetFeatures f{};
-            f.gather_bias_lod_amd = gather_bias_lod_amd_;
-            f.atomic_float32_min_max = atomic_float32_min_max_;
-            f.atomic_float64_min_max = atomic_float64_min_max_;
-            f.subgroup64 = !force_subgroup32_ && supportsSubgroupSize(64) &&
+            ShaderTargetFacts t{};
+            t.gather_bias_lod_amd = gather_bias_lod_amd_;
+            t.atomic_float32_min_max = atomic_float32_min_max_;
+            t.atomic_float64_min_max = atomic_float64_min_max_;
+            t.subgroup64 = !force_subgroup32_ && supportsSubgroupSize(64) &&
                            (subgroup_size_stages_ & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
-            f.texel_buffers = texel_buffers_;
-            f.per_thread_wave_ops = true;
-            return f;
+            t.texel_buffers = texel_buffers_;
+            t.maximal_reconvergence = maximal_reconvergence_;
+            return shaderFeaturesFor(t);
         }
         // RADV: fragment shaders must not read gl_HelperInvocation up front (GraphicsPipeline.cpp).
         bool helperInvocationWorkaround() const noexcept { return radv_; }
@@ -364,14 +481,33 @@ namespace ame::xbox::d3d12
         // Live import diagnostics (for tests and memory residency telemetry).
         size_t liveImportCount();
         uint64_t liveImportBytes();
-        // Drops imports overlapping [va, va + size); call before guest memory is freed or remapped. Later resolves
-        // import the pages anew; the old imports are destroyed once the work submitted so far has completed.
-        void forget(uint64_t va, uint64_t size);
+        // Drops imports overlapping [va, va + size); call before guest memory is freed. Later resolves import the
+        // pages anew; the old imports are destroyed once the work submitted so far has completed. `contained` keeps
+        // what also covers memory outside the range (coarse windows) and views that follow page mappings.
+        enum class Forget : uint8_t
+        {
+            all,
+            contained,
+        };
+        void forget(uint64_t va, uint64_t size, Forget mode = Forget::all);
+        // The physical page mappings of these ranges changed: sparse views over them are rebound (one bind call for
+        // all ranges), other imports over them are dropped as by forget().
+        void remapped(std::span<const std::pair<uint64_t, uint64_t>> ranges);
+        static VkImportCounters importCounters() noexcept;
+        // The sparse binding queue (VK_NULL_HANDLE without one); only for tests that measure binds themselves.
+        VkQueue sparseQueue() const noexcept { return sparse_queue_; }
+        // Bytes of physical backing imported at once (AME_VK_SLAB_MIB).
+        uint64_t backingSlabBytes() const noexcept { return slab_bytes_; }
 
         // Host addresses showing the same physical pages as the 64 KiB pages of [va, va + pages * 64 KiB), each inside
         // one host mapping (xmem's per-chunk views). Ranges remapped page by page are imported through it.
         using PageSource = std::function<bool(uint64_t va, size_t pages, VkHostPage* host_pages)>;
         void setPageSource(PageSource source) { page_source_ = std::move(source); }
+        using RegionSource = std::function<bool(uint64_t va, VkGuestRegion& out)>;
+        void setRegionSource(RegionSource source) { region_source_ = std::move(source); }
+        // Called before a backing slab is imported: from then on the GPU holds those host pages for good.
+        using BackingPinHook = std::function<void(uint64_t host, uint64_t size)>;
+        void setBackingPinHook(BackingPinHook hook) { backing_pin_hook_ = std::move(hook); }
         // Called outside import_mutex_ whenever RADV creates a new amdgpu userptr (HOST_ALLOCATION_BIT_EXT) import
         // over [va, va + size), so uffd_wp watchers can detach before hmm_range_fault ping-pongs with write-protect.
         using HostImportHook = std::function<void(uint64_t va, uint64_t size)>;
@@ -482,8 +618,24 @@ namespace ame::xbox::d3d12
         {
             host_pointer,
             dma_buf,
-            sparse,
+            sparse,   // a sparse buffer whose pages are bound into backing slabs, rebound when the guest remaps
             internal, // the address table
+            slab_view, // physically contiguous pages: a window of a slab's buffer (owns nothing)
+        };
+
+        // A host-pointer import of physical pages in one order (where sparse buffers cannot bind imported memory:
+        // NVIDIA's take only device-local types), shared by every range showing those pages in that order (the
+        // title maps texture pages at a CPU and a GPU window) and kept a while after its last range is remapped,
+        // in case the pages come back.
+        struct VkPageList
+        {
+            VkBuffer buffer{VK_NULL_HANDLE};
+            VkDeviceMemory memory{VK_NULL_HANDLE};
+            VkDeviceAddress address{0};
+            uint64_t size{0};
+            uint64_t hash{0};
+            uint64_t last_use{0};
+            std::vector<uint64_t> pages{}; // host views, in range order
         };
 
         struct VkImport
@@ -492,14 +644,32 @@ namespace ame::xbox::d3d12
             uint64_t size{0};
             VkDeviceMemory memory{VK_NULL_HANDLE};
             VkBuffer buffer{VK_NULL_HANDLE};
+            VkDeviceSize buffer_offset{0}; // of `base` in `buffer` (slab views)
             VkDeviceAddress address{0};
             ImportKind kind{ImportKind::host_pointer};
             bool uses_host_pointer{false}; // true if any backing memory came from importHostMemory() (amdgpu userptr)
-            std::vector<VkDeviceMemory> backing{}; // a sparse import's own memory, bound over the whole buffer
-            // Host views of the physical pages a dma-buf or sparse import pins: freeing one retires the import.
+            // Host views of the physical pages a host-pointer import of physical memory pins: freeing one retires it.
             std::vector<uint64_t> pages{};
+            // Sparse views: the host view of the physical page bound at each 64 KiB page (0: the filler page).
+            std::vector<uint64_t> bound{};
+            std::shared_ptr<VkPageList> page_list{}; // owns buffer and memory when set
         };
         VkGpuRange rangeOf(const VkImport& imp, uint64_t va) const noexcept;
+
+        // Long-lived import of a piece of xmem's physical backing (a chunk's permanent host view, or its memfd as a
+        // dma-buf): imported on first GPU use, kept until the device goes.
+        struct VkSlab
+        {
+            uint64_t host{0};
+            intptr_t section{-1};
+            uint64_t offset{0}; // in the section
+            VkDeviceMemory memory{VK_NULL_HANDLE};
+            VkBuffer buffer{VK_NULL_HANDLE};
+            VkDeviceAddress address{0};
+            bool uses_host_pointer{false};
+            bool sparse_ok{false}; // its memory type can back sparse buffers
+            uint64_t failed_ns{0}; // import failed at this time (memory null): retried after kFailedRetryNs
+        };
 
         // Why a guest range could not be imported, for the failure log.
         enum class ImportFailure : uint8_t
@@ -540,14 +710,27 @@ namespace ame::xbox::d3d12
                                         VkImage dedicated_image = VK_NULL_HANDLE);
         VkDeviceAddress bufferAddress(VkBuffer buffer) const;
         bool importHostRange(VkImport& imp);   // one host-pointer import over the range
-        bool importSparseRange(VkImport& imp, std::span<const VkHostPage> pages); // every page bound
         // One dma-buf over 64 KiB physical pages (consecutive ones become one udmabuf part).
         VkDeviceMemory importDmaBuf(std::span<const VkHostPage> pages, uint32_t type_bits,
                                     VkImage dedicated_image = VK_NULL_HANDLE);
-        // Memory for consecutive 64 KiB physical pages: a dma-buf, else a host-pointer import of their host view.
-        VkDeviceMemory importPages(std::span<const VkHostPage> pages, uint32_t type_bits,
-                                   bool* used_host_pointer = nullptr);
-        bool importPhysicalRange(VkImport& imp); // from the range's physical pages (page_source_)
+        // A view of physical memory around [va, va + size): a sparse view over the reservation window or the range,
+        // or a window of one slab when the pages are contiguous there.
+        bool importPhysicalViewLocked(uint64_t va, uint64_t size, VkImport& imp);
+        // The slab holding physical page `page`, imported now if needed; null when it cannot be imported.
+        const VkSlab* slabForLocked(const VkHostPage& page);
+        bool probeSparseLocked(); // memory type bits, filler page; false without sparse binding
+        bool createSparseViewLocked(VkImport& imp);
+        // Binds for pages [first, first + count) of a sparse view to `pages`, merged into `out` where they continue
+        // its last entry; updates imp.bound.
+        void appendBindsLocked(VkImport& imp, size_t first, size_t count, const VkHostPage* pages,
+                               std::vector<VkSparseMemoryBind>& out);
+        using PendingBinds = std::vector<std::pair<VkBuffer, std::vector<VkSparseMemoryBind>>>;
+        bool submitBindsLocked(const PendingBinds& work); // one vkQueueBindSparse, waited for
+        // [base, base + pages * 64 KiB) through a page list, existing or imported now from the guest mapping.
+        bool importPageListLocked(uint64_t base, std::span<const VkHostPage> pages, VkImport& imp);
+        void dropPageListLocked(const VkPageList* list); // from the cache (ranges using it keep it alive)
+        void trimPageListsLocked();
+        void logImportStatsLocked(bool force = false);
         void reapRetiredLocked();
         const VkImport* findCoveringImportLocked(uint64_t va, uint64_t size) const noexcept;
         // Moves an import into `r` (to be pushed to retired_) and returns the next one.
@@ -576,6 +759,7 @@ namespace ame::xbox::d3d12
         VkShaderStageFlags subgroup_size_stages_{0};
         bool full_subgroups_{false};
         bool null_descriptor_{false};
+        bool robust_buffers_{false}; // robustBufferAccess is on (AME_VK_ROBUST_BUFFERS)
         bool mesh_shaders_{false};
         bool geometry_shaders_{false};
         bool gather_bias_lod_amd_{false};
@@ -584,6 +768,7 @@ namespace ame::xbox::d3d12
         std::array<uint8_t, VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1> texel_formats_{}; // bit 0 uniform, bit 1 storage
         bool atomic_float32_min_max_{false};
         bool atomic_float64_min_max_{false};
+        bool maximal_reconvergence_{false};
         bool radv_{false};
         bool depth_clip_{false};
         float timestamp_period_ns_{1.0f};
@@ -634,6 +819,30 @@ namespace ame::xbox::d3d12
         static constexpr size_t kDestroyedHistory = 1u << 18;
         std::deque<VkImport> destroyed_{};
         PageSource page_source_{};
+        RegionSource region_source_{};
+        BackingPinHook backing_pin_hook_{};
+        std::map<uint64_t, VkSlab> slabs_{}; // by host view address
+        uint64_t slab_bytes_{64ull << 20};
+        // How slabs are imported (RADV: udmabuf), and so the handle type of the buffers bound to them.
+        VkExternalMemoryHandleTypeFlagBits slab_handle_{VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+        uint64_t slab_live_bytes_{0};
+        int sparse_probe_{0}; // 0 not yet, 1 usable, -1 not
+        uint32_t slab_type_bits_{0};
+        // Sparse view pages without a mapping are bound here (never left unbound: RADV scalar loads fault on that).
+        // Large, because RADV pays one VA update (about 44 us) per bind entry, and an unmapped run takes one entry
+        // per filler-sized piece.
+        VkDeviceMemory filler_memory_{VK_NULL_HANDLE};
+        static constexpr uint64_t kFillerBytes = 16ull << 20;
+        // Reservations are viewed in windows of this size (a range across a window boundary gets its own view).
+        static constexpr uint64_t kViewWindow = 1ull << 30;
+        std::unordered_multimap<uint64_t, std::shared_ptr<VkPageList>> page_lists_{}; // by hash of the pages
+        std::unordered_map<uint64_t, std::vector<const VkPageList*>> page_list_users_{}; // host page -> lists
+        uint64_t page_list_bytes_{0};
+        uint64_t page_list_tick_{0};
+        static constexpr size_t kMaxPageLists = 8192;
+        static constexpr uint64_t kMaxPageListBytes = 4ull << 30;
+        uint64_t stats_log_ns_{0};
+        VkImportCounters stats_logged_{};
         // Imports pinning each physical page (by host view address), for releaseHostPage.
         std::unordered_map<uint64_t, std::vector<uint64_t>> page_users_{};
         uint64_t max_import_size_{0};
@@ -699,6 +908,21 @@ namespace ame::xbox::d3d12
         uint64_t table_generation_{~uint64_t{0}};
         VkImport table_{};                // the current address table (memory + buffer)
         VkDeviceSize table_size_{0};
+        std::function<void(const FaultScanVisitor&)> fault_scan_source_{};
+        // {start, end, device - guest} triples of the last address tables built, newest last, for fault reports.
+        std::deque<std::vector<uint64_t>> table_history_{};
+        // Every distinct {start, end, device - guest} entry any address table held, with the generation that
+        // first built it.
+        std::map<std::array<uint64_t, 3>, uint64_t> table_entries_ever_{};
+
+        // Compile pool (compileAsync): started on first use, AME_COMPILE_THREADS workers (default: the admitted
+        // compile jobs, at most all hardware threads but four, at least two; 0 compiles on the creating thread).
+        std::mutex async_mutex_{};
+        std::condition_variable async_cv_{};
+        std::deque<std::shared_ptr<AsyncShader>> async_queue_{};
+        std::vector<std::thread> async_workers_{};
+        bool async_stop_{false};
+        void asyncWorker();
 
         // Driver compile admission (createShader), chosen per driver and host tier when the device is created.
         CompilePolicy compile_policy_{};
@@ -707,6 +931,7 @@ namespace ame::xbox::d3d12
         uint64_t compile_bytes_in_flight_{0}; // estimated driver heap of the admitted large compiles
         uint32_t compile_jobs_in_flight_{0};  // count of admitted gated compiles currently running
         bool compile_exclusive_active_{false}; // an oversized compile is running solo
+        uint32_t compile_urgent_waiting_{0};   // urgent compiles waiting for admission; backlog compiles yield
         VkResult compileShader(const VkShaderCreateInfoEXT& info, uint32_t dispatch_blocks, VkShaderEXT* out);
         // Live shader objects and their SPIR-V sizes, for mem_stats::category::vk_shaders.
         std::mutex shader_sizes_mutex_{};

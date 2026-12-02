@@ -51,7 +51,8 @@ namespace ame::xbox
     // Returns the number of contiguous mapped GPU-visible bytes starting at `va`, capped at `max_bytes` (0 if unmapped).
     uint64_t xmemMappedSpan(uint64_t va, uint64_t max_bytes) noexcept;
     // The physical page behind each mapped 64 KiB page of `va`, for GPU imports that cannot go through the
-    // (possibly page-by-page) guest mapping itself. False if a page is not mapped.
+    // (possibly page-by-page) guest mapping itself. Every entry is written (an unmapped page gets host 0, section
+    // -1); false if a page is not mapped.
     struct XmemPageView
     {
         uint64_t host;    // address of the page in its chunk's permanent host view
@@ -68,12 +69,29 @@ namespace ame::xbox
         uint64_t size;
     };
     void xmemPageAliases(uint64_t va, uint64_t size, std::vector<XmemRange>& out);
+    // The MEM_64K_PAGES reservation (XMemVirtualAlloc placeholder for XMemMapPhysicalPages) containing `va`.
+    bool xmemPlaceholderRegion(uint64_t va, uint64_t& base, uint64_t& size) noexcept;
+    // The GPU holds [host, host + size) of the chunks' permanent host views for good (a long-lived import pins
+    // the pages): pages freed there are zeroed in place instead of hole-punched, since punching would leave the
+    // GPU on the old page while the CPU gets a new one.
+    void xmemPinBacking(uint64_t host, uint64_t size) noexcept;
     // Called (outside xmem's lock) with the host view of every page XMemFreePhysicalPages releases, so GPU imports
     // that pin the old page can be dropped before the page is handed out again.
     void xmemSetPageReleaseHook(void (*hook)(uint64_t host)) noexcept;
-    // Called (outside xmem's lock) with every range whose physical page mappings changed (XMemMapPhysicalPages,
-    // its scatter form, GPU page-table copies), so GPU imports that pinned the old pages can be dropped.
-    void xmemSetMappingChangeHook(void (*hook)(uint64_t va, uint64_t size)) noexcept;
+    // Called (outside xmem's lock) with the ranges whose physical page mappings changed (XMemMapPhysicalPages, its
+    // scatter form, GPU page-table copies), once per call or per xmemMappingBatch scope, so GPU views of them can
+    // follow the new pages.
+    void xmemSetMappingChangeHook(void (*hook)(const XmemRange* ranges, size_t count)) noexcept;
+    // Holds this thread's mapping change notifications until the outermost scope ends and reports them together
+    // (one GPU rebind for a batch of page-table copies).
+    class XmemMappingBatch
+    {
+      public:
+        XmemMappingBatch() noexcept;
+        ~XmemMappingBatch();
+        XmemMappingBatch(const XmemMappingBatch&) = delete;
+        XmemMappingBatch& operator=(const XmemMappingBatch&) = delete;
+    };
     // GPU page-table copies in the UMA model (GPU VA == CPU VA): page i at `destination_va` becomes another view of
     // the physical page mapped at `source_vas[i]` (0 maps a shared null page). The destination must lie inside an
     // XMemVirtualAlloc MEM_64K_PAGES reservation and every source must be a mapped physical page.

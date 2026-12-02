@@ -64,8 +64,9 @@ namespace ame::xbox::d3d12
         void release() noexcept;
     };
     // Null for unsupported formats or when no host-visible memory is left.
+    // `width` and `height` are those of level `mip`.
     std::unique_ptr<ImageReadback> recordReadback(VkBackend& vk, VkCommandBuffer cb, VkImage image, VkFormat format,
-                                                    uint32_t width, uint32_t height);
+                                                    uint32_t width, uint32_t height, uint32_t mip = 0);
     Rgba8Image finishReadback(const ImageReadback& readback);
 
     // Per-submission dumps for one frame (AME_PRESENT_DUMP ...,passes): PresentX arms it for the next frame,
@@ -78,6 +79,9 @@ namespace ame::xbox::d3d12
         uint64_t frame{0};
         uint32_t submission{0};
         bool draws{false}; // also each colour target after every draw (AME_PRESENT_DUMP ...,draws)
+        bool draw_log{false}; // log every draw's shaders, state, root tables and constants (...,drawlog)
+        // Read back each submission's touched targets (...,passes). Without it an armed frame only logs draws.
+        std::atomic<bool> pass_targets{false};
     };
     PassDump& passDumps();
     // Dumps `image` (level 0, layer 0) to `path` and logs its channel statistics; `what` names it in the log.

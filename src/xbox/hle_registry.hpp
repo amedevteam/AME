@@ -55,6 +55,9 @@ namespace ame::xbox
         nt::Vfs* filesystem{nullptr};         // DStorage OpenFile and XPackage paths resolve through it
         nt::MemorySpace* memory{nullptr};    // XMemVirtualAlloc regions stay visible to NtQueryVirtualMemory
         std::filesystem::path save_root{};    // XGameSave host directory; empty keeps saves in memory
+        // XPersistentLocalStorageGetPath ("S:\\"); a guest volume the host mounted. Empty: the title has no PLS.
+        std::string pls_path{};
+        uint64_t pls_size_bytes{0};           // MicrosoftGame.config PersistentLocalStorage/SizeMB
         std::string package_root{"G:\\"};     // Mounted package (title install) as the guest sees it
         std::string package_identifier{};     // XPackageGetCurrentProcessPackageIdentifier
         uint32_t title_id{0};                 // XGameGetXboxTitleId

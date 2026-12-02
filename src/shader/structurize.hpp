@@ -68,4 +68,8 @@ namespace ame::shader::cfg
 
     // AME_SHADER_CFG=dispatch: every program with branches keeps the dispatch loop (read once).
     bool dispatchLoopForced();
+
+    // Whether the loop whose merge block is `merge` continues the program (a loop only left by returning has an
+    // unreachable one).
+    bool loopMergeReachable(const StructuredProgram& sp, uint32_t merge) noexcept;
 } // namespace ame::shader::cfg

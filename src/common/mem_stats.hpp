@@ -30,6 +30,7 @@ namespace ame::mem_stats
         std::atomic<int64_t> bytes{0};
         std::atomic<int64_t> objects{0};
         std::atomic<int64_t> peak_bytes{0};
+        std::atomic<int64_t> created{0}; // objects added since the last logSummary (churn)
     };
 
     Counter& get(Category c) noexcept;
@@ -40,6 +41,10 @@ namespace ame::mem_stats
         Counter& k = get(c);
         const int64_t now = k.bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
         k.objects.fetch_add(objects, std::memory_order_relaxed);
+        if (objects > 0)
+        {
+            k.created.fetch_add(objects, std::memory_order_relaxed);
+        }
         int64_t peak = k.peak_bytes.load(std::memory_order_relaxed);
         while (now > peak && !k.peak_bytes.compare_exchange_weak(peak, now, std::memory_order_relaxed))
         {

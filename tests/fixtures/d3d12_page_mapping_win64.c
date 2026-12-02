@@ -4,7 +4,7 @@
 // CopyPageMappingsBatchX and CopyPageMappingsX. The result is checked from the CPU (UMA: GPU VA == CPU VA) and
 // from the GPU (CopyBufferRegion out of a placed resource over the destination). Then an XMemMapPhysicalPages remap
 // of memory the GPU has used, and a range larger than one dma-buf (64 MiB) whose physical pages are in reverse
-// order (on RADV a sparse buffer of several dma-bufs). Slots come from the host.
+// order, and repeated remaps of one page between GPU copies. Slots come from the host.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -55,6 +55,7 @@ int _fltused = 0;
 #define POOL_PAGES 4u
 #define DEST_PAGES 8u
 #define BIG_PAGES 1040u // 65 MiB, past udmabuf's default size and part limits
+#define REMAPS 32u      // tests/test_d3d12_page_mapping.cpp checks the backend rebound instead of importing anew
 #define MEM_RESERVE 0x2000u
 #define MEM_64K_PAGES 0x20400000u
 #define PAGE_NOACCESS 0x01u
@@ -326,6 +327,17 @@ uint64_t main_entry(const fixture_context* ctx, uint64_t unused1, uint64_t unuse
                   ((map_fn)FN(big_readback, ctx->res_map))(big_readback, 0, 0, (void**)&big_rb) >= 0 && big_rb);
     CHECK(28, gpu_copy(ctx, dev, queue, alloc, big_res, big_readback, fence, 6, BIG_PAGES * PAGE));
     CHECK(29, check_pages(big_rb, expect_big, BIG_PAGES) == 0);
+
+    // Remap the first pool page again and again between GPU copies, the way a streaming texture pool does. Every
+    // physical page k holds pattern k by now (the copy back above rewrote them in place).
+    for (uint32_t i = 0; i < REMAPS; ++i)
+    {
+        const uint32_t k = (i + 1) % POOL_PAGES;
+        const uint32_t expect5[POOL_PAGES] = {k, 1, 2, 3};
+        CHECK(31, XMemMapPhysicalPages((void*)pool, 1, &phys[k]) == (void*)pool);
+        CHECK(32, gpu_copy(ctx, dev, queue, alloc, pool_res, readback, fence, 7 + i, POOL_PAGES * PAGE) &&
+                      check_pages(rb, expect5, POOL_PAGES) == 0);
+    }
 
     CHECK(20, ((unregister_pool_fn)FN(dev, ctx->dev_unregister_pool))(dev, pool_handle) >= 0);
 

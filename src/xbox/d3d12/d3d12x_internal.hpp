@@ -71,7 +71,9 @@ namespace ame::xbox::d3d12
     }
 
     // AME_D3D12_TRACE=1 logs every implemented call (debug level), which shows the title's call order.
+    // AME_D3D12_TRACE=snap logs them at info level, with HRESULTs, only while an AME_PRESENT_DUMP frame is armed.
     bool traceCalls() noexcept;
+    bool traceCallsArmed() noexcept;
 
     template <class I, uint32_t Slot, auto Fn>
     struct traced;
@@ -84,6 +86,20 @@ namespace ame::xbox::d3d12
             if (traceCalls())
             {
                 AME_LOG_DEBUG("d3d12_xs", "call %s::%s", I::kName, slotName<I>(Slot));
+            }
+            else if (traceCallsArmed())
+            {
+                if constexpr (std::is_same_v<R, Hresult>)
+                {
+                    const R hr = Fn(args...);
+                    AME_LOG_INFO("d3d12_xs", "call %s::%s -> 0x%08X", I::kName, slotName<I>(Slot),
+                                 static_cast<uint32_t>(hr));
+                    return hr;
+                }
+                else
+                {
+                    AME_LOG_INFO("d3d12_xs", "call %s::%s", I::kName, slotName<I>(Slot));
+                }
             }
             return Fn(args...);
         }
@@ -483,6 +499,8 @@ namespace ame::xbox::d3d12
             compute_program_translations{};
         TranslationCache translation_store{}; // translation results across runs (graphics and compute)
         SingleFlightCache<uint64_t, std::shared_ptr<GraphicsShader>> shader_objects{};
+        // Driver compiles of graphics stages, shared by every shader object with the same final code and create info.
+        SingleFlightCache<uint64_t, std::shared_ptr<AsyncShader>> graphics_shader_code{};
         std::mutex shader_mutex{};
         std::unordered_map<uint64_t, VkDescriptorSetLayout> set_layouts{}; // by binding definitions, never destroyed
         // Pipeline layouts by their set layouts' definitions, never destroyed. NVIDIA keeps 20-100 KB of host heap
@@ -606,7 +624,11 @@ namespace ame::xbox::d3d12
         VkShaderStageFlagBits stage{VK_SHADER_STAGE_VERTEX_BIT};
         uint32_t set{0};
         VkShaderEXT shader{VK_NULL_HANDLE};
+        std::shared_ptr<AsyncShader> async{}; // set instead of `shader` while the driver compile may be running
+        // The shader object for binding; waits for its compile (VK_NULL_HANDLE when that failed).
+        VkShaderEXT handle() const { return async ? async->get() : shader; }
         shader::NativeProgram program{}; // FSSM root layout, used to resolve root arguments
+        uint64_t code_hash{0};           // shader::programCodeHash(program.code)
         shader::ResourcePlan plan{};
         shader::GraphicsInterface iface{};
         VkDescriptorSetLayout set_layout{VK_NULL_HANDLE};
@@ -660,6 +682,8 @@ namespace ame::xbox::d3d12
     {
         VkBackend* vk{nullptr};
         VkShaderEXT shader{VK_NULL_HANDLE};
+        std::shared_ptr<AsyncShader> async{}; // as GraphicsShader::async
+        VkShaderEXT handle() const { return async ? async->get() : shader; }
         ComputeShaderObject() = default;
         ComputeShaderObject(const ComputeShaderObject&) = delete;
         ComputeShaderObject& operator=(const ComputeShaderObject&) = delete;
@@ -672,10 +696,10 @@ namespace ame::xbox::d3d12
         std::unique_ptr<GraphicsPipeline> graphics{};
         RootSignatureObj* root_signature{nullptr};
         shader::NativeProgram program{};
+        uint64_t code_hash{0}; // compute: shader::programCodeHash(program.code)
         shader::ResourcePlan plan{};
         uint32_t wave_size{64};
-        VkShaderEXT shader{VK_NULL_HANDLE}; // compute: compute_shader->shader
-        std::shared_ptr<ComputeShaderObject> compute_shader{};
+        std::shared_ptr<ComputeShaderObject> compute_shader{}; // compute: null when translation failed
         VkDescriptorSetLayout set_layout{VK_NULL_HANDLE};    // compute: shared (device::set_layouts)
         VkPipelineLayout pipeline_layout{VK_NULL_HANDLE}; // compute: shared (device::pipeline_layouts)
         VkDeviceSize set_layout_size{0};
@@ -686,6 +710,10 @@ namespace ame::xbox::d3d12
         std::vector<uint32_t> binding_counts{};
         ~PipelineStateObj();
     };
+
+    // The title bound `pso` on a command list: its shaders that are still waiting to be compiled go to the front
+    // of the compile queue, so they are usually ready by the time the list is executed.
+    void prioritizePipelineCompiles(Device& dev, const PipelineStateObj& pso);
 
     constexpr uint32_t kUserDataDwords = shader::kComputeUserDataDwords; // compute user SGPRs (COMPUTE_USER_DATA_0..15)
     constexpr uint32_t kComputePushDwords = shader::kComputePushDwords;  // user data + DispatchX thread limits + pad
@@ -972,6 +1000,29 @@ namespace ame::xbox::d3d12
     Hresult AME_WINABI devWaitFrameEventX(Device* self, uint32_t type, uint32_t timeout_ms,
                                               const WaitFrameObjectList* waits, uint32_t flags,
                                               FramePipelineToken* token);
+    Hresult AME_WINABI devGetFrameStatisticsX(Device* self, FramePipelineToken token, uint32_t type_set,
+                                                  uint32_t* count, FrameStatistics* statistics);
+
+    // QueryPerformanceCounter-based times of one presented frame (the title's QPC: steady clock, 100 ns ticks).
+    struct FrameTimes
+    {
+        FramePipelineToken token{0};
+        uint64_t origin{0};       // the origin wait that handed out the token returned
+        uint64_t present_call{0}; // PresentX entered
+        uint64_t present_queue{0}; // PresentX paced the frame and queued it
+        uint64_t vsync{0};        // the interval boundary the frame is shown at
+        uint32_t plane_count{1};
+    };
+    struct FrameIntervalState
+    {
+        uint32_t length_us{16667};
+        uint32_t period{1};
+        uint32_t flags{0};
+    };
+    // GetFrameStatisticsX for one frame (`times` null: not presented or out of history) at QPC time `now`. Fills
+    // interval, origin event, render, present and display entries in that order; display only once flipped.
+    Hresult fillFrameStatistics(const FrameTimes* times, const FrameIntervalState& interval, uint64_t now,
+                                uint32_t type_set, uint32_t* count, FrameStatistics* statistics);
 
     // Hardware V# (RDNA2 buffer resource) helpers.
     struct BufferDescriptor

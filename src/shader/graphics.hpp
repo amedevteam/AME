@@ -105,6 +105,10 @@ namespace ame::shader
         // Bit i: render target i stores only alpha (A8_UNORM, a one-channel attachment here), so the exported alpha
         // goes to its first channel, as the console's colour block stores it.
         uint8_t render_target_alpha_only{0};
+        // Translation through the typed per-thread IR (shader/tir.hpp): kShaderIrEnvironment follows AME_SHADER_IR,
+        // kShaderIrOff always uses the emitter, kShaderIrOn the IR where it supports the program (the emitter
+        // otherwise). A byte rather than an optional: the options are hashed as raw bytes into translation keys.
+        uint8_t shader_ir{0};
         TargetFeatures features{};
     };
 
@@ -117,6 +121,10 @@ namespace ame::shader
         uint32_t dispatch_blocks{0}; // as CompiledSpirv::dispatchBlocks
         CfgForm cfg{CfgForm::linear};
         std::string cfg_fallback{};
+        bool per_thread{false};      // as CompiledSpirv::per_thread
+        uint32_t thread_blockers{0}; // as CompiledSpirv::thread_blockers
+        bool tir{false};             // translated through the typed per-thread IR
+        std::string tir_decline{};   // why the IR path was not taken (empty when it was, or was not tried)
     };
 
     // Lowers a hardware VS, PS, NGG mesh, legacy ES or legacy GS program to a SPIR-V 1.5 module for

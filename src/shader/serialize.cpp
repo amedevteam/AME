@@ -40,8 +40,8 @@ namespace ame::shader
         static_assert(fieldCount<InterfaceLocation>() == 7, "update io(interface_location)");
         static_assert(fieldCount<RenderTargetOutput>() == 3, "update io(render_target_output)");
         static_assert(fieldCount<GraphicsInterface>() == 25, "update io(graphics_interface)");
-        static_assert(fieldCount<CompiledGraphicsStage>() == 7, "update io(compiled_graphics_stage)");
-        static_assert(fieldCount<CompiledSpirv>() == 13, "update io(compiled_spirv)");
+        static_assert(fieldCount<CompiledGraphicsStage>() == 11, "update io(compiled_graphics_stage)");
+        static_assert(fieldCount<CompiledSpirv>() == 16, "update io(compiled_spirv)");
 
         struct Writer
         {
@@ -240,7 +240,8 @@ namespace ame::shader
         template <class A>
         void io(A& a, CompiledGraphicsStage& s)
         {
-            fields(a, s.spirv, s.interface, s.resources, s.dispatch_blocks, s.cfg, s.cfg_fallback);
+            fields(a, s.spirv, s.interface, s.resources, s.dispatch_blocks, s.cfg, s.cfg_fallback, s.per_thread,
+                   s.thread_blockers, s.tir, s.tir_decline);
         }
 
         template <class A>
@@ -248,7 +249,7 @@ namespace ame::shader
         {
             fields(a, s.words, s.dispatch_blocks, s.cfg, s.cfg_fallback, s.address_table_binding,
                    s.typed_buffer_table_binding, s.subgroup_size, s.local_size, s.dual_bank, s.half_wave,
-                   s.thread_blockers, s.per_thread);
+                   s.thread_blockers, s.per_thread, s.simt, s.tir, s.tir_decline);
         }
 
         template <class A>

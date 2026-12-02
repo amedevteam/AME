@@ -1,7 +1,10 @@
 #include "platform/host_write_tracker.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 
 namespace ame::platform
@@ -20,6 +23,8 @@ namespace ame::platform
             return "write watches";
         case WriteTracking::guard_pages:
             return "guard pages";
+        case WriteTracking::producer:
+            return "reported by the writer";
         }
         return "unknown";
     }
@@ -30,7 +35,109 @@ namespace ame::platform
         return tracker;
     }
 
-    WriteTracker::WriteTracker() : mode_(write_tracker_os::init()) {}
+    WriteTracker::WriteTracker() : mode_(write_tracker_os::init())
+    {
+        const char* env = std::getenv("AME_WRITE_TRACKER_PRODUCER");
+        producer_enabled_ = !(env && (env[0] == '0' || std::strcmp(env, "off") == 0));
+    }
+
+    void WriteTracker::addUffdEdgeLocked(uint64_t start, uint64_t end, int delta)
+    {
+        if (end <= start)
+        {
+            return;
+        }
+        uffd_edge_log_.push_back({start, delta});
+        uffd_edge_log_.push_back({end, -delta});
+        // Bounded when nothing rebuilds the spans for a while.
+        if (uffd_edge_log_.size() > std::max<size_t>(65536, uffd_edges_.size()))
+        {
+            foldUffdEdgesLocked();
+        }
+        spans_dirty_ = true;
+    }
+
+    void WriteTracker::foldUffdEdgesLocked()
+    {
+        if (uffd_edge_log_.empty())
+        {
+            return;
+        }
+        std::sort(uffd_edge_log_.begin(), uffd_edge_log_.end(),
+                  [](const UffdEdge& a, const UffdEdge& b) { return a.first < b.first; });
+        std::vector<UffdEdge> merged;
+        merged.reserve(uffd_edges_.size() + uffd_edge_log_.size());
+        auto push = [&](const UffdEdge& e) {
+            if (!merged.empty() && merged.back().first == e.first)
+            {
+                merged.back().second += e.second;
+                if (merged.back().second == 0)
+                {
+                    merged.pop_back();
+                }
+            }
+            else
+            {
+                merged.push_back(e);
+            }
+        };
+        size_t i = 0;
+        size_t j = 0;
+        while (i < uffd_edges_.size() || j < uffd_edge_log_.size())
+        {
+            if (j == uffd_edge_log_.size() ||
+                (i < uffd_edges_.size() && uffd_edges_[i].first <= uffd_edge_log_[j].first))
+            {
+                push(uffd_edges_[i++]);
+            }
+            else
+            {
+                push(uffd_edge_log_[j++]);
+            }
+        }
+        uffd_edges_ = std::move(merged);
+        uffd_edge_log_.clear();
+    }
+
+    bool WriteTracker::producerOwnedLocked(const WriteRange& r) const noexcept
+    {
+        return producer_enabled_ && producer_intervals_.contains(r.addr, r.addr + r.size);
+    }
+
+    void WriteTracker::noteProducerWrites(std::span<const WriteRange> ranges)
+    {
+        if (mode_ == WriteTracking::none || ranges.empty())
+        {
+            return;
+        }
+        const uint64_t page = write_tracker_os::pageSize();
+        std::lock_guard lock(mutex_);
+        for (const WriteRange& r : ranges)
+        {
+            if (r.size == 0 || r.addr > UINT64_MAX - r.size)
+            {
+                continue;
+            }
+            markOverlappingLocked(0, r.addr, r.size, write_cause::producer);
+            // Only whole pages: the rest of a partly written page may be written by the CPU.
+            const uint64_t begin = (r.addr + page - 1) & ~(page - 1);
+            const uint64_t end = (r.addr + r.size) & ~(page - 1);
+            if (producer_enabled_ && end > begin)
+            {
+                producer_intervals_.insert(begin, end);
+            }
+        }
+    }
+
+    void WriteTracker::dropProducerRange(uint64_t addr, uint64_t size) noexcept
+    {
+        if (size == 0 || addr > UINT64_MAX - size)
+        {
+            return;
+        }
+        std::lock_guard lock(mutex_);
+        producer_intervals_.subtract(addr, addr + size);
+    }
 
     std::vector<WriteRange> WriteTracker::normalizeRanges(std::span<const WriteRange> ranges, uint64_t page,
                                                           bool merge_adjacent)
@@ -88,117 +195,20 @@ namespace ame::platform
         return out;
     }
 
-    bool WriteTracker::insertInterval(std::vector<Interval>& list, uint64_t start, uint64_t end)
+    uint8_t WriteTracker::primaryCause(const WatchState& w, uint64_t addr, uint64_t size) noexcept
     {
-        if (end <= start)
-        {
-            return false;
-        }
-        auto it = std::lower_bound(list.begin(), list.end(), start,
-                                   [](const Interval& iv, uint64_t val) { return iv.end < val; });
-        if (it != list.end() && it->start <= start && it->end >= end)
-        {
-            return false;
-        }
-        uint64_t new_start = start;
-        uint64_t new_end = end;
-        auto merge_end = it;
-        while (merge_end != list.end() && merge_end->start <= new_end)
-        {
-            new_start = std::min(new_start, merge_end->start);
-            new_end = std::max(new_end, merge_end->end);
-            ++merge_end;
-        }
-        if (it == merge_end)
-        {
-            list.insert(it, {new_start, new_end});
-        }
-        else
-        {
-            *it = {new_start, new_end};
-            list.erase(it + 1, merge_end);
-        }
-        return true;
+        const uint64_t end = addr > UINT64_MAX - size ? UINT64_MAX : addr + size;
+        return addr < w.primary.addr + w.primary.size && end > w.primary.addr ? write_cause::primary : 0;
     }
 
-    bool WriteTracker::subtractInterval(std::vector<Interval>& list, uint64_t start, uint64_t end)
+    size_t WriteTracker::indexClass(uint64_t length) noexcept
     {
-        if (end <= start)
+        if (length <= (1ull << indexShift(0)))
         {
-            return false;
+            return 0;
         }
-        auto it = std::lower_bound(list.begin(), list.end(), start,
-                                   [](const Interval& iv, uint64_t val) { return iv.end <= val; });
-        if (it == list.end() || it->start >= end)
-        {
-            return false;
-        }
-        if (it->start < start && it->end > end)
-        {
-            const uint64_t tail_end = it->end;
-            it->end = start;
-            list.insert(it + 1, {end, tail_end});
-            return true;
-        }
-        if (it->start < start)
-        {
-            it->end = start;
-            ++it;
-        }
-        auto erase_end = it;
-        while (erase_end != list.end() && erase_end->end <= end)
-        {
-            ++erase_end;
-        }
-        if (erase_end != list.end() && erase_end->start < end)
-        {
-            erase_end->start = end;
-        }
-        list.erase(it, erase_end);
-        return true;
-    }
-
-    bool WriteTracker::containsInterval(const std::vector<Interval>& list, uint64_t start, uint64_t end) noexcept
-    {
-        if (end <= start)
-        {
-            return false;
-        }
-        const auto it = std::lower_bound(list.begin(), list.end(), end,
-                                         [](const Interval& iv, uint64_t val) { return iv.end < val; });
-        return it != list.end() && it->start <= start;
-    }
-
-    bool WriteTracker::intersectsInterval(const std::vector<Interval>& list, uint64_t start, uint64_t end) noexcept
-    {
-        if (end <= start)
-        {
-            return false;
-        }
-        const auto it = std::lower_bound(list.begin(), list.end(), start,
-                                         [](const Interval& iv, uint64_t val) { return iv.end <= val; });
-        return it != list.end() && it->start < end;
-    }
-
-    void WriteTracker::intersectIntervals(const std::vector<Interval>& list, uint64_t start, uint64_t end,
-                                          std::vector<Interval>& out)
-    {
-        if (end <= start)
-        {
-            return;
-        }
-        auto it = std::lower_bound(list.begin(), list.end(), start,
-                                   [](const Interval& iv, uint64_t val) { return iv.end <= val; });
-        while (it != list.end() && it->start < end)
-        {
-            const uint64_t lo = std::max(it->start, start);
-            const uint64_t hi = std::min(it->end, end);
-            if (hi > lo)
-            {
-                out.push_back({lo, hi});
-            }
-            ++it;
-        }
+        const size_t log2_ceil = static_cast<size_t>(std::bit_width(length - 1));
+        return std::min<size_t>((log2_ceil - indexShift(0) + 3) / 4, kIndexClasses - 1);
     }
 
     template <typename Fn>
@@ -208,51 +218,77 @@ namespace ame::platform
         {
             return;
         }
-        const uint64_t first_bucket = start >> kBucketShift;
-        const uint64_t last_bucket = (end - 1) >> kBucketShift;
-        const uint64_t num_buckets = last_bucket - first_bucket + 1;
-        if (num_buckets <= buckets_.size())
+        for (uint64_t used = index_classes_used_; used != 0; used &= used - 1)
         {
-            for (uint64_t b = first_bucket; b <= last_bucket; ++b)
-            {
-                const auto it = buckets_.find(b);
-                if (it == buckets_.end())
+            const size_t c = static_cast<size_t>(std::countr_zero(used));
+            const uint32_t shift = indexShift(c);
+            const auto& buckets = index_[c];
+            const uint64_t first = start >> shift;
+            const uint64_t last = (end - 1) >> shift;
+            // A range in two buckets is reported from the first one the query covers.
+            auto visit = [&](uint64_t b, const std::vector<IndexEntry>& entries) {
+                for (const IndexEntry& e : entries)
                 {
-                    continue;
-                }
-                for (const BucketEntry& e : it->second)
-                {
-                    if (e.start < end && e.end > start)
+                    if (e.start < end && e.end > start && std::max(e.start >> shift, first) == b)
                     {
                         fn(e);
                     }
                 }
-            }
-        }
-        else
-        {
-            for (const auto& [b, entries] : buckets_)
+            };
+            if (last - first < buckets.size())
             {
-                if (b < first_bucket || b > last_bucket)
+                for (uint64_t b = first;; ++b)
                 {
-                    continue;
-                }
-                for (const BucketEntry& e : entries)
-                {
-                    if (e.start < end && e.end > start)
+                    if (const auto it = buckets.find(b); it != buckets.end())
                     {
-                        fn(e);
+                        visit(b, it->second);
+                    }
+                    if (b == last)
+                    {
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                for (const auto& [b, entries] : buckets)
+                {
+                    if (b >= first && b <= last)
+                    {
+                        visit(b, entries);
                     }
                 }
             }
         }
-        for (const BucketEntry& e : large_entries_)
+    }
+
+    bool WriteTracker::beginUnlockedScanLocked() noexcept
+    {
+        if (scan_waiters_ > 0)
         {
-            if (e.start < end && e.end > start)
-            {
-                fn(e);
-            }
+            return false;
         }
+        ++scans_in_flight_;
+        return true;
+    }
+
+    void WriteTracker::endUnlockedScanLocked() noexcept
+    {
+        if (--scans_in_flight_ == 0 && scan_waiters_ > 0)
+        {
+            scans_done_.notify_all();
+        }
+    }
+
+    void WriteTracker::waitForScansLocked(std::unique_lock<std::mutex>& lock)
+    {
+        if (scans_in_flight_ == 0)
+        {
+            return;
+        }
+        ++scan_waiters_;
+        scans_done_.wait(lock, [this] { return scans_in_flight_ == 0; });
+        --scan_waiters_;
     }
 
     void WriteTracker::registerRegion(uint64_t addr, uint64_t size) noexcept
@@ -278,9 +314,9 @@ namespace ame::platform
             return;
         }
         std::lock_guard lock(mutex_);
-        const bool added = insertInterval(registered_regions_, begin, end);
-        const bool cleared_hot = subtractInterval(hot_unwatched_gaps_, begin, end);
-        subtractInterval(seen_unwatched_gaps_, begin, end);
+        const bool added = registered_regions_.insert(begin, end);
+        const bool cleared_hot = hot_unwatched_gaps_.subtract(begin, end);
+        seen_unwatched_gaps_.subtract(begin, end);
         if ((added || cleared_hot) && !watches_.empty())
         {
             spans_dirty_ = true;
@@ -311,10 +347,11 @@ namespace ame::platform
         }
 
         std::lock_guard lock(mutex_);
-        const bool removed_reg = subtractInterval(registered_regions_, begin, end);
-        subtractInterval(armed_intervals_, begin, end);
-        subtractInterval(hot_unwatched_gaps_, begin, end);
-        subtractInterval(seen_unwatched_gaps_, begin, end);
+        producer_intervals_.subtract(begin, end);
+        const bool removed_reg = registered_regions_.subtract(begin, end);
+        armed_intervals_.subtract(begin, end);
+        hot_unwatched_gaps_.subtract(begin, end);
+        seen_unwatched_gaps_.subtract(begin, end);
         if (removed_reg && !watches_.empty())
         {
             spans_dirty_ = true;
@@ -348,10 +385,10 @@ namespace ame::platform
         std::vector<Interval> to_unprotect;
         {
             std::lock_guard lock(mutex_);
-            intersectIntervals(armed_intervals_, begin, end, to_unprotect);
-            subtractInterval(armed_intervals_, begin, end);
-            subtractInterval(seen_unwatched_gaps_, begin, end);
-            if (insertInterval(hot_unwatched_gaps_, begin, end) && !watches_.empty())
+            armed_intervals_.intersect(begin, end, to_unprotect);
+            armed_intervals_.subtract(begin, end);
+            seen_unwatched_gaps_.subtract(begin, end);
+            if (hot_unwatched_gaps_.insert(begin, end) && !watches_.empty())
             {
                 spans_dirty_ = true;
             }
@@ -388,7 +425,7 @@ namespace ame::platform
             {
                 end = r.addr + r.size;
             }
-            forEachOverlappingEntryLocked(r.addr, end, [&](const BucketEntry& e) {
+            forEachOverlappingEntryLocked(r.addr, end, [&](const IndexEntry& e) {
                 if (seen.insert(e.watch).second)
                 {
                     out.push_back(e.watch);
@@ -410,18 +447,13 @@ namespace ame::platform
         {
             return;
         }
-        const BucketEntry entry{start, end, id};
-        if (end - start > kLargeRangeThreshold)
+        const size_t c = indexClass(end - start);
+        const uint32_t shift = indexShift(c);
+        for (uint64_t b = start >> shift; b <= (end - 1) >> shift; ++b)
         {
-            large_entries_.push_back(entry);
-            return;
+            index_[c][b].push_back({start, end, id});
         }
-        const uint64_t first_bucket = start >> kBucketShift;
-        const uint64_t last_bucket = (end - 1) >> kBucketShift;
-        for (uint64_t b = first_bucket; b <= last_bucket; ++b)
-        {
-            buckets_[b].push_back(entry);
-        }
+        index_classes_used_ |= 1ull << c;
     }
 
     void WriteTracker::eraseIndexEntryLocked(uint64_t start, uint64_t end, WatchId id) noexcept
@@ -430,36 +462,34 @@ namespace ame::platform
         {
             return;
         }
-        auto eraseOne = [start, end, id](std::vector<BucketEntry>& vec) noexcept {
-            for (size_t i = 0; i < vec.size(); ++i)
-            {
-                if (vec[i].watch == id && vec[i].start == start && vec[i].end == end)
-                {
-                    vec[i] = vec.back();
-                    vec.pop_back();
-                    return;
-                }
-            }
-        };
-        if (end - start > kLargeRangeThreshold)
+        const size_t c = indexClass(end - start);
+        const uint32_t shift = indexShift(c);
+        auto& buckets = index_[c];
+        for (uint64_t b = start >> shift; b <= (end - 1) >> shift; ++b)
         {
-            eraseOne(large_entries_);
-            return;
-        }
-        const uint64_t first_bucket = start >> kBucketShift;
-        const uint64_t last_bucket = (end - 1) >> kBucketShift;
-        for (uint64_t b = first_bucket; b <= last_bucket; ++b)
-        {
-            auto it = buckets_.find(b);
-            if (it == buckets_.end())
+            const auto it = buckets.find(b);
+            if (it == buckets.end())
             {
                 continue;
             }
-            eraseOne(it->second);
-            if (it->second.empty())
+            std::vector<IndexEntry>& entries = it->second;
+            for (size_t i = 0; i < entries.size(); ++i)
             {
-                buckets_.erase(it);
+                if (entries[i].watch == id && entries[i].start == start && entries[i].end == end)
+                {
+                    entries[i] = entries.back();
+                    entries.pop_back();
+                    break;
+                }
             }
+            if (entries.empty())
+            {
+                buckets.erase(it);
+            }
+        }
+        if (buckets.empty())
+        {
+            index_classes_used_ &= ~(1ull << c);
         }
     }
 
@@ -476,36 +506,54 @@ namespace ame::platform
         {
             return 0;
         }
+        w.primary = normalizeRanges(ranges.first(1), page, false).front();
+        w.exact = normalizeRanges(ranges, 1, false);
 
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
+        waitForScansLocked(lock);
         w.modes.reserve(w.ranges.size());
+        bool any_os = false;
         for (const WriteRange& r : w.ranges)
         {
+            if (producerOwnedLocked(r))
+            {
+                w.modes.push_back(WriteTracking::producer);
+                continue;
+            }
             const WriteTracking m = write_tracker_os::arm(r.addr, r.size);
             if (m == WriteTracking::none)
             {
                 for (size_t i = 0; i < w.modes.size(); ++i)
                 {
-                    write_tracker_os::disarm(w.ranges[i].addr, w.ranges[i].size, w.modes[i]);
+                    if (w.modes[i] != WriteTracking::producer)
+                    {
+                        write_tracker_os::disarm(w.ranges[i].addr, w.ranges[i].size, w.modes[i]);
+                    }
                 }
                 return 0;
             }
             if (m == WriteTracking::uffd_wp)
             {
-                insertInterval(armed_intervals_, r.addr, r.addr + r.size);
+                armed_intervals_.insert(r.addr, r.addr + r.size);
             }
+            any_os = true;
             w.modes.push_back(m);
         }
         w.live_epoch = epoch_;
         const WatchId id = next_id_++;
-        for (const WriteRange& r : w.ranges)
+        for (size_t i = 0; i < w.ranges.size(); ++i)
         {
+            const WriteRange& r = w.ranges[i];
             const uint64_t r_end = r.addr + r.size;
+            if (w.modes[i] == WriteTracking::uffd_wp)
+            {
+                addUffdEdgeLocked(r.addr, r_end, 1);
+            }
             insertIndexEntryLocked(r.addr, r_end, id);
-            subtractInterval(hot_unwatched_gaps_, r.addr, r_end);
-            subtractInterval(seen_unwatched_gaps_, r.addr, r_end);
+            hot_unwatched_gaps_.subtract(r.addr, r_end);
+            seen_unwatched_gaps_.subtract(r.addr, r_end);
         }
-        spans_dirty_ = true;
+        spans_dirty_ = spans_dirty_ || any_os;
         watches_.emplace(id, std::move(w));
         return id;
     }
@@ -526,6 +574,11 @@ namespace ame::platform
         for (size_t i = 0; i < count; ++i)
         {
             states[i].ranges = normalizeRanges(batch_ranges[i], page, uffd_mode);
+            if (!states[i].ranges.empty())
+            {
+                states[i].primary = normalizeRanges(std::span(batch_ranges[i]).first(1), page, false).front();
+                states[i].exact = normalizeRanges(batch_ranges[i], 1, false);
+            }
             total_ranges += states[i].ranges.size();
         }
         if (total_ranges == 0)
@@ -533,48 +586,82 @@ namespace ame::platform
             return;
         }
 
-        std::vector<Interval> merged_spans;
+        // Every range sorted by start before taking the mutex; which ones the producer owns is only known under it.
+        struct SortedRange
+        {
+            uint64_t start;
+            uint64_t end;
+            uint32_t watch;
+            uint32_t range;
+        };
+        std::vector<SortedRange> sorted;
         if (uffd_mode)
         {
-            merged_spans.reserve(total_ranges);
-            for (const WatchState& s : states)
+            sorted.reserve(total_ranges);
+            for (size_t i = 0; i < count; ++i)
             {
-                for (const WriteRange& r : s.ranges)
+                for (size_t k = 0; k < states[i].ranges.size(); ++k)
                 {
-                    merged_spans.push_back({r.addr, r.addr + r.size});
+                    const WriteRange& r = states[i].ranges[k];
+                    sorted.push_back({r.addr, r.addr + r.size, static_cast<uint32_t>(i), static_cast<uint32_t>(k)});
                 }
             }
-            std::sort(merged_spans.begin(), merged_spans.end(), [](const Interval& a, const Interval& b) {
-                return a.start < b.start || (a.start == b.start && a.end < b.end);
-            });
-            size_t merged_n = 0;
-            for (const Interval& iv : merged_spans)
+            std::sort(sorted.begin(), sorted.end(),
+                      [](const SortedRange& a, const SortedRange& b) { return a.start < b.start; });
+        }
+
+        std::unique_lock lock(mutex_);
+        waitForScansLocked(lock);
+        // Producer-owned ranges are decided first and never armed.
+        bool any_os = false;
+        for (WatchState& s : states)
+        {
+            s.modes.assign(s.ranges.size(), WriteTracking::none);
+            for (size_t k = 0; k < s.ranges.size(); ++k)
             {
-                if (merged_n > 0 && iv.start <= merged_spans[merged_n - 1].end)
+                if (producerOwnedLocked(s.ranges[k]))
                 {
-                    merged_spans[merged_n - 1].end = std::max(merged_spans[merged_n - 1].end, iv.end);
+                    s.modes[k] = WriteTracking::producer;
                 }
                 else
                 {
-                    merged_spans[merged_n++] = iv;
+                    any_os = true;
                 }
             }
-            merged_spans.resize(merged_n);
         }
 
-        std::lock_guard lock(mutex_);
+        std::vector<Interval> merged_spans;
         if (uffd_mode)
         {
-            std::vector<Interval> failed_spans;
+            for (const SortedRange& sr : sorted)
+            {
+                if (states[sr.watch].modes[sr.range] == WriteTracking::producer)
+                {
+                    continue;
+                }
+                if (!merged_spans.empty() && sr.start <= merged_spans.back().end)
+                {
+                    merged_spans.back().end = std::max(merged_spans.back().end, sr.end);
+                }
+                else
+                {
+                    merged_spans.push_back({sr.start, sr.end});
+                }
+            }
+        }
+
+        if (uffd_mode)
+        {
+            IntervalSet failed_spans;
             for (const Interval& span : merged_spans)
             {
                 if (write_tracker_os::arm(span.start, span.end - span.start) == WriteTracking::uffd_wp)
                 {
-                    insertInterval(armed_intervals_, span.start, span.end);
+                    armed_intervals_.insert(span.start, span.end);
                 }
                 else
                 {
-                    failed_spans.push_back(span);
+                    failed_spans.insert(span.start, span.end);
                 }
             }
 
@@ -585,19 +672,18 @@ namespace ame::platform
                 {
                     continue;
                 }
-                if (failed_spans.empty())
-                {
-                    s.modes.assign(s.ranges.size(), WriteTracking::uffd_wp);
-                    continue;
-                }
                 bool ok = true;
-                s.modes.reserve(s.ranges.size());
-                for (const WriteRange& r : s.ranges)
+                for (size_t k = 0; k < s.ranges.size(); ++k)
                 {
-                    const uint64_t r_end = r.addr + r.size;
-                    if (!intersectsInterval(failed_spans, r.addr, r_end))
+                    if (s.modes[k] == WriteTracking::producer)
                     {
-                        s.modes.push_back(WriteTracking::uffd_wp);
+                        continue;
+                    }
+                    const WriteRange& r = s.ranges[k];
+                    const uint64_t r_end = r.addr + r.size;
+                    if (!failed_spans.intersects(r.addr, r_end))
+                    {
+                        s.modes[k] = WriteTracking::uffd_wp;
                         continue;
                     }
                     const WriteTracking m = write_tracker_os::arm(r.addr, r.size);
@@ -608,9 +694,9 @@ namespace ame::platform
                     }
                     if (m == WriteTracking::uffd_wp)
                     {
-                        insertInterval(armed_intervals_, r.addr, r_end);
+                        armed_intervals_.insert(r.addr, r_end);
                     }
-                    s.modes.push_back(m);
+                    s.modes[k] = m;
                 }
                 if (!ok)
                 {
@@ -627,26 +713,26 @@ namespace ame::platform
                 {
                     continue;
                 }
-                s.modes.reserve(s.ranges.size());
-                bool ok = true;
-                for (const WriteRange& r : s.ranges)
+                for (size_t k = 0; k < s.ranges.size(); ++k)
                 {
-                    const WriteTracking m = write_tracker_os::arm(r.addr, r.size);
+                    if (s.modes[k] == WriteTracking::producer)
+                    {
+                        continue;
+                    }
+                    const WriteTracking m = write_tracker_os::arm(s.ranges[k].addr, s.ranges[k].size);
                     if (m == WriteTracking::none)
                     {
-                        for (size_t k = 0; k < s.modes.size(); ++k)
+                        for (size_t j = 0; j < k; ++j)
                         {
-                            write_tracker_os::disarm(s.ranges[k].addr, s.ranges[k].size, s.modes[k]);
+                            if (s.modes[j] != WriteTracking::producer)
+                            {
+                                write_tracker_os::disarm(s.ranges[j].addr, s.ranges[j].size, s.modes[j]);
+                            }
                         }
                         s.modes.clear();
-                        ok = false;
                         break;
                     }
-                    s.modes.push_back(m);
-                }
-                if (!ok)
-                {
-                    continue;
+                    s.modes[k] = m;
                 }
             }
         }
@@ -661,18 +747,23 @@ namespace ame::platform
             }
             s.live_epoch = epoch_;
             const WatchId id = next_id_++;
-            for (const WriteRange& r : s.ranges)
+            for (size_t k = 0; k < s.ranges.size(); ++k)
             {
+                const WriteRange& r = s.ranges[k];
                 const uint64_t r_end = r.addr + r.size;
+                if (s.modes[k] == WriteTracking::uffd_wp)
+                {
+                    addUffdEdgeLocked(r.addr, r_end, 1);
+                }
                 insertIndexEntryLocked(r.addr, r_end, id);
-                subtractInterval(hot_unwatched_gaps_, r.addr, r_end);
-                subtractInterval(seen_unwatched_gaps_, r.addr, r_end);
+                hot_unwatched_gaps_.subtract(r.addr, r_end);
+                seen_unwatched_gaps_.subtract(r.addr, r_end);
             }
             watches_.emplace(id, std::move(s));
             out_ids[i] = id;
             any_added = true;
         }
-        if (any_added)
+        if (any_added && any_os)
         {
             spans_dirty_ = true;
         }
@@ -693,7 +784,14 @@ namespace ame::platform
             {
                 continue;
             }
-            write_tracker_os::disarm(w.ranges[i].addr, w.ranges[i].size, w.modes[i]);
+            if (w.modes[i] != WriteTracking::producer)
+            {
+                write_tracker_os::disarm(w.ranges[i].addr, w.ranges[i].size, w.modes[i]);
+            }
+            if (w.modes[i] == WriteTracking::uffd_wp)
+            {
+                addUffdEdgeLocked(w.ranges[i].addr, w.ranges[i].addr + w.ranges[i].size, -1);
+            }
             eraseIndexEntryLocked(w.ranges[i].addr, w.ranges[i].addr + w.ranges[i].size, id);
         }
         pending_watches_.erase(id);
@@ -701,7 +799,7 @@ namespace ame::platform
         watches_.erase(it);
     }
 
-    bool WriteTracker::markOverlappingLocked(WatchId except, uint64_t addr, uint64_t size)
+    bool WriteTracker::markOverlappingLocked(WatchId except, uint64_t addr, uint64_t size, uint8_t cause)
     {
         if (size == 0)
         {
@@ -709,16 +807,29 @@ namespace ame::platform
         }
         const uint64_t end = (addr > UINT64_MAX - size) ? UINT64_MAX : (addr + size);
         bool matched = false;
-        forEachOverlappingEntryLocked(addr, end, [&](const BucketEntry& e) {
+        forEachOverlappingEntryLocked(addr, end, [&](const IndexEntry& e) {
             if (e.watch == except)
             {
                 return;
             }
             matched = true;
-            if (auto wit = watches_.find(e.watch); wit != watches_.end() && !wit->second.pending)
+            if (auto wit = watches_.find(e.watch); wit != watches_.end())
             {
-                wit->second.pending = true;
-                pending_watches_.insert(e.watch);
+                WatchState& w = wit->second;
+                // Reported writes are exact: a texture loaded next to this one in a shared page did not touch it.
+                if ((cause & (write_cause::producer | write_cause::reported)) != 0 &&
+                    std::none_of(w.exact.begin(), w.exact.end(), [&](const WriteRange& r) {
+                        return r.addr < end && r.addr + r.size > addr;
+                    }))
+                {
+                    return;
+                }
+                w.causes |= cause | primaryCause(w, addr, end - addr);
+                if (!w.pending)
+                {
+                    w.pending = true;
+                    pending_watches_.insert(e.watch);
+                }
             }
         });
         return matched;
@@ -728,7 +839,7 @@ namespace ame::platform
                                                 std::vector<Interval>* intervals_out) const
     {
         std::unordered_set<WatchId> seen;
-        forEachOverlappingEntryLocked(start, end, [&](const BucketEntry& e) {
+        forEachOverlappingEntryLocked(start, end, [&](const IndexEntry& e) {
             if (seen.insert(e.watch).second)
             {
                 watches_out.push_back(e.watch);
@@ -746,19 +857,19 @@ namespace ame::platform
         {
             return;
         }
-        if (intersectsInterval(seen_unwatched_gaps_, start, end))
+        if (seen_unwatched_gaps_.intersects(start, end))
         {
             // This unwatched gap range showed up dirty at least twice, so it is an actively written CPU buffer.
             // Remove WP immediately so future CPU writes take zero faults, and exclude it from gap bridging.
             write_tracker_os::unprotect(start, end - start);
-            subtractInterval(armed_intervals_, start, end);
-            subtractInterval(seen_unwatched_gaps_, start, end);
+            armed_intervals_.subtract(start, end);
+            seen_unwatched_gaps_.subtract(start, end);
             const uint64_t touch_lo = start > 0 ? start - 1 : 0;
             const uint64_t touch_hi = end < UINT64_MAX ? end + 1 : UINT64_MAX;
             if (hot_unwatched_gaps_.size() < kMaxHotUnwatchedGaps ||
-                intersectsInterval(hot_unwatched_gaps_, touch_lo, touch_hi))
+                hot_unwatched_gaps_.intersects(touch_lo, touch_hi))
             {
-                if (insertInterval(hot_unwatched_gaps_, start, end))
+                if (hot_unwatched_gaps_.insert(start, end))
                 {
                     spans_dirty_ = true;
                 }
@@ -771,7 +882,7 @@ namespace ame::platform
         {
             seen_unwatched_gaps_.clear();
         }
-        insertInterval(seen_unwatched_gaps_, start, end);
+        seen_unwatched_gaps_.insert(start, end);
     }
 
     void WriteTracker::pruneUnregisteredGapsLocked(uint64_t span_start, uint64_t span_end,
@@ -836,10 +947,10 @@ namespace ame::platform
         }
         for (const Interval& g : bad_gaps)
         {
-            subtractInterval(registered_regions_, g.start, g.end);
-            subtractInterval(armed_intervals_, g.start, g.end);
-            subtractInterval(hot_unwatched_gaps_, g.start, g.end);
-            subtractInterval(seen_unwatched_gaps_, g.start, g.end);
+            registered_regions_.subtract(g.start, g.end);
+            armed_intervals_.subtract(g.start, g.end);
+            hot_unwatched_gaps_.subtract(g.start, g.end);
+            seen_unwatched_gaps_.subtract(g.start, g.end);
             spans_dirty_ = true;
         }
     }
@@ -847,21 +958,22 @@ namespace ame::platform
     void WriteTracker::rebuildUffdSpansLocked()
     {
         merged_uffd_spans_.clear();
+        foldUffdEdgesLocked();
+        // Touching and overlapping watched ranges come out merged, so gaps are strictly separated.
         std::vector<Interval> ranges;
-        ranges.reserve(watches_.size());
-        for (const auto& [id, w] : watches_)
+        int64_t depth = 0;
+        uint64_t open = 0;
+        for (const auto& [addr, delta] : uffd_edges_)
         {
-            for (size_t i = 0; i < w.ranges.size(); ++i)
+            const int64_t before = depth;
+            depth += delta;
+            if (before == 0 && depth > 0)
             {
-                if (w.modes[i] != WriteTracking::uffd_wp)
-                {
-                    continue;
-                }
-                const WriteRange& r = w.ranges[i];
-                if (r.size > 0)
-                {
-                    ranges.push_back({r.addr, r.addr + r.size});
-                }
+                open = addr;
+            }
+            else if (before > 0 && depth == 0)
+            {
+                ranges.push_back({open, addr});
             }
         }
         if (ranges.empty())
@@ -869,24 +981,6 @@ namespace ame::platform
             spans_dirty_ = false;
             return;
         }
-        std::sort(ranges.begin(), ranges.end(), [](const Interval& a, const Interval& b) {
-            return a.start < b.start || (a.start == b.start && a.end < b.end);
-        });
-
-        // Collapse touching and overlapping watched ranges first so gaps are strictly separated.
-        size_t merged_n = 0;
-        for (const Interval& cur : ranges)
-        {
-            if (merged_n > 0 && cur.start <= ranges[merged_n - 1].end)
-            {
-                ranges[merged_n - 1].end = std::max(ranges[merged_n - 1].end, cur.end);
-            }
-            else
-            {
-                ranges[merged_n++] = cur;
-            }
-        }
-        ranges.resize(merged_n);
 
         const uint64_t page = write_tracker_os::pageSize();
         for (const Interval& cur : ranges)
@@ -897,8 +991,8 @@ namespace ame::platform
                 const uint64_t back_end = back.addr + back.size;
                 const uint64_t gap_size = cur.start - back_end;
                 if (gap_size <= kMaxBridgeGap && cur.end - back.addr <= kMaxBridgedSpanSize &&
-                    containsInterval(registered_regions_, back_end - page, cur.start + page) &&
-                    !intersectsInterval(hot_unwatched_gaps_, back_end, cur.start))
+                    registered_regions_.contains(back_end - page, cur.start + page) &&
+                    !hot_unwatched_gaps_.intersects(back_end, cur.start))
                 {
                     back.size = cur.end - back.addr;
                     back.bridged = true;
@@ -910,14 +1004,16 @@ namespace ame::platform
         spans_dirty_ = false;
     }
 
-    bool WriteTracker::collectLocked(WatchId id, WatchState& w, uint32_t* dead_detached, bool* had_failure)
+    bool WriteTracker::collectLocked(WatchId id, WatchState& w, uint32_t* dead_detached, bool* had_failure,
+                                     uint8_t* causes)
     {
         bool written = std::exchange(w.pending, false);
+        uint8_t found = std::exchange(w.causes, 0);
         pending_watches_.erase(id);
         std::vector<WriteRange> runs;
         for (size_t i = 0; i < w.ranges.size(); ++i)
         {
-            if (w.modes[i] == WriteTracking::none)
+            if (w.modes[i] == WriteTracking::none || w.modes[i] == WriteTracking::producer)
             {
                 continue;
             }
@@ -933,6 +1029,7 @@ namespace ame::platform
                 if (!write_tracker_os::collect(r.addr, r.size, w.modes[i], false, runs) || !runs.empty())
                 {
                     written = true;
+                    found |= write_cause::own | primaryCause(w, r.addr, r.size);
                 }
                 continue;
             }
@@ -945,24 +1042,30 @@ namespace ame::platform
                     *had_failure = true;
                 }
                 written = true;
-                markOverlappingLocked(id, r.addr, r.size);
+                found |= write_cause::lost | primaryCause(w, r.addr, r.size);
+                ++lost_ranges_;
+                markOverlappingLocked(id, r.addr, r.size, write_cause::lost);
                 const uint64_t r_end = r.addr + r.size;
                 if (rearmed)
                 {
                     if (w.modes[i] == WriteTracking::uffd_wp)
                     {
-                        insertInterval(armed_intervals_, r.addr, r_end);
+                        armed_intervals_.insert(r.addr, r_end);
                     }
                 }
                 else
                 {
                     // The underlying VMA was unmapped or cannot be re-registered: detach the dead range from
                     // the index and registered_regions_ so it cannot poison coalesced harvest() spans.
+                    if (w.modes[i] == WriteTracking::uffd_wp)
+                    {
+                        addUffdEdgeLocked(r.addr, r_end, -1);
+                    }
                     eraseIndexEntryLocked(r.addr, r_end, id);
-                    subtractInterval(registered_regions_, r.addr, r_end);
-                    subtractInterval(armed_intervals_, r.addr, r_end);
-                    subtractInterval(hot_unwatched_gaps_, r.addr, r_end);
-                    subtractInterval(seen_unwatched_gaps_, r.addr, r_end);
+                    registered_regions_.subtract(r.addr, r_end);
+                    armed_intervals_.subtract(r.addr, r_end);
+                    hot_unwatched_gaps_.subtract(r.addr, r_end);
+                    seen_unwatched_gaps_.subtract(r.addr, r_end);
                     w.modes[i] = WriteTracking::none;
                     w.degraded = true;
                     spans_dirty_ = true;
@@ -977,21 +1080,123 @@ namespace ame::platform
             {
                 if (w.modes[i] == WriteTracking::uffd_wp)
                 {
-                    insertInterval(armed_intervals_, run.addr, run.addr + run.size);
+                    armed_intervals_.insert(run.addr, run.addr + run.size);
                 }
                 written = true;
-                markOverlappingLocked(id, run.addr, run.size);
+                found |= write_cause::own | primaryCause(w, run.addr, run.size);
+                markOverlappingLocked(id, run.addr, run.size, write_cause::rearm);
             }
         }
         w.live_epoch = epoch_;
+        if (causes)
+        {
+            *causes = written ? found : 0;
+        }
         return written;
     }
 
-    bool WriteTracker::takeWritten(WatchId id)
+    bool WriteTracker::takeWritten(WatchId id, uint8_t* causes)
     {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
+        waitForScansLocked(lock);
         auto it = watches_.find(id);
-        return it != watches_.end() && collectLocked(id, it->second);
+        return it != watches_.end() && collectLocked(id, it->second, nullptr, nullptr, causes);
+    }
+
+    void WriteTracker::rearmBatch(std::span<const WatchId> ids)
+    {
+        if (ids.empty())
+        {
+            return;
+        }
+        std::unique_lock lock(mutex_);
+        if (mode_ != WriteTracking::uffd_wp)
+        {
+            for (const WatchId id : ids)
+            {
+                if (auto it = watches_.find(id); it != watches_.end())
+                {
+                    collectLocked(id, it->second);
+                }
+            }
+            return;
+        }
+        std::vector<Interval> spans;
+        for (const WatchId id : ids)
+        {
+            const auto it = watches_.find(id);
+            if (it == watches_.end())
+            {
+                continue;
+            }
+            const WatchState& w = it->second;
+            for (size_t i = 0; i < w.ranges.size(); ++i)
+            {
+                if (w.modes[i] == WriteTracking::uffd_wp)
+                {
+                    spans.push_back({w.ranges[i].addr, w.ranges[i].addr + w.ranges[i].size});
+                }
+            }
+        }
+        const bool unlocked = beginUnlockedScanLocked();
+        if (unlocked)
+        {
+            lock.unlock();
+        }
+        std::sort(spans.begin(), spans.end(), [](const Interval& a, const Interval& b) { return a.start < b.start; });
+        size_t n = 0;
+        for (const Interval& s : spans)
+        {
+            if (n > 0 && s.start <= spans[n - 1].end)
+            {
+                spans[n - 1].end = std::max(spans[n - 1].end, s.end);
+            }
+            else
+            {
+                spans[n++] = s;
+            }
+        }
+        spans.resize(n);
+
+        bool any_failed = false;
+        std::vector<WriteRange> runs;
+        for (const Interval& s : spans)
+        {
+            if (!write_tracker_os::collect(s.start, s.end - s.start, WriteTracking::uffd_wp, true, runs, false))
+            {
+                any_failed = true;
+            }
+        }
+        if (unlocked)
+        {
+            lock.lock();
+            endUnlockedScanLocked();
+        }
+
+        // As in harvest(): the runs found while re-arming are written for every watch over them.
+        for (const WriteRange& run : runs)
+        {
+            armed_intervals_.insert(run.addr, run.addr + run.size);
+            markOverlappingLocked(0, run.addr, run.size, write_cause::rearm);
+        }
+        for (const WatchId id : ids)
+        {
+            const auto it = watches_.find(id);
+            if (it == watches_.end())
+            {
+                continue;
+            }
+            if (any_failed)
+            {
+                // Remapped pages: let the per-watch path re-arm or detach each range.
+                collectLocked(id, it->second);
+                continue;
+            }
+            it->second.pending = false;
+            it->second.causes = 0;
+            it->second.live_epoch = epoch_;
+            pending_watches_.erase(id);
+        }
     }
 
     void WriteTracker::markWritten(std::span<const WriteRange> ranges)
@@ -1005,10 +1210,39 @@ namespace ame::platform
         {
             if (r.size > 0)
             {
-                markOverlappingLocked(0, r.addr, r.size);
+                markOverlappingLocked(0, r.addr, r.size, write_cause::reported);
             }
         }
     }
+
+    namespace
+    {
+        // The parts of [start, end) without uffd write protection tracking, found by halving down to 64 KiB.
+        void untrackedIntervals(uint64_t start, uint64_t end, std::vector<Interval>& out)
+        {
+            constexpr uint64_t kGranule = 64ull << 10;
+            if (end <= start || write_tracker_os::checkWpAsync(start, end - start))
+            {
+                return;
+            }
+            if (end - start <= kGranule)
+            {
+                if (!out.empty() && out.back().end == start)
+                {
+                    out.back().end = end;
+                }
+                else
+                {
+                    out.push_back({start, end});
+                }
+                return;
+            }
+            const uint64_t page = write_tracker_os::pageSize();
+            const uint64_t mid = start + ((end - start) / 2 & ~(page - 1));
+            untrackedIntervals(start, mid, out);
+            untrackedIntervals(mid, end, out);
+        }
+    } // namespace
 
     bool WriteTracker::harvest(std::vector<WatchId>& pending_out, HarvestStats* stats)
     {
@@ -1022,7 +1256,7 @@ namespace ame::platform
         }
         using Clock = std::chrono::steady_clock;
         const Clock::time_point t_lock_start = stats ? Clock::now() : Clock::time_point{};
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         if (stats)
         {
             stats->lock_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_lock_start).count();
@@ -1036,19 +1270,44 @@ namespace ame::platform
             stats->spans_scanned = static_cast<uint32_t>(merged_uffd_spans_.size());
         }
         const Clock::time_point t_scan_start = stats ? Clock::now() : Clock::time_point{};
-        std::vector<WriteRange> runs;
-        for (const UffdSpan& span : merged_uffd_spans_)
+        const std::vector<UffdSpan> spans = merged_uffd_spans_;
+        const bool unlocked = beginUnlockedScanLocked();
+        if (unlocked)
         {
-            runs.clear();
-            const bool ok = write_tracker_os::collect(span.addr, span.size, WriteTracking::uffd_wp, true, runs, false);
+            lock.unlock();
+        }
+        std::vector<WriteRange> runs;
+        std::vector<WriteRange> span_runs;
+        std::vector<size_t> runs_end(spans.size());
+        std::vector<uint8_t> span_ok(spans.size());
+        for (size_t i = 0; i < spans.size(); ++i)
+        {
+            span_runs.clear();
+            span_ok[i] = write_tracker_os::collect(spans[i].addr, spans[i].size, WriteTracking::uffd_wp, true,
+                                                   span_runs, false);
+            runs.insert(runs.end(), span_runs.begin(), span_runs.end());
+            runs_end[i] = runs.size();
+        }
+        if (unlocked)
+        {
+            lock.lock();
+            endUnlockedScanLocked();
+        }
+
+        size_t run_at = 0;
+        for (size_t i = 0; i < spans.size(); ++i)
+        {
+            const UffdSpan& span = spans[i];
+            const bool ok = span_ok[i] != 0;
             if (stats)
             {
-                stats->dirty_runs += static_cast<uint32_t>(runs.size());
+                stats->dirty_runs += static_cast<uint32_t>(runs_end[i] - run_at);
             }
-            for (const WriteRange& run : runs)
+            for (; run_at < runs_end[i]; ++run_at)
             {
-                insertInterval(armed_intervals_, run.addr, run.addr + run.size);
-                if (!markOverlappingLocked(0, run.addr, run.size))
+                const WriteRange& run = runs[run_at];
+                armed_intervals_.insert(run.addr, run.addr + run.size);
+                if (!markOverlappingLocked(0, run.addr, run.size, write_cause::scan))
                 {
                     if (stats)
                     {
@@ -1064,17 +1323,64 @@ namespace ame::platform
             {
                 continue;
             }
+            ++span_fallbacks_;
             if (stats)
             {
                 ++stats->span_fallbacks;
             }
-            // A VMA inside the coalesced span was remapped or unmapped and lost VM_UFFD_WP: snapshot overlapping
-            // watch IDs and intervals first (collectLocked may detach dead ranges), then scan each watch so only
-            // affected ranges are re-armed or detached.
+            // A VMA inside the coalesced span was remapped or unmapped and lost VM_UFFD_WP. The parts that kept their
+            // tracking are scanned as one; only the watches over the lost parts are read one by one (collectLocked
+            // re-arms or detaches their ranges), since that costs a registration each and reads as written.
             const uint64_t span_end = span.addr + span.size;
+            std::vector<Interval> lost;
+            untrackedIntervals(span.addr, span_end, lost);
+            if (lost.empty())
+            {
+                lost.push_back({span.addr, span_end});
+            }
+            uint64_t good_from = span.addr;
+            auto scan_good = [&](uint64_t start, uint64_t end) {
+                if (end <= start)
+                {
+                    return;
+                }
+                std::vector<WriteRange> good_runs;
+                if (!write_tracker_os::collect(start, end - start, WriteTracking::uffd_wp, true, good_runs, false))
+                {
+                    lost.push_back({start, end});
+                    return;
+                }
+                for (const WriteRange& run : good_runs)
+                {
+                    armed_intervals_.insert(run.addr, run.addr + run.size);
+                    if (!markOverlappingLocked(0, run.addr, run.size, write_cause::scan))
+                    {
+                        handleUnwatchedRunLocked(run.addr, run.addr + run.size);
+                    }
+                }
+            };
+            const size_t lost_found = lost.size();
+            for (size_t k = 0; k < lost_found; ++k)
+            {
+                const Interval iv = lost[k];
+                scan_good(good_from, iv.start);
+                good_from = iv.end;
+            }
+            scan_good(good_from, span_end);
             std::vector<WatchId> overlapping;
+            for (const Interval& iv : lost)
+            {
+                collectOverlappingLocked(iv.start, iv.end, overlapping, nullptr);
+            }
+            std::sort(overlapping.begin(), overlapping.end());
+            overlapping.erase(std::unique(overlapping.begin(), overlapping.end()), overlapping.end());
             std::vector<Interval> watched_intervals;
-            collectOverlappingLocked(span.addr, span_end, overlapping, span.bridged ? &watched_intervals : nullptr);
+            if (span.bridged)
+            {
+                std::vector<WatchId> unused;
+                collectOverlappingLocked(span.addr, span_end, unused, &watched_intervals);
+            }
+            fallback_collects_ += overlapping.size();
             if (stats)
             {
                 stats->fallback_watches += static_cast<uint32_t>(overlapping.size());
@@ -1088,9 +1394,11 @@ namespace ame::platform
                     continue;
                 }
                 bool watch_failed = false;
-                if (collectLocked(wid, wit->second, stats ? &stats->dead_detached : nullptr, &watch_failed))
+                uint8_t causes = 0;
+                if (collectLocked(wid, wit->second, stats ? &stats->dead_detached : nullptr, &watch_failed, &causes))
                 {
                     wit->second.pending = true;
+                    wit->second.causes |= causes;
                     pending_watches_.insert(wid);
                 }
                 if (watch_failed)
@@ -1107,6 +1415,7 @@ namespace ame::platform
         {
             stats->scan_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_scan_start).count();
         }
+        waitForScansLocked(lock);
         if (spans_dirty_)
         {
             rebuildUffdSpansLocked();
@@ -1115,7 +1424,7 @@ namespace ame::platform
         return true;
     }
 
-    bool WriteTracker::takePending(WatchId id)
+    bool WriteTracker::takePending(WatchId id, uint8_t* causes)
     {
         std::lock_guard lock(mutex_);
         auto it = watches_.find(id);
@@ -1124,8 +1433,20 @@ namespace ame::platform
             return false;
         }
         it->second.pending = false;
+        if (causes)
+        {
+            *causes = it->second.causes;
+        }
+        it->second.causes = 0;
         pending_watches_.erase(id);
         return true;
+    }
+
+    bool WriteTracker::isPending(WatchId id) const
+    {
+        std::lock_guard lock(mutex_);
+        const auto it = watches_.find(id);
+        return it != watches_.end() && it->second.pending;
     }
 
     void WriteTracker::nextEpoch()
@@ -1138,12 +1459,18 @@ namespace ame::platform
         std::vector<WriteRange> runs;
         for (auto& [id, w] : watches_)
         {
-            for (const WriteRange& r : w.ranges)
+            for (size_t i = 0; i < w.ranges.size(); ++i)
             {
+                const WriteRange& r = w.ranges[i];
+                if (w.modes[i] == WriteTracking::producer)
+                {
+                    continue;
+                }
                 runs.clear();
                 if (!write_tracker_os::collect(r.addr, r.size, WriteTracking::soft_dirty, false, runs) ||
                     !runs.empty())
                 {
+                    w.causes |= write_cause::epoch | primaryCause(w, r.addr, r.size);
                     w.pending = true;
                     pending_watches_.insert(id);
                     break;
@@ -1164,5 +1491,26 @@ namespace ame::platform
     {
         std::lock_guard lock(mutex_);
         return merged_uffd_spans_.size();
+    }
+
+    WriteTracker::Counters WriteTracker::counters() const
+    {
+        std::lock_guard lock(mutex_);
+        Counters c{};
+        c.watches = watches_.size();
+        for (const auto& [id, w] : watches_)
+        {
+            c.ranges += w.ranges.size();
+            for (const WriteRange& r : w.ranges)
+            {
+                c.watched_bytes += r.size;
+            }
+        }
+        c.spans = merged_uffd_spans_.size();
+        c.pending = pending_watches_.size();
+        c.span_fallbacks = span_fallbacks_;
+        c.fallback_collects = fallback_collects_;
+        c.lost_ranges = lost_ranges_;
+        return c;
     }
 } // namespace ame::platform

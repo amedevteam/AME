@@ -143,9 +143,9 @@ namespace ame::shader
         // 4 x 8-bit dot products as OpSDot/OpUDot(AccSat) (SPV_KHR_integer_dot_product, a required Vulkan 1.3
         // feature) instead of per-byte multiplies.
         bool integer_dot_product{true};
-        // gather4_l / gather4_b as OpImageGather with Lod / Bias (VK_AMD_texture_gather_bias_lod). Without it,
-        // gather4_l is emulated with four explicit-LOD samples at the footprint's texel centers (see emitImageOp)
-        // and gather4_b is unsupported.
+        // gather4_l / gather4 / gather4_b as OpImageGather with Lod / Bias (VK_AMD_texture_gather_bias_lod).
+        // Without it, they are emulated with four explicit-LOD samples at the footprint's texel centers (the
+        // implicit LOD from OpImageQueryLod; see emitImageOp), and the compare forms are unsupported.
         bool gather_bias_lod_amd{false};
         // {buffer,global}_atomic_fmin/fmax[_x2] as OpAtomicFMin/FMaxEXT (VK_EXT_shader_atomic_float2
         // shaderBufferFloat{32,64}AtomicMinMax). Only exact where the driver lowers them to the RDNA2 instruction in
@@ -167,11 +167,23 @@ namespace ame::shader
         // their own thread, as on a wave with one lane launched. Lane shuffles still need the wave. Off where the
         // translation must match full waves bit for bit (the hardware oracle).
         bool per_thread_wave_ops{false};
+        // SPV_KHR_maximal_reconvergence (VK_KHR_shader_maximal_reconvergence): wave32 compute programs whose lanes
+        // do interact still run one lane per invocation with per-thread control flow, their wave operations as
+        // subgroup operations over the invocations that are active, which maximal reconvergence makes the lanes
+        // EXEC holds. Needs requiredSubgroupSize 32. AME_SHADER_SIMT=0 disables it.
+        bool maximal_reconvergence{false};
+        // Compute through the typed per-thread IR (shader/tir.hpp): kShaderIrEnvironment follows AME_SHADER_IR_CS,
+        // kShaderIrOff always uses the emitter, kShaderIrOn the IR where it supports the program.
+        uint8_t compute_ir{0};
         // Typed buffer accesses whose format comes from the V# at run time as uniform / storage texel buffers.
         // Without it they become storage buffers and the conversion is done in the shader, from the V# words the
         // runtime copies into the typed buffer table (lowerTypedBuffersToStorage, typed_buffer_table_layout).
         bool texel_buffers{true};
     };
+
+    constexpr uint8_t kShaderIrEnvironment = 0;
+    constexpr uint8_t kShaderIrOff = 1;
+    constexpr uint8_t kShaderIrOn = 2;
 
     // Compute push-constant layout:
     //   dwords 0..15:  COMPUTE_USER_DATA_0..15
@@ -227,6 +239,11 @@ namespace ame::shader
         // The module runs each invocation as a lane alone in its wave and uses no subgroup operation, so it does not
         // depend on subgroup_size or on full subgroups (any wave size, both false above).
         bool per_thread{false};
+        // One lane per invocation with per-thread control flow, wave operations as subgroup operations over the
+        // active invocations (TargetFeatures::maximal_reconvergence): needs subgroup_size and full subgroups.
+        bool simt{false};
+        bool tir{false};           // translated through the typed per-thread IR (AME_SHADER_IR_CS)
+        std::string tir_decline{}; // why the IR path was not taken (empty when it was, or was not tried)
     };
 
     std::optional<CompiledSpirv> compileGfx10Compute(std::span<const uint32_t> code,

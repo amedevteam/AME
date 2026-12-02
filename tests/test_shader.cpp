@@ -12,6 +12,7 @@
 #include "shader/spirv_ssa.hpp"
 #include "shader/spirv_validate.hpp"
 #include "shader/structurize.hpp"
+#include "shader/tir.hpp"
 #include "shader/xbox_container.hpp"
 
 #include <spirv/unified1/spirv.hpp>
@@ -27,6 +28,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace
@@ -985,8 +988,9 @@ namespace
             ok &= compileAndValidateCase("mimg_cube_fma_mix_cmp_class", cube_code);
         }
 
-        // 19b. MIMG LOD clamp (MinLod), cube gradients, constant sample offsets, gather4_l / gather4_l_o (portable
-        //      fallback and VK_AMD_texture_gather_bias_lod), integer dot products; a T# both sampled and stored.
+        // 19b. MIMG LOD clamp (MinLod), cube gradients, constant sample offsets, gather4_l / gather4_l_o / implicit
+        //      gather4 / gather4_b_o (portable fallback and VK_AMD_texture_gather_bias_lod), integer dot products; a
+        //      T# both sampled and stored.
         {
             const std::vector<uint32_t> lod_code = {
                 0x7E080D00u,                                        // v_cvt_f32_u32_e32 v4, v0
@@ -1004,6 +1008,8 @@ namespace
                 0xF0DC0F0Au, 0x00821402u, 0x00000504u,              // image_sample_lz_o v[20:23], [v2, v4, v5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
                 0xF110010Au, 0x00821804u, 0x00000705u,              // image_gather4_l v[24:27], [v4, v5, v7], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D
                 0xF150020Au, 0x00821C02u, 0x00070504u,              // image_gather4_l_o v[28:31], [v2, v4, v5, v7], s[8:15], s[16:19] dmask:0x2 dim:SQ_RSRC_IMG_2D
+                0xF100010Au, 0x00821804u, 0x00000005u,              // image_gather4 v[24:27], [v4, v5], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D
+                0xF154040Au, 0x00821C02u, 0x00050406u,              // image_gather4_b_o v[28:31], [v2, v6, v4, v5], s[8:15], s[16:19] dmask:0x4 dim:SQ_RSRC_IMG_2D
                 0xCC16C020u, 0x1C0A0300u,                           // v_dot4_i32_i8 v32, v0, v1, v2 clamp
                 0x1A400101u,                                        // v_dot4c_i32_i8 v32, v1, v0
                 0xBF810000u,                                        // s_endpgm
@@ -3018,6 +3024,796 @@ namespace
         }
         return ok;
     }
+
+    // A wave64 lane reading the LDS slot lane + 32 wrote, with and without an s_barrier between them. Without
+    // one the program relies on the wave's LDS operations running in order: half waves would put the writer in
+    // another subgroup (CS_AlphaTransmissionBlurGaussianY), so it must stay one dual-banked subgroup with a
+    // subgroup barrier after the write.
+    bool testWave64LdsLockstep()
+    {
+        bool ok = true;
+        for (const bool with_barrier : {false, true})
+        {
+            std::vector<uint32_t> code = {
+                0x34020082u,              // v_lshlrev_b32_e32 v1, 2, v0
+                0xDC308000u, 0x02000001u, // global_load_dword v2, v1, s[0:1]
+                0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+                0xD8340010u, 0x00000201u, // ds_write_b32 v1, v2 offset:16
+            };
+            if (with_barrier)
+            {
+                code.push_back(0xBF8A0000u); // s_barrier
+            }
+            code.insert(code.end(), {
+                0xD8D80090u, 0x04000001u, // ds_read_b32 v4, v1 offset:144 (lane + 32)
+                0xBF8C007Fu,              // s_waitcnt lgkmcnt(0)
+                0xDC708000u, 0x00020401u, // global_store_dword v1, v4, s[2:3]
+                0xBF810000u,              // s_endpgm
+            });
+            const std::string label = with_barrier ? "wave64_lds_barrier_half_wave" : "wave64_lds_lockstep_dual";
+            CompileOptions opts{};
+            opts.wave32 = false;
+            opts.workgroup_size = {64u, 1u, 1u};
+            opts.lds_bytes = 512u;
+            opts.features.subgroup64 = false;
+            opts.features.per_thread = false; // the barrier variant would run per thread
+            std::string err;
+            const auto compiled = compileGfx10Compute(code, opts, &err);
+            if (!compiled || !validateSpirvWithTool(compiled->words, label))
+            {
+                std::cerr << "[FAIL] " << label << ": compile/validate failed: " << err << "\n";
+                ok = false;
+                continue;
+            }
+            uint32_t control_barriers = 0;
+            const auto& w = compiled->words;
+            for (size_t i = 5; i < w.size();)
+            {
+                const uint16_t wc = static_cast<uint16_t>(w[i] >> 16);
+                if (wc == 0) break;
+                if (static_cast<uint16_t>(w[i] & 0xFFFFu) == spv::OpControlBarrier) ++control_barriers;
+                i += wc;
+            }
+            // With the barrier: the s_barrier's workgroup barrier only. Without: the subgroup barrier after the write.
+            const bool layout_ok = with_barrier ? (compiled->half_wave && !compiled->dual_bank)
+                                                : (compiled->dual_bank && !compiled->half_wave);
+            if (!layout_ok || control_barriers != 1u)
+            {
+                std::cerr << "[FAIL] " << label << ": half_wave=" << compiled->half_wave
+                          << " dual_bank=" << compiled->dual_bank << " control_barriers=" << control_barriers << "\n";
+                ok = false;
+            }
+        }
+        if (ok)
+        {
+            std::cout << "[PASS] wave64_lds_lockstep (barrier-less LDS exchange stays dual-banked and synced, "
+                         "s_barrier allows half waves)\n";
+        }
+        return ok;
+    }
+
+    // Typed per-thread IR (shader/tir.hpp): passes on hand-built functions, then lowering through
+    // compileGraphicsStage with the IR switched on, compared with the emitter's module.
+    namespace tir_case
+    {
+        using namespace ame::shader::tir;
+
+        uint32_t spv(Function& fn, uint32_t block, uint32_t opcode, Type t, std::vector<uint32_t> ops)
+        {
+            return fn.add(Op::spv, t, block, std::move(ops), opcode);
+        }
+
+        uint32_t out(Function& fn, uint32_t block, uint32_t value, uint32_t comp = 0)
+        {
+            return fn.add(Op::output, kVoid, block, {fn.constB1(true), value}, static_cast<uint32_t>(OutputKind::mrt), 0u,
+                          comp);
+        }
+
+        bool check(bool cond, std::string_view name, const Function& fn)
+        {
+            if (cond)
+            {
+                std::cout << "[PASS] " << name << "\n";
+                return true;
+            }
+            std::cerr << "[FAIL] " << name << "\n" << dump(fn) << "\n";
+            return false;
+        }
+
+        // Interface decorations (locations, built-ins, descriptor slots) of a module, as text lines.
+        std::vector<std::string> interfaceLines(const std::vector<uint32_t>& words)
+        {
+            std::vector<std::string> lines;
+            const std::string text = ame::shader::disassembleSpirv(words);
+            size_t at = 0;
+            while (at < text.size())
+            {
+                const size_t end = std::min(text.find('\n', at), text.size());
+                const std::string line = text.substr(at, end - at);
+                if (line.find("OpDecorate") != std::string::npos &&
+                    (line.find("Location") != std::string::npos || line.find("BuiltIn") != std::string::npos ||
+                     line.find("DescriptorSet") != std::string::npos || line.find(" Binding") != std::string::npos ||
+                     line.find("Flat") != std::string::npos || line.find("NoPerspective") != std::string::npos ||
+                     line.find("Centroid") != std::string::npos))
+                {
+                    lines.push_back(line);
+                }
+                at = end + 1;
+            }
+            std::sort(lines.begin(), lines.end());
+            return lines;
+        }
+    } // namespace tir_case
+
+    bool testTir()
+    {
+        using namespace tir_case;
+        bool ok = true;
+
+        // 1. Simplify: a bitcast round trip disappears; lane 0's bit of `live & ~exec` (two selects of constants
+        //    combined as words) becomes `a && !b`.
+        {
+            Function fn{};
+            fn.blocks.resize(1);
+            const uint32_t x = fn.add(Op::attr, kF32, 0, {}, 0, 0, 0);
+            const uint32_t u = spv(fn, 0, spv::OpBitcast, kU32, {x});
+            const uint32_t f = spv(fn, 0, spv::OpBitcast, kF32, {u});
+            const uint32_t o1 = out(fn, 0, f);
+            const uint32_t a = fn.add(Op::helper, kB1, 0);
+            const uint32_t b = fn.add(Op::front_facing, kB1, 0);
+            const uint32_t sa = spv(fn, 0, spv::OpSelect, kU32, {a, fn.constU32(1u), fn.constU32(0u)});
+            const uint32_t sb = spv(fn, 0, spv::OpSelect, kU32, {b, fn.constU32(0xFFFFFFFEu), fn.constU32(0xFFFFFFFFu)});
+            const uint32_t w = spv(fn, 0, spv::OpBitwiseAnd, kU32, {sa, sb});
+            const uint32_t bit = spv(fn, 0, spv::OpBitwiseAnd, kU32, {w, fn.constU32(1u)});
+            const uint32_t ne = spv(fn, 0, spv::OpINotEqual, kB1, {bit, fn.constU32(0u)});
+            const uint32_t o2 = out(fn, 0, spv(fn, 0, spv::OpSelect, kF32, {ne, fn.constF32(1.0f), fn.constF32(0.0f)}), 1u);
+            optimize(fn);
+            const Inst& sel = fn.at(fn.at(o2).operands[1]);
+            const Inst& cond = fn.at(sel.operands[0]);
+            const bool good = fn.at(o1).operands[1] == x && cond.op == Op::spv && cond.a == spv::OpLogicalAnd &&
+                              cond.operands[0] == a && fn.at(cond.operands[1]).a == spv::OpLogicalNot &&
+                              fn.at(cond.operands[1]).operands[0] == b;
+            ok &= check(good, "tir_simplify_bitcast_and_mask_words", fn);
+        }
+
+        // 2. Phi retyping: f32 values carried across a merge as the u32 register default come out as an f32 phi
+        //    with no bitcast left.
+        {
+            Function fn{};
+            fn.blocks.resize(4);
+            const uint32_t c = fn.add(Op::helper, kB1, 0);
+            fn.blocks[0].succ = {1u, 2u};
+            fn.blocks[0].cond = c;
+            fn.addEdge(0, 1);
+            fn.addEdge(0, 2);
+            const uint32_t u1 = spv(fn, 1, spv::OpBitcast, kU32, {fn.add(Op::attr, kF32, 1, {}, 0, 0, 0)});
+            const uint32_t u2 = spv(fn, 2, spv::OpBitcast, kU32, {fn.add(Op::attr, kF32, 2, {}, 0, 1, 0)});
+            fn.blocks[1].succ = {3u, kNone};
+            fn.blocks[2].succ = {3u, kNone};
+            fn.addEdge(1, 3);
+            fn.addEdge(2, 3);
+            const uint32_t phi = fn.add(Op::phi, kU32, 3, {u1, u2});
+            const uint32_t o = out(fn, 3, spv(fn, 3, spv::OpBitcast, kF32, {phi}));
+            optimize(fn);
+            bool bitcasts = false;
+            for (const Block& bl : fn.blocks)
+            {
+                for (const uint32_t v : bl.insts) bitcasts |= fn.at(v).op == Op::spv && fn.at(v).a == spv::OpBitcast;
+            }
+            const bool good = !bitcasts && fn.at(o).operands[1] == phi && fn.at(phi).type == kF32 && verify(fn).empty();
+            ok &= check(good, "tir_phi_retype", fn);
+        }
+
+        // 3. Branch facts: below the edge `c` took, `c` is true, so a select on it folds and a second branch on it
+        //    becomes a jump (its other target unreachable).
+        {
+            Function fn{};
+            fn.blocks.resize(5);
+            const uint32_t c = fn.add(Op::helper, kB1, 0);
+            const uint32_t x = fn.add(Op::attr, kF32, 0, {}, 0, 0, 0);
+            const uint32_t y = fn.add(Op::attr, kF32, 0, {}, 0, 1, 0);
+            fn.blocks[0].succ = {1u, 2u};
+            fn.blocks[0].cond = c;
+            fn.addEdge(0, 1);
+            fn.addEdge(0, 2);
+            const uint32_t s = spv(fn, 1, spv::OpSelect, kF32, {c, x, y});
+            const uint32_t o = out(fn, 1, s);
+            fn.blocks[1].succ = {3u, 4u};
+            fn.blocks[1].cond = c;
+            fn.addEdge(1, 3);
+            fn.addEdge(1, 4);
+            optimize(fn);
+            const bool good = fn.at(o).operands[1] == x && fn.blocks[1].succ[1] == kNone && fn.blocks[1].succ[0] == 3u &&
+                              !fn.blocks[4].reachable && fn.blocks[2].reachable;
+            ok &= check(good, "tir_branch_facts_fold", fn);
+        }
+
+        // 4. Value numbering across dominating blocks, dead code removal.
+        {
+            Function fn{};
+            fn.blocks.resize(2);
+            const uint32_t x = fn.add(Op::attr, kF32, 0, {}, 0, 0, 0);
+            const uint32_t y = fn.add(Op::attr, kF32, 0, {}, 0, 1, 0);
+            const uint32_t a1 = spv(fn, 0, spv::OpFAdd, kF32, {x, y});
+            const uint32_t dead = spv(fn, 0, spv::OpFMul, kF32, {x, y});
+            fn.blocks[0].succ = {1u, kNone};
+            fn.addEdge(0, 1);
+            const uint32_t a2 = spv(fn, 1, spv::OpFAdd, kF32, {x, y});
+            const uint32_t o = out(fn, 1, a2);
+            optimize(fn);
+            const bool good = fn.at(o).operands[1] == a1 && fn.at(dead).op == Op::nop && fn.at(a2).op == Op::nop;
+            ok &= check(good, "tir_value_numbering_dce", fn);
+        }
+
+        // 4b. Carries: a constant IAddCarry folds, and so does the carry of a sum its operands' bounds keep below
+        //     2^32 (the high word of a code table address stays the s_getpc_b64 constant); an unbounded one stays.
+        {
+            Function fn{};
+            fn.blocks.resize(1);
+            const Type pair{Scalar::u32pair, 1u};
+            auto part = [&](uint32_t p, uint32_t k) {
+                const uint32_t e = spv(fn, 0, spv::OpCompositeExtract, kU32, {p});
+                fn.at(e).lits = {k};
+                return e;
+            };
+            auto store = [&](uint32_t idx, uint32_t val) { fn.add(Op::buf_store, kVoid, 0, {fn.constB1(true), idx, val}); };
+            const uint32_t x = fn.add(Op::user_data, kU32, 0, {}, 0);
+            const uint32_t kp = spv(fn, 0, spv::OpIAddCarry, pair, {fn.constU32(0xFFFFFFFFu), fn.constU32(2u)});
+            store(part(kp, 0), part(kp, 1));
+            const uint32_t small = spv(fn, 0, spv::OpShiftLeftLogical, kU32, {spv(fn, 0, spv::OpBitwiseAnd, kU32, {x, fn.constU32(1u)}), fn.constU32(3u)});
+            const uint32_t bp = spv(fn, 0, spv::OpIAddCarry, pair, {small, fn.constU32(0xFFFFFFF7u)});
+            store(part(bp, 0), part(bp, 1));
+            const uint32_t up = spv(fn, 0, spv::OpIAddCarry, pair, {x, fn.constU32(0xFFFFFFF7u)});
+            const uint32_t unbounded = part(up, 1);
+            store(fn.constU32(0u), unbounded);
+            simplify(fn);
+            std::vector<const Inst*> stores;
+            for (const uint32_t v : fn.blocks[0].insts)
+            {
+                if (fn.at(v).op == Op::buf_store) stores.push_back(&fn.at(v));
+            }
+            const Inst& sum = fn.at(stores[1]->operands[1]);
+            const bool good = stores.size() == 3u && fn.constBits(stores[0]->operands[1]) == 1u &&
+                              fn.constBits(stores[0]->operands[2]) == 1u && fn.constBits(stores[1]->operands[2]) == 0u &&
+                              sum.op == Op::spv && sum.a == spv::OpIAdd && stores[2]->operands[2] == unbounded &&
+                              verify(fn).empty();
+            ok &= check(good, "tir_carry_bounds_fold", fn);
+        }
+
+        // 4c. Loads of one address share a value unless a write of the invocation can come between them: a store
+        //     in between, or in a loop the second load follows. A loop without writes keeps them shared.
+        {
+            for (const bool write_in_loop : {false, true})
+            {
+                Function fn{};
+                fn.blocks.resize(4); // 0 -> 1 (loop header) -> 2 (body) -> 1, 1 -> 3
+                const uint32_t t = fn.constB1(true);
+                const uint32_t idx = fn.constU32(5u);
+                const uint32_t l0 = fn.add(Op::buf_load, kU32, 0, {t, idx});
+                const uint32_t l1 = fn.add(Op::buf_load, kU32, 0, {t, idx});
+                fn.add(Op::buf_store, kVoid, 0, {t, fn.constU32(9u), l1});
+                const uint32_t l2 = fn.add(Op::buf_load, kU32, 0, {t, idx});
+                fn.blocks[0].succ = {1u, kNone};
+                fn.addEdge(0, 1);
+                const uint32_t c = fn.add(Op::helper, kB1, 1);
+                fn.blocks[1].succ = {2u, 3u};
+                fn.blocks[1].cond = c;
+                fn.addEdge(1, 2);
+                fn.addEdge(1, 3);
+                if (write_in_loop) fn.add(Op::buf_store, kVoid, 2, {t, fn.constU32(7u), fn.constU32(1u)});
+                fn.blocks[2].succ = {1u, kNone};
+                fn.addEdge(2, 1);
+                const uint32_t l3 = fn.add(Op::buf_load, kU32, 3, {t, idx});
+                fn.add(Op::buf_store, kVoid, 3, {t, l0, l3});
+                fn.add(Op::buf_store, kVoid, 3, {t, l2, l2});
+                valueNumber(fn);
+                const bool l3_kept = fn.at(l3).op != Op::nop;
+                const bool good = fn.at(l1).op == Op::nop && fn.at(l2).op != Op::nop && l3_kept == write_in_loop &&
+                                  verify(fn).empty();
+                ok &= check(good, write_in_loop ? "tir_load_numbering_loop_write" : "tir_load_numbering_loop", fn);
+            }
+        }
+
+        // 5. Lowering: a PS that branches around an EXEC-masked write (v_cmp, s_and_saveexec, s_cbranch_execz,
+        //    s_or_b64 exec) takes the IR path; inside the region EXEC is known set, so the write needs no select,
+        //    and the module declares the emitter's interface.
+        {
+            using namespace gfx_enc;
+            using ame::shader::HwStage;
+            using ame::shader::NativeProgram;
+            NativeProgram p{};
+            p.stage = HwStage::ps;
+            p.wave32 = false;
+            p.graphics.d3d_shader_kind = 0;
+            p.graphics.spi_ps_input_addr = 0x300; // POS_X, POS_Y: v0, v1
+            p.graphics.cb_shader_mask = 0xF;
+            p.graphics.input_signature = {sig("SV_Position", 0, 1)};
+            p.graphics.export_patch_dwords = 2;
+            p.graphics.mrt_patches[0].offset_dwords = 5;
+            p.graphics.mrt_patches[0].variants[ame::shader::kPsExportVariant32Abgr] = {exp(0, 0xF, true, true),
+                                                                                       vsrc(0, 1, 0, 1)};
+            p.code = {
+                0x7C000000u | (0x04u << 17) | (1u << 9) | (kVgprSrc + 0u), // v_cmp_gt_f32 vcc, v0, v1
+                0xBE800000u | (2u << 16) | (0x24u << 8) | 106u,            // s_and_saveexec_b64 s[2:3], vcc
+                0xBF800000u | (0x08u << 16) | 1u,                          // s_cbranch_execz +1
+                vop1(1, 0, kOneF),                                         // v_mov_b32 v0, 1.0
+                0x80000000u | (0x11u << 23) | (126u << 16) | (2u << 8) | 126u, // s_or_b64 exec, exec, s[2:3]
+                kNop, kNop,                                                // MRT0 export patch site
+                kEndpgm,
+            };
+            ame::shader::GraphicsCompileOptions on{};
+            on.shader_ir = ame::shader::kShaderIrOn;
+            ame::shader::GraphicsCompileOptions off{};
+            off.shader_ir = ame::shader::kShaderIrOff;
+            auto ir = compileGfxCase(p, "tir_ps_exec_region", on);
+            auto ref = compileGfxCase(p, "tir_ps_exec_region_reference", off);
+            bool good = ir.has_value() && ref.has_value() && ir->tir && !ref->tir;
+            if (good)
+            {
+                const std::string text = ame::shader::disassembleSpirv(ir->spirv);
+                // The only selects left are the four exports' (EXEC is !helper without s_wqm); v0 merges as an f32
+                // phi of its value before the region and 1.0.
+                size_t selects = 0;
+                for (size_t at = text.find("OpSelect "); at != std::string::npos; at = text.find("OpSelect ", at + 1)) ++selects;
+                good = selects == 4u && text.find("OpPhi %float") != std::string::npos &&
+                       text.find("OpSelectionMerge") != std::string::npos &&
+                       interfaceLines(ir->spirv) == interfaceLines(ref->spirv) && ir->spirv.size() < ref->spirv.size();
+                if (!good) std::cerr << text << "\n";
+            }
+            if (good) std::cout << "[PASS] tir_ps_exec_region\n";
+            else std::cerr << "[FAIL] tir_ps_exec_region (" << (ir ? ir->tir_decline : std::string("no module")) << ")\n";
+            ok &= good;
+        }
+
+        // 6. A hardware VS with the fetch-shader call through the IR: same interface as the emitter's.
+        {
+            using namespace gfx_enc;
+            using ame::shader::HwStage;
+            using ame::shader::NativeProgram;
+            NativeProgram p{};
+            p.stage = HwStage::vs;
+            p.wave32 = false;
+            p.graphics.d3d_shader_kind = 1;
+            p.graphics.vs_inputs = {{6, 0, 0xF, 4, 3}};
+            p.graphics.outputs = {{6, 1, 0, 1, 0, 3}};
+            p.graphics.input_signature = {sig("POSITION", 0)};
+            p.graphics.output_signature = {sig("SV_Position", 0, 1), sig("TEXCOORD", 1)};
+            p.code = {
+                0xBE822104u,                          // s_swappc_b64 s[2:3], s[4:5]
+                vop1(6, 1, kVgprSrc + 0),             // v_cvt_f32_u32 v1, v0
+                exp(12, 0xF, true), vsrc(4, 5, 6, 7), // exp pos0 v4, v5, v6, v7 done
+                exp(32, 0x3, false), vsrc(1, 1),      // exp param0 v1, v1, off, off
+                kEndpgm,
+            };
+            ame::shader::GraphicsCompileOptions on{};
+            on.shader_ir = ame::shader::kShaderIrOn;
+            ame::shader::GraphicsCompileOptions off{};
+            off.shader_ir = ame::shader::kShaderIrOff;
+            auto ir = compileGfxCase(p, "tir_vs_fetch", on);
+            auto ref = compileGfxCase(p, "tir_vs_fetch_reference", off);
+            const bool good = ir.has_value() && ref.has_value() && ir->tir &&
+                              interfaceLines(ir->spirv) == interfaceLines(ref->spirv) &&
+                              ir->interface.outputs.size() == ref->interface.outputs.size();
+            if (good) std::cout << "[PASS] tir_vs_fetch\n";
+            else std::cerr << "[FAIL] tir_vs_fetch (" << (ir ? ir->tir_decline : std::string("no module")) << ")\n";
+            ok &= good;
+        }
+
+        // 7. A PS reading and writing typed buffers whose V#s come from a descriptor table (format known only at run
+        //    time), without texel buffers (NVIDIA): the IR calls the shared typed_load / typed_encode helpers as the
+        //    emitter does.
+        {
+            using namespace gfx_enc;
+            using ame::shader::HwStage;
+            using ame::shader::NativeProgram;
+            NativeProgram p{};
+            p.stage = HwStage::ps;
+            p.wave32 = false;
+            p.root_layout.resize(1);
+            p.root_layout[0].root_type = 3u;
+            p.root_layout[0].first_user_data_dword = 0u;
+            p.graphics.d3d_shader_kind = 0;
+            p.graphics.spi_ps_input_addr = 0x300; // POS_X, POS_Y: v0, v1
+            p.graphics.cb_shader_mask = 0xF;
+            p.graphics.input_signature = {sig("SV_Position", 0, 1)};
+            p.graphics.export_patch_dwords = 2;
+            p.graphics.mrt_patches[0].offset_dwords = 10;
+            p.graphics.mrt_patches[0].variants[ame::shader::kPsExportVariant32Abgr] = {exp(0, 0xF, true, true),
+                                                                                       vsrc(8, 8, 8, 8)};
+            p.code = {
+                0xF4080600u, 0xFA000020u, // s_load_dwordx4 s[24:27], s[0:1], 0x20
+                0xF4080700u, 0xFA000030u, // s_load_dwordx4 s[28:31], s[0:1], 0x30
+                0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+                vop1(7, 1, kVgprSrc + 0), // v_cvt_u32_f32 v1, v0
+                0xE0002000u, 0x80060801u, // buffer_load_format_x v8, v1, s[24:27], 0 idxen
+                0xE01C2000u, 0x80070201u, // buffer_store_format_xyzw v[2:5], v1, s[28:31], 0 idxen
+                kNop, kNop,               // MRT0 export patch site
+                kEndpgm,
+            };
+            ame::shader::GraphicsCompileOptions on{};
+            on.shader_ir = ame::shader::kShaderIrOn;
+            on.features.texel_buffers = false;
+            ame::shader::GraphicsCompileOptions off = on;
+            off.shader_ir = ame::shader::kShaderIrOff;
+            auto ir = compileGfxCase(p, "tir_ps_typed_runtime", on);
+            auto ref = compileGfxCase(p, "tir_ps_typed_runtime_reference", off);
+            bool good = ir.has_value() && ref.has_value() && ir->tir && !ref->tir;
+            if (good)
+            {
+                const std::string text = ame::shader::disassembleSpirv(ir->spirv);
+                good = text.find("OpName %typed_load \"typed_load\"") != std::string::npos &&
+                       text.find("OpName %typed_decode \"typed_decode\"") != std::string::npos &&
+                       text.find("OpName %typed_encode \"typed_encode\"") != std::string::npos &&
+                       interfaceLines(ir->spirv) == interfaceLines(ref->spirv);
+                if (!good) std::cerr << text << "\n";
+            }
+            if (good) std::cout << "[PASS] tir_ps_typed_runtime\n";
+            else std::cerr << "[FAIL] tir_ps_typed_runtime (" << (ir ? ir->tir_decline : std::string("no module")) << ")\n";
+            ok &= good;
+        }
+
+        // 8. SGPR spills to the lanes of a VGPR nothing else uses: each written lane is a scalar of its own, so the
+        //    reloaded values fold to the constants that were spilled (a lane never written reads 0).
+        {
+            using namespace gfx_enc;
+            using ame::shader::HwStage;
+            using ame::shader::NativeProgram;
+            NativeProgram p{};
+            p.stage = HwStage::ps;
+            p.wave32 = false;
+            p.graphics.d3d_shader_kind = 0;
+            p.graphics.spi_ps_input_addr = 0x300; // POS_X, POS_Y: v0, v1
+            p.graphics.cb_shader_mask = 0xF;
+            p.graphics.input_signature = {sig("SV_Position", 0, 1)};
+            p.graphics.export_patch_dwords = 2;
+            p.graphics.mrt_patches[0].offset_dwords = 14;
+            p.graphics.mrt_patches[0].variants[ame::shader::kPsExportVariant32Abgr] = {exp(0, 0xF, true, true),
+                                                                                       vsrc(4, 5, 6, 0)};
+            p.code = {
+                0xBE8503FFu, 0x3F800000u, // s_mov_b32 s5, 1.0
+                0xBE8603FFu, 0x40000000u, // s_mov_b32 s6, 2.0
+                0xD7610002u, 0x00010605u, // v_writelane_b32 v2, s5, 3
+                0xD7610002u, 0x00015E06u, // v_writelane_b32 v2, s6, 47
+                0xD7600007u, 0x00010702u, // v_readlane_b32 s7, v2, 3
+                0xD7600008u, 0x00015F02u, // v_readlane_b32 s8, v2, 47
+                0x7E080207u,              // v_mov_b32 v4, s7
+                0x7E0A0208u,              // v_mov_b32 v5, s8
+                kNop, kNop,               // MRT0 export patch site
+                kEndpgm,
+            };
+            ame::shader::GraphicsCompileOptions on{};
+            on.shader_ir = ame::shader::kShaderIrOn;
+            ame::shader::GraphicsCompileOptions off = on;
+            off.shader_ir = ame::shader::kShaderIrOff;
+            // As the runtime translates (shaderFeaturesFor): wave operations of a lone lane are allowed.
+            on.features.per_thread_wave_ops = true;
+            off.features.per_thread_wave_ops = true;
+            auto ir = compileGfxCase(p, "tir_ps_lane_spill", on);
+            auto ref = compileGfxCase(p, "tir_ps_lane_spill_reference", off);
+            bool good = ir.has_value() && ref.has_value() && ir->tir && !ref->tir;
+            if (good)
+            {
+                const std::string text = ame::shader::disassembleSpirv(ir->spirv);
+                good = text.find("%uint_1065353216") != std::string::npos &&
+                       text.find("%uint_1073741824") != std::string::npos &&
+                       text.find("OpGroupNonUniform") == std::string::npos &&
+                       interfaceLines(ir->spirv) == interfaceLines(ref->spirv);
+                if (!good) std::cerr << text << "\n";
+            }
+            if (good) std::cout << "[PASS] tir_ps_lane_spill\n";
+            else std::cerr << "[FAIL] tir_ps_lane_spill (" << (ir ? ir->tir_decline : std::string("no module")) << ")\n";
+            ok &= good;
+        }
+        return ok;
+    }
+
+    bool testTirCompute()
+    {
+        using namespace tir_case;
+        namespace sh = ame::shader;
+        bool ok = true;
+
+        // 1. Wave operations in the subgroup class: a ballot's mask bit is its condition, bit logic on mask words
+        //    becomes b1 logic, and a wave operation of a uniform value is that value.
+        {
+            Function fn{};
+            fn.blocks.resize(1);
+            const uint32_t lane = fn.add(Op::lane_id, kU32, 0);
+            const uint32_t a = fn.add(Op::helper, kB1, 0);
+            const uint32_t b = fn.add(Op::front_facing, kB1, 0);
+            const uint32_t wa = fn.add(Op::ballot, kU32, 0, {a});
+            const uint32_t wb = fn.add(Op::ballot, kU32, 0, {b});
+            const uint32_t w = spv(fn, 0, spv::OpBitwiseAnd, kU32, {wa, spv(fn, 0, spv::OpNot, kU32, {wb})});
+            const uint32_t bit = fn.add(Op::mask_bit, kB1, 0, {w, lane});
+            const uint32_t o1 = out(fn, 0, spv(fn, 0, spv::OpSelect, kF32, {bit, fn.constF32(1.0f), fn.constF32(0.0f)}));
+            const uint32_t u = fn.add(Op::user_data, kU32, 0, {}, 3u);
+            const uint32_t first = fn.add(Op::first_lane, kU32, 0, {u});
+            const uint32_t o2 = out(fn, 0, spv(fn, 0, spv::OpBitcast, kF32, {first}), 1u);
+            const uint32_t any = fn.add(Op::any, kB1, 0, {spv(fn, 0, spv::OpLogicalAnd, kB1, {a, spv(fn, 0, spv::OpIEqual, kB1, {u, fn.constU32(0u)})})});
+            const uint32_t o3 = out(fn, 0, spv(fn, 0, spv::OpSelect, kF32, {any, fn.constF32(1.0f), fn.constF32(0.0f)}), 2u);
+            optimize(fn);
+            const Inst& sel = fn.at(fn.at(o1).operands[1]);
+            const Inst& cond = fn.at(sel.operands[0]);
+            const bool bits_fold = cond.op == Op::spv && cond.a == spv::OpLogicalAnd &&
+                                   std::find(cond.operands.begin(), cond.operands.end(), a) != cond.operands.end();
+            const Inst& cast = fn.at(fn.at(o2).operands[1]);
+            const bool first_folds = cast.operands[0] == u;
+            // any(a && u == 0) is any(a) && u == 0.
+            const Inst& sel3 = fn.at(fn.at(o3).operands[1]);
+            const Inst& c3 = fn.at(sel3.operands[0]);
+            const bool any_splits = c3.op == Op::spv && c3.a == spv::OpLogicalAnd &&
+                                    (fn.at(c3.operands[0]).op == Op::any || fn.at(c3.operands[1]).op == Op::any);
+            ok &= check(bits_fold && first_folds && any_splits, "tir_wave_ops_fold", fn);
+        }
+
+        // 2. A wave32 compute program that observes its wave (lane index, readfirstlane, an LDS exchange between
+        //    lanes) takes the subgroup class: lanes are invocations, readfirstlane is a subgroup broadcast, and
+        //    the LDS exchange keeps its barrier.
+        {
+            const std::vector<uint32_t> code = {
+                0x34020082u,              // v_lshlrev_b32 v1, 2, v0
+                0xD8340000u, 0x00000001u, // ds_write_b32 v1, v0
+                0xBF8A0000u,              // s_barrier
+                0xD8D80004u, 0x02000001u, // ds_read_b32 v2, v1 offset:4
+                0xD7650003u, 0x000100C1u, // v_mbcnt_lo_u32_b32 v3, -1, 0
+                0x7E080502u,              // v_readfirstlane_b32 s4, v2
+                0x4A040604u,              // v_add_nc_u32 v2, s4, v3
+                0xDC708000u, 0x00000201u, // global_store_dword v1, v2, s[0:1]
+                0xBF810000u,              // s_endpgm
+            };
+            sh::NativeProgram prog{};
+            prog.stage = sh::HwStage::cs;
+            prog.wave32 = true;
+            prog.threadgroup_size = {32, 1, 1};
+            prog.lds_bytes = 256;
+            prog.compute_pgm_rsrc2 = 0x4u; // 2 user SGPRs: a root descriptor
+            prog.root_layout = {rootEntry(sh::root_entry::descriptor, 0, 2, 0)};
+            prog.code = code;
+            sh::TargetFeatures features{};
+            features.maximal_reconvergence = true;
+            features.compute_ir = sh::kShaderIrOn;
+            std::string err;
+            const auto ir = sh::compileXboxProgram(prog, &err, features);
+            features.compute_ir = sh::kShaderIrOff;
+            const auto ref = sh::compileXboxProgram(prog, &err, features);
+            bool good = ir && ref && ir->tir && ir->simt && !ref->tir && validateSpirvWithTool(ir->words, "tir_cs_subgroup", "vulkan1.3");
+            if (good)
+            {
+                const std::string text = sh::disassembleSpirv(ir->words);
+                good = text.find("MaximallyReconvergesKHR") != std::string::npos &&
+                       text.find("OpGroupNonUniformBroadcastFirst") != std::string::npos &&
+                       text.find("OpControlBarrier") != std::string::npos &&
+                       text.find("Workgroup") != std::string::npos && ir->words.size() < ref->words.size();
+                if (!good) std::cerr << text << "\n";
+            }
+            if (good) std::cout << "[PASS] tir_cs_subgroup\n";
+            else std::cerr << "[FAIL] tir_cs_subgroup (" << (ir ? ir->tir_decline : err) << ")\n";
+            ok &= good;
+        }
+
+        // 3. The same program without the wave operations runs per thread: no subgroup operation is left.
+        {
+            const std::vector<uint32_t> code = {
+                0x34020082u,              // v_lshlrev_b32 v1, 2, v0
+                0xD8340000u, 0x00000001u, // ds_write_b32 v1, v0
+                0xBF8A0000u,              // s_barrier
+                0xD8D80004u, 0x02000001u, // ds_read_b32 v2, v1 offset:4
+                0xDC708000u, 0x00000201u, // global_store_dword v1, v2, s[0:1]
+                0xBF810000u,              // s_endpgm
+            };
+            sh::NativeProgram prog{};
+            prog.stage = sh::HwStage::cs;
+            prog.wave32 = true;
+            prog.threadgroup_size = {32, 1, 1};
+            prog.lds_bytes = 256;
+            prog.compute_pgm_rsrc2 = 0x4u;
+            prog.root_layout = {rootEntry(sh::root_entry::descriptor, 0, 2, 0)};
+            prog.code = code;
+            sh::TargetFeatures features{};
+            features.maximal_reconvergence = true;
+            features.compute_ir = sh::kShaderIrOn;
+            std::string err;
+            const auto ir = sh::compileXboxProgram(prog, &err, features);
+            bool good = ir && ir->tir && ir->per_thread && !ir->simt && validateSpirvWithTool(ir->words, "tir_cs_per_thread", "vulkan1.3");
+            if (good)
+            {
+                const std::string text = sh::disassembleSpirv(ir->words);
+                good = text.find("OpGroupNonUniform") == std::string::npos && text.find("OpControlBarrier") != std::string::npos;
+                if (!good) std::cerr << text << "\n";
+            }
+            if (good) std::cout << "[PASS] tir_cs_per_thread\n";
+            else std::cerr << "[FAIL] tir_cs_per_thread (" << (ir ? ir->tir_decline : err) << ")\n";
+            ok &= good;
+        }
+
+        // 4. The runtime's form (DispatchX thread limits): a barrier-free program returns at entry outside the
+        //    limits and keeps EXEC known (only the check and the user data it reads are added); with s_barrier
+        //    every invocation stays (Vulkan needs the whole workgroup at the barrier) and EXEC starts at the limits.
+        {
+            auto countReturns = [](const std::vector<uint32_t>& w) {
+                size_t n = 0;
+                for (size_t i = 5; i < w.size();)
+                {
+                    const uint32_t wc = w[i] >> 16;
+                    if (wc == 0u) break;
+                    if ((w[i] & 0xFFFFu) == spv::OpReturn) ++n;
+                    i += wc;
+                }
+                return n;
+            };
+            const std::vector<uint32_t> no_barrier = {
+                0xD7650003u, 0x000100C1u, // v_mbcnt_lo_u32_b32 v3, -1, 0
+                0x34020082u,              // v_lshlrev_b32 v1, 2, v0
+                0x7E080503u,              // v_readfirstlane_b32 s4, v3
+                0x4A040604u,              // v_add_nc_u32 v2, s4, v3
+                0xDC708000u, 0x00000201u, // global_store_dword v1, v2, s[0:1]
+                0xBF810000u,              // s_endpgm
+            };
+            const std::vector<uint32_t> barrier = {
+                0x34020082u,              // v_lshlrev_b32 v1, 2, v0
+                0xD8340000u, 0x00000001u, // ds_write_b32 v1, v0
+                0xBF8A0000u,              // s_barrier
+                0xD8D80004u, 0x02000001u, // ds_read_b32 v2, v1 offset:4
+                0xD7650003u, 0x000100C1u, // v_mbcnt_lo_u32_b32 v3, -1, 0
+                0x7E080502u,              // v_readfirstlane_b32 s4, v2
+                0x4A040604u,              // v_add_nc_u32 v2, s4, v3
+                0xDC708000u, 0x00000201u, // global_store_dword v1, v2, s[0:1]
+                0xBF810000u,              // s_endpgm
+            };
+            for (const bool with_barrier : {false, true})
+            {
+                const char* label = with_barrier ? "tir_cs_limits_barrier" : "tir_cs_limits_exit";
+                sh::NativeProgram prog{};
+                prog.stage = sh::HwStage::cs;
+                prog.wave32 = true;
+                prog.threadgroup_size = {32, 1, 1};
+                prog.lds_bytes = with_barrier ? 256u : 0u;
+                prog.compute_pgm_rsrc2 = 0x4u;
+                prog.root_layout = {rootEntry(sh::root_entry::descriptor, 0, 2, 0)};
+                prog.code = with_barrier ? barrier : no_barrier;
+                sh::TargetFeatures features{};
+                features.maximal_reconvergence = true;
+                features.compute_ir = sh::kShaderIrOn;
+                std::string err;
+                const auto limited = sh::compileXboxCompute(prog, &err, features);
+                const auto plain = sh::compileXboxProgram(prog, &err, features);
+                bool good = limited && plain && limited->spirv.tir && limited->spirv.simt &&
+                            validateSpirvWithTool(limited->spirv.words, label, "vulkan1.3");
+                if (good)
+                {
+                    const auto& w = limited->spirv.words;
+                    const std::string text = sh::disassembleSpirv(w);
+                    const bool limit_cmp = text.find("OpULessThan") != std::string::npos;
+                    if (with_barrier)
+                    {
+                        good = limit_cmp && countReturns(w) == 1u && text.find("OpControlBarrier") != std::string::npos;
+                    }
+                    else
+                    {
+                        good = limit_cmp && countReturns(w) == 2u && w.size() <= plain->words.size() + 200u;
+                    }
+                    if (!good)
+                    {
+                        std::cerr << text << "\n" << w.size() << " words with the limits, " << plain->words.size()
+                                  << " without\n";
+                    }
+                }
+                if (good) std::cout << "[PASS] " << label << "\n";
+                else std::cerr << "[FAIL] " << label << " (" << (limited ? limited->spirv.tir_decline : err) << ")\n";
+                ok &= good;
+            }
+        }
+
+        // 5. A code table load through a run-time address whose destination overlaps its base
+        //    (s_load_dwordx4 s[10:13], s[10:11]): every dword's table index comes from the address, never from a
+        //    dword the load already wrote (prefilter_env_map read dwords 1..3 at the first dword's value).
+        {
+            const std::vector<uint32_t> code = {
+                0xF4000100u, 0xFA000000u, // s_load_dword s4, s[0:1], 0x0
+                0xBE8A1F00u,              // s_getpc_b64 s[10:11] (PC 12)
+                0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+                0x800A040Au,              // s_add_u32 s10, s10, s4
+                0x820B800Bu,              // s_addc_u32 s11, s11, 0
+                0x800AFF0Au, 64u,         // s_add_u32 s10, s10, 64 (the table at byte 76)
+                0xF4080285u, 0xFA000000u, // s_load_dwordx4 s[10:13], s[10:11], 0x0
+                0x34020082u,              // v_lshlrev_b32 v1, 2, v0
+                0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+                0x4A06000Au,              // v_add_nc_u32 v3, s10, v0
+                0x3A06060Bu,              // v_xor_b32 v3, s11, v3
+                0x4A06060Cu,              // v_add_nc_u32 v3, s12, v3
+                0x3A06060Du,              // v_xor_b32 v3, s13, v3
+                0xDC708000u, 0x00000301u, // global_store_dword v1, v3, s[0:1]
+                0xBF810000u,              // s_endpgm
+                0x13579BDFu, 0x2468ACE0u, 0xCAFEF00Du, 0x0BADBEEFu, 0x01234567u, 0x89ABCDEFu, 0x0F1E2D3Cu, 0x4B5A6978u,
+            };
+            sh::NativeProgram prog{};
+            prog.stage = sh::HwStage::cs;
+            prog.wave32 = true;
+            prog.threadgroup_size = {32, 1, 1};
+            prog.compute_pgm_rsrc2 = 0x4u;
+            prog.root_layout = {rootEntry(sh::root_entry::descriptor, 0, 2, 0)};
+            prog.code = code;
+            sh::TargetFeatures features{};
+            features.maximal_reconvergence = true;
+            features.compute_ir = sh::kShaderIrOn;
+            std::string err;
+            const auto ir = sh::compileXboxProgram(prog, &err, features);
+            bool good = ir && ir->tir && validateSpirvWithTool(ir->words, "tir_cs_code_table_overlap", "vulkan1.3");
+            if (good)
+            {
+                // Def-use over the module: the ids each result reads (literal operands of the few ops that have them
+                // skipped), the code table variable and its element loads.
+                const auto& w = ir->words;
+                std::unordered_map<uint32_t, std::vector<uint32_t>> reads;
+                std::vector<uint32_t> table_indices;
+                std::unordered_set<uint32_t> chains;
+                std::unordered_set<uint32_t> table_loads;
+                uint32_t table = 0;
+                for (size_t i = 5; i < w.size();)
+                {
+                    const uint32_t wc = w[i] >> 16;
+                    const uint32_t op = w[i] & 0xFFFFu;
+                    if (wc == 0u || i + wc > w.size()) break;
+                    if (op == spv::OpName && wc >= 3u &&
+                        std::string_view(reinterpret_cast<const char*>(&w[i + 2])).starts_with("program_code"))
+                    {
+                        table = w[i + 1];
+                    }
+                    const bool typed_result = op != spv::OpName && op != spv::OpDecorate && op != spv::OpMemberDecorate &&
+                                              op != spv::OpStore && op != spv::OpEntryPoint && op != spv::OpExecutionMode &&
+                                              op != spv::OpBranch && op != spv::OpBranchConditional &&
+                                              op != spv::OpSelectionMerge && op != spv::OpLoopMerge &&
+                                              op != spv::OpReturn && op != spv::OpCapability && op != spv::OpExtension &&
+                                              op != spv::OpMemoryModel && op != spv::OpLabel;
+                    if (typed_result && wc >= 3u)
+                    {
+                        size_t first = i + 3;
+                        size_t last = i + wc;
+                        if (op == spv::OpExtInst) first += 2;
+                        if (op == spv::OpCompositeExtract) last = std::min(last, first + 1);
+                        reads[w[i + 2]] = std::vector<uint32_t>(w.begin() + static_cast<ptrdiff_t>(first),
+                                                                w.begin() + static_cast<ptrdiff_t>(last));
+                        if (op == spv::OpAccessChain && table != 0u && w[i + 3] == table)
+                        {
+                            chains.insert(w[i + 2]);
+                            table_indices.insert(table_indices.end(), w.begin() + static_cast<ptrdiff_t>(i + 4),
+                                                 w.begin() + static_cast<ptrdiff_t>(i + wc));
+                        }
+                        if (op == spv::OpLoad && chains.contains(w[i + 3])) table_loads.insert(w[i + 2]);
+                    }
+                    i += wc;
+                }
+                std::unordered_set<uint32_t> seen;
+                std::vector<uint32_t> stack = table_indices;
+                bool from_table = false;
+                while (!stack.empty() && !from_table)
+                {
+                    const uint32_t id = stack.back();
+                    stack.pop_back();
+                    if (!seen.insert(id).second) continue;
+                    from_table = table_loads.contains(id);
+                    if (const auto it = reads.find(id); it != reads.end())
+                    {
+                        stack.insert(stack.end(), it->second.begin(), it->second.end());
+                    }
+                }
+                // The guest half of the s_load_dwordx4 is one vector load.
+                size_t guest_pointers = 0;
+                for (size_t k = 5; k < w.size(); k += w[k] >> 16) guest_pointers += (w[k] & 0xFFFFu) == spv::OpConvertUToPtr;
+                good = !table_indices.empty() && !table_loads.empty() && !from_table && guest_pointers == 1u;
+                if (!good)
+                {
+                    std::cerr << sh::disassembleSpirv(w) << "\n" << table_indices.size() << " table indices, "
+                              << (from_table ? "one derives from a table word" : "none from a table word") << ", "
+                              << guest_pointers << " guest pointers\n";
+                }
+            }
+            if (good) std::cout << "[PASS] tir_cs_code_table_overlap\n";
+            else std::cerr << "[FAIL] tir_cs_code_table_overlap (" << (ir ? ir->tir_decline : err) << ")\n";
+            ok &= good;
+        }
+        return ok;
+    }
 } // namespace
 
 int main()
@@ -3034,6 +3830,9 @@ int main()
     ok &= testFspxAndCoalescedDescriptors();
     ok &= testComputeParameterSpillAndRawMubuf();
     ok &= testWave64HalfMaskCoherenceAndDispatchLimits();
+    ok &= testWave64LdsLockstep();
+    ok &= testTir();
+    ok &= testTirCompute();
     if (!ok)
     {
         std::cerr << "Shader tests FAILED.\n";

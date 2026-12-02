@@ -656,6 +656,66 @@ static void* local_user_handle(void)
     return user;
 }
 
+// GTA 6's autosave: a new container named "GA<slot>_<n>", an update whose display name is the container name,
+// two blobs with spaces in their names, submitted async on the process queue; the completion callback reads the
+// result itself.
+static void* g_gs;
+static volatile HRESULT g_autosave_result = 1;
+static volatile uint32_t g_autosave_done;
+
+static void autosave_completion(XAsyncBlock* block)
+{
+    g_autosave_result = ((gs_submit_result_fn)SLOT(g_gs, 0xE8))(g_gs, block);
+    g_autosave_done = 1;
+}
+
+static uint32_t test_autosave_sequence(void* gs, void* provider)
+{
+    void* tq = 0;
+    void* container = 0;
+    void* update = 0;
+    static uint8_t header[296];
+    static uint8_t data[300000];
+    header[0] = 6;
+    data[sizeof(data) - 1] = 0x5A;
+    g_gs = gs;
+    XAsyncBlock submit;
+    memset(&submit, 0, sizeof(submit));
+    submit.callback = autosave_completion;
+    if (QueryApiImpl(&kTaskQueueProvider, &kTaskQueueProvider, &tq) != 0 ||
+        ((gs_create_container_fn)SLOT(gs, 0x80))(gs, provider, "GA002_0", &container) != 0 ||
+        ((gs_create_update_fn)SLOT(gs, 0xB8))(gs, container, "GA002_0", &update) != 0 ||
+        ((gs_blob_write_fn)SLOT(gs, 0xC8))(gs, update, "Save Game Header", header, sizeof(header)) != 0 ||
+        ((gs_blob_write_fn)SLOT(gs, 0xC8))(gs, update, "Save Game Data", data, sizeof(data)) != 0 ||
+        ((gs_submit_async_fn)SLOT(gs, 0xE0))(gs, update, &submit) != 0)
+    {
+        return 0x29;
+    }
+    // The callback may still be running when XAsyncGetStatus(wait) returns.
+    if (((get_status_fn)SLOT(tq, 0x18))(tq, &submit, 1 /*wait*/) != 0 || !spin_until(&g_autosave_done, 1) ||
+        g_autosave_result != 0)
+    {
+        return 0x2A;
+    }
+    ((gs_close_fn)SLOT(gs, 0xC0))(gs, update);
+    static uint8_t buffer[sizeof(data) + 1024];
+    uint32_t count = 0;
+    if (((gs_read_fn)SLOT(gs, 0xA0))(gs, container, 0, &count, sizeof(buffer), (XGameSaveBlob*)buffer) != 0 ||
+        count != 2)
+    {
+        return 0x2B;
+    }
+    // Blobs come back in name order: "Save Game Data", then "Save Game Header".
+    const XGameSaveBlob* blobs = (const XGameSaveBlob*)buffer;
+    if (blobs[0].info.size != sizeof(data) || blobs[0].data[sizeof(data) - 1] != 0x5A ||
+        blobs[1].info.size != sizeof(header) || blobs[1].data[0] != 6)
+    {
+        return 0x2C;
+    }
+    ((gs_close_fn)SLOT(gs, 0x88))(gs, container);
+    return 0;
+}
+
 static uint32_t test_gamesave(void)
 {
     void* gs = 0;
@@ -744,7 +804,71 @@ static uint32_t test_gamesave(void)
     }
     ((gs_close_fn)SLOT(gs, 0xC0))(gs, update);
     ((gs_close_fn)SLOT(gs, 0x88))(gs, container);
+    const uint32_t rc = test_autosave_sequence(gs, provider);
     ((gs_close_fn)SLOT(gs, 0x30))(gs, provider);
+    return rc;
+}
+
+// XPersistentLocalStorage.h
+typedef struct
+{
+    uint64_t availableFreeBytes;
+    uint64_t totalFreeBytes;
+    uint64_t usedBytes;
+    uint64_t totalBytes;
+} XPersistentLocalStorageSpaceInfo;
+typedef HRESULT (*pls_get_path_size_fn)(void* self, size_t* path_size);
+typedef HRESULT (*pls_get_path_fn)(void* self, size_t path_size, char* path, size_t* path_used);
+typedef HRESULT (*pls_get_space_info_fn)(void* self, XPersistentLocalStorageSpaceInfo* info);
+typedef HRESULT (*pls_prompt_async_fn)(void* self, uint64_t requested_bytes, XAsyncBlock* block);
+typedef HRESULT (*pls_prompt_result_fn)(void* self, XAsyncBlock* block);
+
+static const GUID kPlsProvider = {0xf4faf4d4, 0x2d04, 0x4fce, {0xb3, 0xe0, 0x47, 0x4a, 0x71, 0x3a, 0x3e, 0x84}};
+static const GUID kPlsIid = {0x41a4e10c, 0x5a7e, 0x41d9, {0x8c, 0x37, 0x37, 0xbd, 0xe6, 0x2a, 0x07, 0xd6}};
+
+// test_pe_exec mounts the PLS volume at S:\ with 64 MiB and a 7-byte file in it.
+static uint32_t test_pls(void)
+{
+    void* pls = 0;
+    void* tq = 0;
+    if (QueryApiImpl(&kPlsProvider, &kPlsIid, &pls) != 0 || !pls ||
+        QueryApiImpl(&kTaskQueueProvider, &kTaskQueueProvider, &tq) != 0)
+    {
+        return 0x80;
+    }
+    size_t size = 0;
+    size_t used = 0;
+    char path[256];
+    if (((pls_get_path_size_fn)SLOT(pls, 0x18))(pls, &size) != 0 || size != 4)
+    {
+        return 0x81;
+    }
+    if (((pls_get_path_fn)SLOT(pls, 0x20))(pls, sizeof(path), path, &used) != 0 || used != 4 ||
+        !bytes_equal(path, "S:\\", 4))
+    {
+        return 0x82;
+    }
+    // xpersistentlocalstoragegetpath.md: a buffer shorter than the path is E_FAIL on Xbox.
+    if (((pls_get_path_fn)SLOT(pls, 0x20))(pls, 3, path, &used) != (HRESULT)0x80004005)
+    {
+        return 0x83;
+    }
+    XPersistentLocalStorageSpaceInfo info;
+    memset(&info, 0, sizeof(info));
+    if (((pls_get_space_info_fn)SLOT(pls, 0x28))(pls, &info) != 0 || info.totalBytes != (64ull << 20) ||
+        info.usedBytes != 7 || info.totalFreeBytes != info.totalBytes - 7 ||
+        info.availableFreeBytes > info.totalFreeBytes || info.availableFreeBytes == 0)
+    {
+        return 0x84;
+    }
+    XAsyncBlock prompt;
+    memset(&prompt, 0, sizeof(prompt));
+    if (((pls_prompt_async_fn)SLOT(pls, 0x30))(pls, 1u << 20, &prompt) != 0 ||
+        ((get_status_fn)SLOT(tq, 0x18))(tq, &prompt, 1 /*wait*/) != 0 ||
+        ((pls_prompt_result_fn)SLOT(pls, 0x38))(pls, &prompt) != 0)
+    {
+        return 0x85;
+    }
     return 0;
 }
 
@@ -1692,6 +1816,10 @@ uint64_t main_entry(uint64_t expected_teb, uint64_t expected_peb, uint64_t unuse
     if (rc == 0)
     {
         rc = test_gamesave();
+    }
+    if (rc == 0)
+    {
+        rc = test_pls();
     }
     if (rc == 0)
     {

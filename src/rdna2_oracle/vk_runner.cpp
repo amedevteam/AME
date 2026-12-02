@@ -1,8 +1,9 @@
 #include "rdna2_oracle/vk_runner.hpp"
 
+#include "common/text.hpp"
+
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cstring>
 #include <limits>
 #include <sstream>
@@ -27,37 +28,6 @@ namespace ame::rdna2_oracle
             std::ostringstream oss;
             oss << prefix << " (VkResult=" << static_cast<int32_t>(res) << ")";
             return oss.str();
-        }
-
-        bool containsIcase(std::string_view haystack, std::string_view needle)
-        {
-            if (needle.empty())
-            {
-                return true;
-            }
-            if (needle.size() > haystack.size())
-            {
-                return false;
-            }
-            for (size_t i = 0; i + needle.size() <= haystack.size(); ++i)
-            {
-                bool match = true;
-                for (size_t j = 0; j < needle.size(); ++j)
-                {
-                    const unsigned char a = static_cast<unsigned char>(haystack[i + j]);
-                    const unsigned char b = static_cast<unsigned char>(needle[j]);
-                    if (std::tolower(a) != std::tolower(b))
-                    {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match)
-                {
-                    return true;
-                }
-            }
-            return false;
         }
 
         std::optional<uint32_t> findComputeQueueFamily(VkPhysicalDevice phys)

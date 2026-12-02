@@ -3,7 +3,9 @@
 #include "common/hash.hpp"
 #include "shader/dxbc.hpp"
 #include "xbox/d3d12/d3d12x_internal.hpp"
+#include "xbox/d3d12/gpu_profile.hpp"
 #include "xbox/d3d12/overlay.hpp"
+#include "xbox/d3d12/aftermath.hpp"
 #include "xbox/d3d12/shader_dump.hpp"
 
 #include <algorithm>
@@ -21,6 +23,7 @@ namespace ame::xbox::d3d12
         shader::NativeProgram program{};
         shader::CompiledGraphicsStage compiled{};
         uint64_t spirv_hash{0};
+        Md5Digest program_key{}; // the program_translations key: code, root layout and compile options
         std::optional<std::vector<uint32_t>> shared_bindings{};
         bool has_bindless_resources{false};
         bool has_bindless_samplers{false};
@@ -326,6 +329,7 @@ namespace ame::xbox::d3d12
 
                     auto out = std::make_shared<TranslatedStage>();
                     out->program = *program;
+                    out->program_key = prog_key;
                     out->compiled = std::move(*compiled);
                     out->spirv_hash =
                         fnv1a(out->compiled.spirv.data(), out->compiled.spirv.size() * sizeof(uint32_t));
@@ -714,19 +718,23 @@ namespace ame::xbox::d3d12
                                                             uint32_t set, std::span<const shader::LocationRemap> remap,
                                                             const PsoSetLayouts& layouts)
         {
-            uint64_t key = t.spirv_hash;
+            // The object carries the program's root layout and resource plan (table offsets), so it is per program:
+            // variants of one shader built for different root tables translate to identical SPIR-V. Only the
+            // VkShaderEXT is shared between them (graphics_shader_code).
+            uint64_t key = fnv1a(t.program_key.data(), t.program_key.size(), t.spirv_hash);
             key = fnv1a(remap.data(), remap.size_bytes(), key);
             key = fnv1a(&set, sizeof(set), key);
             key = fnv1a(&next, sizeof(next), key);
             key = fnv1a(&layouts.key, sizeof(layouts.key), key);
 
             return dev.shader_objects.getOrCreate(key, [&]() -> std::shared_ptr<GraphicsShader> {
-                noteUniqueShaderObject();
                 VkBackend& vk = *dev.vk;
                 auto sh = std::make_shared<GraphicsShader>();
                 sh->stage = stage;
                 sh->set = set;
                 sh->program = t.program;
+                sh->code_hash = shader::programCodeHash(t.program.code);
+                gpuProfileNoteProgram(sh->code_hash, stage, t.compiled);
                 sh->plan = t.compiled.resources;
                 sh->iface = t.compiled.interface;
 
@@ -818,14 +826,44 @@ namespace ame::xbox::d3d12
                 si.pSetLayouts = layouts.sets.data();
                 si.pushConstantRangeCount = 1;
                 si.pPushConstantRanges = &pc;
-                if (VkResult r = vk.createShader(si, t.compiled.dispatch_blocks, &sh->shader); r != VK_SUCCESS)
-                {
-                    AME_LOG_WARN("d3d12_xs", "graphics PSO: vkCreateShadersEXT failed (%d) for stage 0x%X (%016llx)", r,
-                                 stage, static_cast<unsigned long long>(shader::programCodeHash(t.program.code)));
-                    shaderDumpRecord(t.program, t.bytecode, t.compiled.spirv,
-                                       "vkCreateShadersEXT failed (" + std::to_string(r) + ")");
-                    return nullptr;
-                }
+                // Everything the driver compile sees: the final code, its stage interface, set layouts and subgroup
+                // size. Push constants are the same for every graphics stage.
+                uint64_t code_key = fnv1a(spirv.data(), spirv.size() * sizeof(uint32_t));
+                const uint32_t create[5] = {static_cast<uint32_t>(si.stage), static_cast<uint32_t>(si.nextStage),
+                                            static_cast<uint32_t>(si.flags), si.pNext ? sg.requiredSubgroupSize : 0u,
+                                            t.compiled.dispatch_blocks};
+                code_key = fnv1a(create, sizeof(create), code_key);
+                code_key = fnv1a(layouts.sets.data(), layouts.sets.size() * sizeof(layouts.sets[0]), code_key);
+                sh->async = dev.graphics_shader_code.getOrCreate(code_key, [&]() -> std::shared_ptr<AsyncShader> {
+                    noteUniqueShaderObject();
+                    // The driver compile runs on the backend's pool; the first draw that binds the shader waits for it.
+                    psoCompileBegin();
+                    return vk.compileAsync(
+                        [&vk, si, code = std::move(spirv), sets = layouts.sets, pc,
+                         required = sg, pinned = si.pNext != nullptr, blocks = t.compiled.dispatch_blocks,
+                         code_hash = shader::programCodeHash(t.program.code),
+                         // Only a dump needs the program again; thousands of compiles can be queued at once.
+                         program = shaderDumpEnabled() ? t.program : shader::NativeProgram{}, bytecode = t.bytecode]() mutable {
+                            si.pNext = pinned ? &required : nullptr;
+                            si.pCode = code.data();
+                            si.pSetLayouts = sets.data();
+                            si.pPushConstantRanges = &pc;
+                            aftermathNoteShader(code, code_hash, si.stage);
+                            VkShaderEXT shader = VK_NULL_HANDLE;
+                            const auto started = std::chrono::steady_clock::now();
+                            const VkResult r = vk.createShader(si, blocks, &shader);
+                            logSlowCompile(code_hash, code.size(), started);
+                            if (r != VK_SUCCESS)
+                            {
+                                AME_LOG_WARN("d3d12_xs", "graphics PSO: vkCreateShadersEXT failed (%d) for stage 0x%X (%016llx)",
+                                             r, si.stage, static_cast<unsigned long long>(code_hash));
+                                shaderDumpRecord(program, bytecode, code, "vkCreateShadersEXT failed (" + std::to_string(r) + ")");
+                                shader = VK_NULL_HANDLE;
+                            }
+                            psoCompileEnd(r != VK_SUCCESS);
+                            return shader;
+                        });
+                });
                 return sh;
             });
         }
@@ -888,6 +926,71 @@ namespace ame::xbox::d3d12
         }
 
         // Builds the PSO; the PSO object exists even when translation fails, so draws using it are skipped (logged).
+        // AME_TRACE_ROOT_TABLES=1: for a PSO whose VS and PS list a root table with different entries, log both
+        // stages' table layouts and the PSO root signature's parameters (diagnostic for table remapping).
+        void logTableLayouts(const PipelineStateObj& pso, const shader::NativeProgram& geo,
+                             const shader::NativeProgram& ps)
+        {
+            static const bool enabled = [] {
+                const char* v = std::getenv("AME_TRACE_ROOT_TABLES");
+                return v && v[0] == '1';
+            }();
+            if (!enabled)
+            {
+                return;
+            }
+            auto layout = [](const shader::NativeProgram& p) {
+                std::string out;
+                for (const auto& rl : p.root_layout)
+                {
+                    if (rl.root_type == shader::root_entry::table)
+                    {
+                        out += " s" + std::to_string(rl.root_slot) + "+" + std::to_string(rl.table_offset_dwords) + ":r" +
+                               std::to_string(rl.base_register);
+                    }
+                }
+                return out;
+            };
+            const std::string lg = layout(geo);
+            const std::string lp = layout(ps);
+            if (lg == lp)
+            {
+                return;
+            }
+            static std::mutex m;
+            static std::set<std::pair<uint64_t, uint64_t>> seen;
+            const uint64_t hg = shader::programCodeHash(geo.code);
+            const uint64_t hp = shader::programCodeHash(ps.code);
+            {
+                std::lock_guard lock(m);
+                if (seen.size() >= 16384 || !seen.emplace(hg, hp).second)
+                {
+                    return;
+                }
+            }
+            std::string rs = pso.root_signature ? "" : " (none)";
+            if (pso.root_signature)
+            {
+                const RootSignatureLayout& l = pso.root_signature->layout;
+                for (size_t i = 0; i < l.parameters.size(); ++i)
+                {
+                    const auto& prm = l.parameters[i];
+                    rs += " [p" + std::to_string(i) + " t" + std::to_string(prm.type) + " vis" +
+                          std::to_string(prm.visibility);
+                    for (const auto& r : prm.ranges)
+                    {
+                        rs += " (rt" + std::to_string(r.type) + " n" + std::to_string(r.num_descriptors) + " r" +
+                              std::to_string(r.base_register) + " sp" + std::to_string(r.space) + " off" +
+                              std::to_string(static_cast<int32_t>(r.offset)) + ")";
+                    }
+                    rs += "]";
+                }
+            }
+            AME_LOG_INFO("d3d12_xs", "root tables: VS %016llx:%s | PS %016llx:%s | root signature %p:%s",
+                         static_cast<unsigned long long>(hg), lg.c_str(), static_cast<unsigned long long>(hp),
+                         lp.c_str(), static_cast<const void*>(pso.root_signature), rs.c_str());
+        }
+
         void buildGraphics(Device& dev, PipelineStateObj& pso, const PsoDescription& d)
         {
             auto gp = std::make_unique<GraphicsPipeline>();
@@ -1133,6 +1236,7 @@ namespace ame::xbox::d3d12
             if (ps_obj)
             {
                 g.geo_table_remap = tableRemapFor(geo_obj->program, ps_obj->program);
+                logTableLayouts(pso, geo_obj->program, ps_obj->program);
             }
             g.shaders.push_back(geo_obj);
             if (ps_obj)

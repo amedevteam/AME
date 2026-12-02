@@ -188,6 +188,17 @@ namespace ame::xbox::d3d12
         g_finished.fetch_add(1, std::memory_order_release);
     }
 
+    void logSlowCompile(uint64_t code_hash, size_t spirv_words, std::chrono::steady_clock::time_point started) noexcept
+    {
+        const double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        if (seconds >= 5.0)
+        {
+            AME_LOG_INFO("d3d12_xs", "slow shader compile: program %016llx, %zu SPIR-V words, %.1f s",
+                         static_cast<unsigned long long>(code_hash), spirv_words, seconds);
+        }
+    }
+
     CompileCounts psoCompileCounts() noexcept
     {
         // Finished first: a creation counted as finished is then always counted as requested.

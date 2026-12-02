@@ -76,16 +76,17 @@ namespace ame::mem_stats
         std::string line;
         for (size_t i = 0; i < kCount; ++i)
         {
-            const Counter& k = reg().counters[i];
+            Counter& k = reg().counters[i];
             const int64_t bytes = k.bytes.load(std::memory_order_relaxed);
             const int64_t objects = k.objects.load(std::memory_order_relaxed);
+            const int64_t created = k.created.exchange(0, std::memory_order_relaxed);
             if (bytes == 0 && objects == 0)
             {
                 continue;
             }
-            char buf[128];
-            std::snprintf(buf, sizeof(buf), " %s=%.1fMiB/%" PRId64 "(peak %.1f)", kNames[i], mib(bytes), objects,
-                          mib(k.peak_bytes.load(std::memory_order_relaxed)));
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), " %s=%.1fMiB/%" PRId64 "(peak %.1f, +%" PRId64 ")", kNames[i], mib(bytes),
+                          objects, mib(k.peak_bytes.load(std::memory_order_relaxed)), created);
             line += buf;
         }
         AME_LOG_INFO("mem", "%s%s", prefix, line.c_str());

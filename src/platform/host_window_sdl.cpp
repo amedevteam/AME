@@ -148,6 +148,11 @@ namespace ame::platform
                 return screenshot_requested_.exchange(false, std::memory_order_acq_rel);
             }
 
+            bool takeSnapRequest() noexcept override
+            {
+                return snap_requested_.exchange(false, std::memory_order_acq_rel);
+            }
+
             std::vector<std::string> vulkanInstanceExtensions() const override
             {
                 return vulkan_extensions_;
@@ -268,6 +273,14 @@ namespace ame::platform
                     updateCursorVisibility();
                     return;
                 case SDL_EVENT_KEY_DOWN:
+                    if (event.key.scancode == SDL_SCANCODE_F9)
+                    {
+                        if (!event.key.repeat)
+                        {
+                            snap_requested_.store(true, std::memory_order_release);
+                        }
+                        return;
+                    }
                     if (event.key.scancode == SDL_SCANCODE_F10)
                     {
                         if (!event.key.repeat)
@@ -497,6 +510,7 @@ namespace ame::platform
             std::atomic<bool> quit_{false};
             std::atomic<bool> debug_overlay_{false};
             std::atomic<bool> screenshot_requested_{false};
+            std::atomic<bool> snap_requested_{false};
             std::vector<std::string> vulkan_extensions_{};
             std::unordered_map<SDL_JoystickID, OpenPad> pads_{};
 

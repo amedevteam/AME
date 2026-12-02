@@ -10,6 +10,7 @@
 #include "shader/resource_tracker.hpp"
 #include "shader/spirv_validate.hpp"
 #include "shader/xbox_container.hpp"
+#include "xbox/d3d12/vk_backend.hpp"
 
 #include <algorithm>
 #include <array>
@@ -74,14 +75,28 @@ namespace ame::dev
             std::optional<size_t> min_ok{};
             size_t top{25};
             bool skip_if_missing{false};
+            // The GPU whose translation to check (--target nvidia|radv): the features VkBackend derives there.
+            bool target_radv{false};
             // Translate for a device without 64-wide subgroups (as on NVIDIA): wave64 compute / mesh dual-banked.
             bool subgroup32{false};
             // Runtime-format typed buffers as storage buffers with in-shader conversion (as on NVIDIA).
             bool no_texel_buffers{false};
             bool strict_waves{false};
+            // Compute without the DispatchX thread limits the runtime masks EXEC with (compileXboxProgram).
+            bool no_dispatch_limits{false};
         };
 
         constexpr size_t kFallbackSources = static_cast<size_t>(shader::FallbackSource::root_pointer) + 1u;
+
+        shader::TargetFeatures toolFeatures(const Options& opt)
+        {
+            shader::TargetFeatures f = xbox::d3d12::shaderFeaturesFor(
+                opt.target_radv ? xbox::d3d12::ShaderTargetFacts::radv() : xbox::d3d12::ShaderTargetFacts::nvidia());
+            if (opt.subgroup32) f.subgroup64 = false;
+            if (opt.no_texel_buffers) f.texel_buffers = false;
+            f.per_thread_wave_ops = !opt.strict_waves;
+            return f;
+        }
 
         const char* fallbackSourceName(shader::FallbackSource s) noexcept
         {
@@ -120,9 +135,11 @@ namespace ame::dev
             uint32_t dispatch_blocks{0};
             shader::CfgForm cfg{shader::CfgForm::linear};
             std::string cfg_fallback{};
-            uint8_t wave_layout{0}; // 0 native, 1 dual-bank, 2 half wave (wave64 on 32-wide subgroups)
+            uint8_t wave_layout{0}; // 0 native, 1 dual-bank, 2 half wave (wave64 on 32-wide subgroups), 3 per thread, 4 simt
             uint32_t thread_blockers{0}; // shader::lane_blocker bits
             uint64_t spirv_hash{0};
+            bool tir{false};          // translated through the typed per-thread IR (AME_SHADER_IR)
+            std::string tir_decline{}; // why the IR path was not taken
             std::vector<uint32_t> invalid_spirv{}; // Retained only for --dump
         };
 
@@ -389,9 +406,7 @@ namespace ame::dev
             if (graphics)
             {
                 shader::GraphicsCompileOptions gopts{};
-                gopts.features.subgroup64 = !opt.subgroup32;
-                gopts.features.texel_buffers = !opt.no_texel_buffers;
-                gopts.features.per_thread_wave_ops = !opt.strict_waves;
+                gopts.features = toolFeatures(opt);
                 auto compiled = shader::compileGraphicsStage(prog, gopts, &err);
                 if (!compiled)
                 {
@@ -402,7 +417,14 @@ namespace ame::dev
                 r.dispatch_blocks = compiled->dispatch_blocks;
                 r.cfg = compiled->cfg;
                 r.cfg_fallback = compiled->cfg_fallback;
-                if (!prog.wave32 && opt.subgroup32)
+                r.thread_blockers = compiled->thread_blockers;
+                r.tir = compiled->tir;
+                r.tir_decline = compiled->tir_decline;
+                if (compiled->per_thread)
+                {
+                    r.wave_layout = 3u;
+                }
+                else if (!prog.wave32 && !gopts.features.subgroup64)
                 {
                     r.wave_layout = prog.stage == shader::HwStage::ms ? 1u : 2u;
                 }
@@ -410,11 +432,17 @@ namespace ame::dev
             }
             else
             {
-                shader::TargetFeatures features{};
-                features.subgroup64 = !opt.subgroup32;
-                features.texel_buffers = !opt.no_texel_buffers;
-                features.per_thread_wave_ops = !opt.strict_waves;
-                auto compiled = shader::compileXboxProgram(prog, &err, features);
+                const shader::TargetFeatures features = toolFeatures(opt);
+                // The runtime's translation (compileXboxCompute) unless --no-dispatch-limits.
+                std::optional<shader::CompiledSpirv> compiled;
+                if (opt.no_dispatch_limits)
+                {
+                    compiled = shader::compileXboxProgram(prog, &err, features);
+                }
+                else if (auto c = shader::compileXboxCompute(prog, &err, features))
+                {
+                    compiled = std::move(c->spirv);
+                }
                 if (!compiled)
                 {
                     setFailure(r, Verdict::emit_failed, err);
@@ -423,8 +451,10 @@ namespace ame::dev
                 r.dispatch_blocks = compiled->dispatch_blocks;
                 r.cfg = compiled->cfg;
                 r.cfg_fallback = compiled->cfg_fallback;
-                r.wave_layout = compiled->per_thread ? 3u : compiled->dual_bank ? 1u : compiled->half_wave ? 2u : 0u;
+                r.wave_layout = compiled->per_thread ? 3u : compiled->simt ? 4u : compiled->dual_bank ? 1u : compiled->half_wave ? 2u : 0u;
                 r.thread_blockers = compiled->thread_blockers;
+                r.tir = compiled->tir;
+                r.tir_decline = compiled->tir_decline;
                 words = std::move(compiled->words);
             }
             r.spirv_words = words.size();
@@ -448,13 +478,6 @@ namespace ame::dev
                 out += (isWordChar(c) || c == '-' || c == '.') ? c : '_';
             }
             return out;
-        }
-
-        std::string hexOffset(size_t off)
-        {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "0x%zX", off);
-            return buf;
         }
 
         ContainerResult processContainer(const Options& opt, const InputContainer& in)
@@ -508,35 +531,6 @@ namespace ame::dev
             return cr;
         }
 
-        std::string jsonEscape(std::string_view s)
-        {
-            std::string out;
-            out.reserve(s.size() + 2);
-            for (const char c : s)
-            {
-                switch (c)
-                {
-                case '"': out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\n': out += "\\n"; break;
-                case '\r': out += "\\r"; break;
-                case '\t': out += "\\t"; break;
-                default:
-                    if (static_cast<unsigned char>(c) < 0x20u)
-                    {
-                        char buf[8];
-                        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-                        out += buf;
-                    }
-                    else
-                    {
-                        out += c;
-                    }
-                }
-            }
-            return out;
-        }
-
         struct Bucket
         {
             Verdict status{};
@@ -565,8 +559,12 @@ namespace ame::dev
             std::map<uint16_t, size_t> live_in_vgprs{};
             std::map<uint16_t, size_t> live_in_sgprs{};
             std::array<size_t, 3> ok_by_cfg{};                   // indexed by shader::CfgForm
-            std::array<size_t, 4> ok_by_wave_layout{};           // indexed by ShaderResult::wave_layout
+            std::array<size_t, 5> ok_by_wave_layout{};           // indexed by ShaderResult::wave_layout
             std::map<std::string, size_t> cfg_fallback_reasons{}; // ok programs left on the dispatch loop
+            size_t ok_words{0};
+            size_t tir_programs{0}; // ok programs translated through the IR
+            size_t tir_words{0};
+            std::map<std::string, size_t> tir_declines{};
         };
 
         struct Census
@@ -637,6 +635,16 @@ namespace ame::dev
                         ++st.ok_by_cfg[static_cast<size_t>(r.cfg)];
                         if (!r.wave32) ++st.ok_by_wave_layout[r.wave_layout];
                         if (r.cfg == shader::CfgForm::dispatch_loop) ++st.cfg_fallback_reasons[r.cfg_fallback];
+                        st.ok_words += r.spirv_words;
+                        if (r.tir)
+                        {
+                            ++st.tir_programs;
+                            st.tir_words += r.spirv_words;
+                        }
+                        else if (!r.tir_decline.empty())
+                        {
+                            ++st.tir_declines[r.tir_decline];
+                        }
                         continue;
                     }
                     by_reason[{r.status, r.reason}].push_back(&r);
@@ -770,6 +778,24 @@ namespace ame::dev
             {
                 std::printf("  %-5s %8zu %10zu %10zu %10zu\n", shader::hwStageName(stage), st.ok_by_wave_layout[0],
                             st.ok_by_wave_layout[1], st.ok_by_wave_layout[2], st.ok_by_wave_layout[3]);
+            }
+
+            // AME_SHADER_IR: how much of each stage the typed per-thread IR translates, and why it declines the rest.
+            for (const auto& [stage, st] : c.stages)
+            {
+                if (st.tir_programs == 0u && st.tir_declines.empty()) continue;
+                const size_t ok = st.counts[static_cast<size_t>(Verdict::ok)];
+                std::printf("\nTIR %s: %zu of %zu ok programs (%.1f%%), %zu of %zu SPIR-V words in them\n",
+                            shader::hwStageName(stage), st.tir_programs, ok,
+                            ok != 0u ? 100.0 * static_cast<double>(st.tir_programs) / static_cast<double>(ok) : 0.0,
+                            st.tir_words, st.ok_words);
+                std::vector<std::pair<size_t, std::string>> ranked;
+                for (const auto& [why, n] : st.tir_declines) ranked.emplace_back(n, why);
+                std::sort(ranked.begin(), ranked.end(), std::greater<>());
+                for (size_t i = 0; i < ranked.size() && i < opt.top; ++i)
+                {
+                    std::printf("  %6zu  %s\n", ranked[i].first, ranked[i].second.c_str());
+                }
             }
 
             // Registers read before written, i.e. the initial wave state each stage relies on (>= 1% of programs).
@@ -933,8 +959,10 @@ namespace ame::dev
                   << ", \"wave_layout\": \"" << (r.wave_layout == 1u   ? "dual_bank"
                       : r.wave_layout == 2u ? "half_wave"
                       : r.wave_layout == 3u ? "per_thread"
+                      : r.wave_layout == 4u ? "simt"
                                             : "native")
-                  << "\", \"thread_blockers\": " << r.thread_blockers
+                  << "\", \"thread_blockers\": " << r.thread_blockers << ", \"tir\": " << (r.tir ? "true" : "false")
+                  << (r.tir_decline.empty() ? "" : ", \"tir_decline\": \"" + jsonEscape(r.tir_decline) + "\"")
                   << ", \"spirv_hash\": \"" << spirv_hash << "\"}"
                   << (i + 1 < c.all.size() ? "," : "") << "\n";
             }
@@ -1036,6 +1064,11 @@ namespace ame::dev
                 {
                     opt.skip_if_missing = true;
                 }
+                else if (arg == "--target" && a + 1 < argc && (std::string_view(argv[a + 1]) == "nvidia" ||
+                                                               std::string_view(argv[a + 1]) == "radv"))
+                {
+                    opt.target_radv = std::string_view(argv[++a]) == "radv";
+                }
                 else if (arg == "--subgroup32")
                 {
                     opt.subgroup32 = true;
@@ -1047,6 +1080,10 @@ namespace ame::dev
                 else if (arg == "--strict-waves")
                 {
                     opt.strict_waves = true;
+                }
+                else if (arg == "--no-dispatch-limits")
+                {
+                    opt.no_dispatch_limits = true;
                 }
                 else if (arg.starts_with("-"))
                 {
@@ -1106,9 +1143,12 @@ namespace ame::dev
                      "  --name SUBSTR         only programs whose name (or <file>@<offset>) contains SUBSTR\n"
                      "  --top N               rows per table in the text summary (default 25)\n"
                      "  --min-ok N            exit 1 when fewer than N programs validate\n"
+                     "  --target nvidia|radv  translate with the features the runtime uses on that GPU (default nvidia:\n"
+                     "                        32-wide subgroups, typed buffers as storage buffers)\n"
                      "  --subgroup32          translate for 32-wide subgroups only (NVIDIA): wave64 compute/mesh dual-banked\n"
                      "  --no-texel-buffers    runtime-format typed buffers as storage buffers, converted in the shader (NVIDIA)\n"
                      "  --strict-waves        run compute per thread only where lanes provably cannot observe the wave\n"
+                     "  --no-dispatch-limits  compute without the runtime's DispatchX thread-limit EXEC mask\n"
                      "  --skip-if-missing     exit %d instead of failing when no archive is available\n",
                      argv0, kValidateSkipExitCode);
     }

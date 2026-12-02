@@ -3,6 +3,7 @@
 #include "common/log.hpp"
 #include "shader/resource_tracker.hpp"
 #include "xbox/d3d12/d3d12x_internal.hpp"
+#include "xbox/d3d12/gpu_profile.hpp"
 #include "xbox/d3d12/vk_images.hpp"
 #include "xbox/hle_modules.hpp"
 
@@ -217,6 +218,19 @@ namespace ame::xbox::d3d12
     {
         VkBackend& vk = *dev_.vk;
         texel_buffers_ = vk.shaderFeatures().texel_buffers;
+        vk.setFaultScanSource([this](const VkBackend::FaultScanVisitor& visit) {
+            const std::string name = "bindless resource pool (bindings at 0x" + [&] {
+                std::string offsets;
+                char hex[32];
+                for (const VkDeviceSize o : res_binding_offsets_)
+                {
+                    std::snprintf(hex, sizeof(hex), "%llX ", static_cast<unsigned long long>(o));
+                    offsets += hex;
+                }
+                return offsets;
+            }() + ")";
+            visit(name.c_str(), res_desc_buf_.mapped, static_cast<size_t>(res_desc_buf_.size));
+        });
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(vk.physicalDevice(), &props);
         const auto& lim = props.limits;
@@ -766,7 +780,11 @@ namespace ame::xbox::d3d12
                 indexResourceSlotVaLocked(pool_slot, t.va, t.va > UINT64_MAX - span ? UINT64_MAX : t.va + span);
                 return true;
             }
-            VkGuestImage* img = dev_.images->acquire(want);
+            // An RGB9E5 resource created with ALLOW_UNORDERED_ACCESS is written through this heap: it needs the image
+            // that holds B10G11R11 where the device cannot write RGB9E5 (VkImageCache::substituteRgb9e5Locked).
+            const ImageRole role = allow_uav && want.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ? ImageRole::storage
+                                                                                            : ImageRole::sampled;
+            VkGuestImage* img = dev_.images->acquire(want, role);
             if (!img)
             {
                 if (known)
@@ -806,7 +824,7 @@ namespace ame::xbox::d3d12
                                   res_desc_buf_.mapped + res_binding_offsets_[kBindingSampledImage] +
                                       size_t(pool_slot) * null_sampled_image_.size());
 
-            const auto fmt_idx = static_cast<size_t>(fmt);
+            const auto fmt_idx = static_cast<size_t>(VkImageCache::viewFormat(*img, fmt));
             const bool can_storage = (img->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 &&
                                      fmt_idx < storage_image_formats_.size() && storage_image_formats_[fmt_idx] != 0;
             if (can_storage)
@@ -1663,11 +1681,7 @@ namespace ame::xbox::d3d12
         const auto t_excl = std::chrono::steady_clock::now();
         std::vector<VkGuestImage*> harvested_dirty;
         platform::WriteTracker::HarvestStats harvest_stats{};
-        if (last_harvest_token_ != sync_token)
-        {
-            last_harvest_ok_ = dev_.images->harvestGuestWrites(harvested_dirty, &harvest_stats);
-            last_harvest_token_ = sync_token;
-        }
+        last_harvest_ok_ = dev_.images->harvestGuestWrites(harvested_dirty, &harvest_stats);
         const auto t_harvest = std::chrono::steady_clock::now();
         if (m.last_scanned_token != sync_token)
         {
@@ -1919,6 +1933,10 @@ namespace ame::xbox::d3d12
             }
         }
         const auto t_end = std::chrono::steady_clock::now();
+        if (gpuProfileEnabled())
+        {
+            gpuProfileAddCpu(GpuProfileCpu::bindless_sync, t_end - t_start);
+        }
         const auto ms_of = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         const double elapsed_ms = ms_of(t_start, t_end);
         const size_t pending_added = pending_images.size() - pending_before;
@@ -1975,7 +1993,7 @@ namespace ame::xbox::d3d12
         if (m.last_scanned_token != sync_token)
         {
             m.last_scanned_token = sync_token;
-            scanHeapWritesLocked(m, last_harvest_token_ == sync_token && last_harvest_ok_);
+            scanHeapWritesLocked(m, dev_.images->harvestLocked());
         }
 
         if (m.dirty_word_lo < m.dirty_word_hi)

@@ -2,6 +2,7 @@
 
 #include "xbox/d3d12/d3d12x_internal.hpp"
 #include "xbox/d3d12/frame_dump.hpp"
+#include "xbox/d3d12/gpu_profile.hpp"
 #include "xbox/d3d12/overlay.hpp"
 #include "xbox/d3d12/renderdoc.hpp"
 #include "xbox/d3d12/vk_present.hpp"
@@ -10,9 +11,11 @@
 
 #include "common/mem_stats.hpp"
 #include "platform/host_input.hpp"
+#include "platform/host_vm.hpp"
 #include "platform/host_window.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -20,6 +23,7 @@
 #include <deque>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <thread>
@@ -36,6 +40,69 @@ namespace ame::xbox::d3d12
         constexpr uint64_t k2MiB = 2 * 1024 * 1024;
         constexpr uint64_t kSecondNs = 1'000'000'000ull;
         constexpr auto kOverlayTick = std::chrono::milliseconds(100);
+        // The window gets a frame at least this often. A swapchain that goes unpresented for long stops showing
+        // later frames at all on the NVIDIA driver, and a title stalled behind shader compiles presents nothing
+        // for minutes.
+        constexpr auto kIdlePresentInterval = std::chrono::milliseconds(500);
+
+        // Draws in the last presented frame, for the compile hold (written on the queue thread, read by the title).
+        std::atomic<uint64_t> g_last_frame_draws{0};
+
+        // Holds the title in PresentX while PSO compiles are pending. The title creates its PSOs ahead of use, in
+        // waves as the world streams in (95K on a first run), and draws do not wait for them until a draw needs one;
+        // in game that gave a few frames, then a stall of minutes inside a frame, repeatedly. Holding at the frame
+        // boundary instead gives one wait per wave with the last frame and the progress overlay on screen (the
+        // overlay thread keeps presenting it), and the frames after it run without compile stalls. Menus and the
+        // setup screen keep running while their backlog compiles: `auto` holds only once the title renders a scene
+        // (kHoldSceneDraws draws in a frame). AME_COMPILE_HOLD=0 never holds, 1 always. The title's watchdog is
+        // already held while compiles are pending (title_quirks).
+        constexpr uint64_t kHoldSceneDraws = 1000;
+
+        void holdForCompileBacklog(const CommandQueueObj& queue)
+        {
+            enum class Mode : uint8_t
+            {
+                off,
+                scene,
+                always,
+            };
+            static const Mode mode = [] {
+                const char* v = std::getenv("AME_COMPILE_HOLD");
+                if (v && v[0] == '0')
+                {
+                    return Mode::off;
+                }
+                if (v && v[0] == '1')
+                {
+                    return Mode::always;
+                }
+                return Mode::scene;
+            }();
+            if (mode == Mode::off ||
+                (mode == Mode::scene && g_last_frame_draws.load(std::memory_order_relaxed) < kHoldSceneDraws))
+            {
+                return;
+            }
+            CompileCounts counts = psoCompileCounts();
+            if (counts.requested <= counts.finished)
+            {
+                return;
+            }
+            const auto start = Clock::now();
+            const uint64_t pending = counts.requested - counts.finished;
+            while (counts.requested > counts.finished && !queue.suspended)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                counts = psoCompileCounts();
+            }
+            const double held = std::chrono::duration<double>(Clock::now() - start).count();
+            if (held >= 1.0)
+            {
+                AME_LOG_INFO("d3d12_xs", "held the title at present for %.1f s: %llu PSO compiles pending, %llu created",
+                             held, static_cast<unsigned long long>(pending),
+                             static_cast<unsigned long long>(counts.finished));
+            }
+        }
         constexpr auto kTitleUpdateInterval = std::chrono::milliseconds(500);
         constexpr std::string_view kFirstRunHint = "First run may take a couple of minutes...\n";
 
@@ -270,12 +337,15 @@ namespace ame::xbox::d3d12
                     }
                 }
                 Hresult local_hr = kHrOk;
-                for (const MappingRun& run : runs)
                 {
-                    // xmem's mapping change hook drops the GPU imports of the destination.
-                    if (!xmemAliasPages(run.destination, run.sources))
+                    // xmem's mapping change hook rebinds the GPU views of the destinations, once for all runs.
+                    XmemMappingBatch batch;
+                    for (const MappingRun& run : runs)
                     {
-                        local_hr = kHrInvalidArg;
+                        if (!xmemAliasPages(run.destination, run.sources))
+                        {
+                            local_hr = kHrInvalidArg;
+                        }
                     }
                 }
                 if (on_caller)
@@ -307,6 +377,7 @@ namespace ame::xbox::d3d12
             Clock::time_point start{Clock::now()};
             std::chrono::microseconds interval{16667};
             uint32_t interval_flags{0};
+            uint32_t period{1};          // SetFrameIntervalX PeriodInIntervals (reported by GetFrameStatisticsX)
             uint64_t interval_epoch{0}; // bumped on SetFrameIntervalX to catch concurrent WaitFrameEventX (P5)
             bool origin_scheduled{false};
             bool origin_reschedule_required{false}; // SetFrameIntervalX change clears ORIGIN until rescheduled (Q6)
@@ -316,7 +387,16 @@ namespace ame::xbox::d3d12
             // Origin time of recently handed-out tokens: a frame begun early (token returned on a wait time-out)
             // is not presented before its origin (waitframeeventx.md), which is what paces such titles.
             std::deque<std::pair<FramePipelineToken, Clock::time_point>> origins{};
+            // Presented frames for GetFrameStatisticsX; the console keeps the last 17.
+            std::deque<FrameTimes> history{};
         };
+
+        uint64_t qpcOf(Clock::time_point t)
+        {
+            // NtQueryPerformanceCounter: the steady clock in 100 ns ticks.
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+            return static_cast<uint64_t>(ns / 100);
+        }
 
         FrameClock& frames()
         {
@@ -342,6 +422,8 @@ namespace ame::xbox::d3d12
             bool targets{false};
             bool passes{false};
             bool draws{false};
+            bool draw_log{false};
+            bool snap{false}; // dump only the frame after <dir>/snap appears (the file is removed)
         };
 
         FrameDumpConfig parseFrameDump(const char* v)
@@ -392,6 +474,14 @@ namespace ame::xbox::d3d12
                 else if (item == "draws")
                 {
                     c.passes = c.draws = true;
+                }
+                else if (item == "drawlog")
+                {
+                    c.draw_log = true;
+                }
+                else if (item == "snap")
+                {
+                    c.snap = true;
                 }
             }
             return c;
@@ -626,6 +716,48 @@ namespace ame::xbox::d3d12
             }
         }
 
+        // AME_SNAP_PEEK=<va>:<bytes>[,...]: guest memory (title globals) logged with each dumped frame.
+        void logSnapPeeks(uint64_t frame)
+        {
+            static const std::vector<std::pair<uint64_t, uint32_t>> peeks = [] {
+                std::vector<std::pair<uint64_t, uint32_t>> out;
+                const char* v = std::getenv("AME_SNAP_PEEK");
+                for (const char* p = v; p && *p;)
+                {
+                    char* end = nullptr;
+                    const uint64_t va = std::strtoull(p, &end, 16);
+                    uint32_t bytes = 4;
+                    if (end && *end == ':')
+                    {
+                        bytes = static_cast<uint32_t>(std::strtoul(end + 1, &end, 10));
+                    }
+                    out.emplace_back(va, std::min<uint32_t>(bytes, 256u));
+                    p = (end && *end == ',') ? end + 1 : nullptr;
+                }
+                return out;
+            }();
+            for (const auto& [va, bytes] : peeks)
+            {
+                std::vector<uint8_t> data(bytes);
+                std::string hex;
+                if (platform::vmRead(va, data.data(), data.size()))
+                {
+                    char part[4];
+                    for (uint8_t x : data)
+                    {
+                        std::snprintf(part, sizeof(part), "%02x", x);
+                        hex += part;
+                    }
+                }
+                else
+                {
+                    hex = "(unreadable)";
+                }
+                AME_LOG_INFO("d3d12_xs", "frame dump: frame %llu peek %llx: %s", static_cast<unsigned long long>(frame),
+                             static_cast<unsigned long long>(va), hex.c_str());
+            }
+        }
+
         // Requires presentation::mutex.
         void dumpFrame(FrameDumpConfig& c, Device& dev, VkQueueState& after, uint64_t frame,
                         const std::optional<PresentSource>& source, const std::optional<PresentSource>& overlay)
@@ -640,22 +772,35 @@ namespace ame::xbox::d3d12
             }
             const uint64_t draws_total = dev.draws_total.load(std::memory_order_relaxed);
             const uint64_t frame_draws = draws_total - std::exchange(c.draws_seen, draws_total);
-            const bool due = frame >= std::max(c.first, c.next) && frame_draws >= c.min_draws && c.dumped < c.count;
+            bool due = frame >= std::max(c.first, c.next) && frame_draws >= c.min_draws && c.dumped < c.count;
+            if (c.snap && due)
+            {
+                std::error_code snap_ec;
+                due = std::filesystem::remove(c.dir / "snap", snap_ec);
+                if (platform::HostWindow* win = environment().window; win && win->takeSnapRequest())
+                {
+                    AME_LOG_INFO("d3d12_xs", "snap armed (F9)");
+                    due = true;
+                }
+            }
             if (c.dir.empty() || (!traced && !due))
             {
                 return;
             }
             if (!traced)
             {
+                logSnapPeeks(frame);
                 ++c.dumped;
                 c.next = frame + c.every;
-                if (c.passes)
+                if (c.passes || c.draw_log)
                 {
                     std::lock_guard pl(passes.mutex);
+                    passes.pass_targets.store(c.passes, std::memory_order_relaxed);
                     passes.dir = c.dir;
                     passes.frame = frame + 1;
                     passes.submission = 0;
                     passes.draws = c.draws;
+                    passes.draw_log = c.draw_log;
                     passes.armed.store(true, std::memory_order_release);
                 }
             }
@@ -761,6 +906,12 @@ namespace ame::xbox::d3d12
             uint32_t presents_in_window{0};
             Clock::time_point window_start{Clock::now()};
             Clock::time_point last_present_time{};
+            // Idle presents (overlayMain): what was last shown and when, to show it again with the current overlay.
+            Device* idle_dev{nullptr};
+            VkQueueState* idle_queue{nullptr};
+            std::optional<PresentSource> idle_source{};
+            std::optional<PresentSource> idle_overlay{};
+            Clock::time_point last_shown{};
             Clock::time_point fps_window_start{Clock::now()};
             uint32_t fps_window_frames{0};
             double last_fps{0.0};
@@ -917,9 +1068,51 @@ namespace ame::xbox::d3d12
             return text;
         }
 
-        // Computes the overlay text once per tick for PresentX to draw, and mirrors it into the window title, which
-        // is the only progress shown before the title's first PresentX (it creates its first PSOs before presenting).
-        // This thread never presents: a second presenting thread would compete with the title for swapchain images.
+        // The stored plane with its shadow image looked up again: the title may have released the target since.
+        const PresentSource* idlePlane(const Device& dev, std::optional<PresentSource>& plane)
+        {
+            if (!plane)
+            {
+                return nullptr;
+            }
+            if (plane->image != VK_NULL_HANDLE)
+            {
+                if (!dev.images)
+                {
+                    return nullptr;
+                }
+                std::lock_guard il(dev.images->mutex());
+                VkGuestImage* img = dev.images->find(plane->va, plane->width, plane->height);
+                if (!img || !img->gpu_written)
+                {
+                    plane.reset();
+                    return nullptr;
+                }
+                plane->image = img->image;
+            }
+            return &*plane;
+        }
+
+        // Shows the last frame again, with the current overlay text, when nothing was presented for a while.
+        // Called with the presentation mutex held, like PresentX, so the two never race for a swapchain image.
+        void idlePresent(Presentation& p, Clock::time_point now)
+        {
+            if (!p.presenter || !p.idle_dev || !p.idle_queue || now - p.last_shown < kIdlePresentInterval)
+            {
+                return;
+            }
+            const PresentSource* source = idlePlane(*p.idle_dev, p.idle_source);
+            const PresentSource* overlay = source ? idlePlane(*p.idle_dev, p.idle_overlay) : nullptr;
+            const std::string notifications = p.overlay_on ? overlayNotifications().update(now) : std::string{};
+            const std::string_view logo = (p.overlay_on && p.frames == 0) ? runtimeVersion() : std::string_view{};
+            p.presenter->present(source, *p.idle_queue,
+                                 {.bottom_left = p.overlay_shown, .logo_version = logo, .notifications = notifications},
+                                 overlay);
+            p.last_shown = now;
+        }
+
+        // Computes the overlay text once per tick for PresentX to draw, mirrors it into the window title, and
+        // presents the last frame again when the title has not presented for kIdlePresentInterval.
         void overlayMain()
         {
             platform::HostWindow* win = environment().window;
@@ -941,6 +1134,7 @@ namespace ame::xbox::d3d12
                     syncControllers(p);
                     text = overlayText(p, now);
                     p.overlay_shown = text.empty() ? std::string{} : std::string(kFirstRunHint) + text;
+                    idlePresent(p, now);
                 }
                 if (win && text != titled && (text.empty() || now - titled_at >= kTitleUpdateInterval))
                 {
@@ -980,10 +1174,7 @@ namespace ame::xbox::d3d12
         {
             p.debug_overlay_headless = true;
         }
-        if (p.overlay_on)
-        {
-            std::thread(overlayMain).detach();
-        }
+        std::thread(overlayMain).detach();
         p.presenter = VkPresenter::create(*dev.vk, windowExtent, wantedHdr());
         if (!p.presenter)
         {
@@ -999,6 +1190,9 @@ namespace ame::xbox::d3d12
         const std::string notifications = p.overlay_on ? overlayNotifications().update(Clock::now()) : std::string{};
         const std::string_view logo = p.overlay_on ? runtimeVersion() : std::string_view{};
         p.presenter->present(nullptr, dev.vk->universalQueue(), {.logo_version = logo, .notifications = notifications});
+        p.idle_dev = &dev;
+        p.idle_queue = &dev.vk->universalQueue();
+        p.last_shown = Clock::now();
     }
 
     Hresult AME_WINABI queuePresentX(CommandQueueObj* self, uint32_t plane_count,
@@ -1046,17 +1240,41 @@ namespace ame::xbox::d3d12
             planes[0].token ? planes[0].token : (plane_count > 1 ? planes[1].token : FramePipelineToken{0});
         {
             auto& c = frames();
+            FrameTimes times{};
+            times.token = token;
+            times.present_call = qpcOf(Clock::now());
+            times.plane_count = plane_count;
             std::unique_lock fl(c.mutex);
             auto it = std::find_if(c.origins.begin(), c.origins.end(),
                                    [&](const auto& o) { return o.first == token; });
             if (it != c.origins.end())
             {
+                times.origin = qpcOf(it->second);
                 const auto origin = std::min(it->second, Clock::now() + 4 * c.interval);
                 fl.unlock();
                 std::this_thread::sleep_until(origin);
                 fl.lock();
             }
             c.presented_token = std::max(c.presented_token, token);
+            if (token != 0)
+            {
+                const auto queued = Clock::now();
+                times.present_queue = qpcOf(queued);
+                if (times.origin == 0)
+                {
+                    times.origin = times.present_call;
+                }
+                // Shown at the next interval boundary of the display clock.
+                const auto since = queued - c.start;
+                const auto intervals =
+                    since <= Clock::duration::zero() ? 0 : (since + c.interval - Clock::duration(1)) / c.interval;
+                times.vsync = qpcOf(c.start + intervals * c.interval);
+                c.history.push_back(times);
+                if (c.history.size() > 17)
+                {
+                    c.history.pop_front();
+                }
+            }
             c.cv.notify_all();
         }
 
@@ -1216,6 +1434,7 @@ namespace ame::xbox::d3d12
             const auto now = Clock::now();
             const uint64_t draws_now = self->dev->draws_total.load(std::memory_order_relaxed);
             p.last_frame_draws = draws_now - std::exchange(p.prev_draws_total, draws_now);
+            g_last_frame_draws.store(p.last_frame_draws, std::memory_order_relaxed);
             if (p.frames == 1)
             {
                 p.window_start = now;
@@ -1260,12 +1479,22 @@ namespace ame::xbox::d3d12
                 const bool show_debug = win ? win->debugOverlay() : p.debug_overlay_headless;
                 const std::string debug_text = show_debug ? buildDebugOverlay(p, *self->dev, source) : std::string{};
                 p.presenter->setHdr(wantedHdr());
+                const auto present_start = Clock::now();
                 p.presenter->present(source ? &*source : nullptr, *self->queue,
                                      {.bottom_left = p.overlay_shown,
                                       .logo_version = logo,
                                       .debug_info = debug_text,
                                       .notifications = notifications},
                                      overlay ? &*overlay : nullptr);
+                if (gpuProfileEnabled())
+                {
+                    gpuProfilePresent(Clock::now() - present_start);
+                }
+                p.idle_dev = self->dev;
+                p.idle_queue = self->queue;
+                p.idle_source = source;
+                p.idle_overlay = overlay;
+                p.last_shown = Clock::now();
             }
 
             if (self->dev->images)
@@ -1309,17 +1538,18 @@ namespace ame::xbox::d3d12
                 const auto level = p.presenter ? log::Level::debug : log::Level::info;
                 log::write(level, "d3d12_xs",
                            "PresentX: %.1f fps, %ux%u fmt %u, flags %X, %llu draws, %llu skipped, %llu clears, %llu "
-                           "re-uploads (%llu watch checks, %.1f MiB hashed)",
+                           "re-uploads (%llu watch checks, %.1f MiB hashed), %llu overwritten images retired",
                            p.presents_in_window / secs, bg_res ? static_cast<uint32_t>(bg_res->desc.width) : 0,
                            bg_res ? bg_res->desc.height : 0, bg_res ? bg_res->desc.format : 0, cap->flags,
                            static_cast<unsigned long long>(draws_window), static_cast<unsigned long long>(skipped_window),
                            static_cast<unsigned long long>(clears_window),
                            static_cast<unsigned long long>(ws.reuploads), static_cast<unsigned long long>(ws.watch_checks),
-                           ws.hashed_bytes / 1048576.0);
+                           ws.hashed_bytes / 1048576.0, static_cast<unsigned long long>(ws.retired_overwritten));
                 p.presents_in_window = 0;
                 p.window_start = now;
             }
         });
+        holdForCompileBacklog(*self);
         return kHrOk;
     }
 
@@ -1394,6 +1624,7 @@ namespace ame::xbox::d3d12
         // flight are bounded by the swapchain instead (FIFO presents block).
         c.interval = next_interval;
         c.interval_flags = flags;
+        c.period = std::max<uint32_t>(period, 1);
         c.start = Clock::now(); // origin indices count from the new interval's start
         c.origins_consumed = 0;
         ++c.interval_epoch;
@@ -1422,9 +1653,8 @@ namespace ame::xbox::d3d12
         return kHrOk;
     }
 
-    Hresult AME_WINABI devWaitFrameEventX(Device* /*self*/, uint32_t type, uint32_t timeout_ms,
-                                              const WaitFrameObjectList* waits, uint32_t flags,
-                                              FramePipelineToken* token)
+    static Hresult waitFrameEvent(uint32_t type, uint32_t timeout_ms, const WaitFrameObjectList* waits,
+                                  uint32_t flags, FramePipelineToken* token)
     {
         if (!token || type > kFrameEventDisplayFlip)
         {
@@ -1511,5 +1741,108 @@ namespace ame::xbox::d3d12
             *waits->signaled_object_index = signaled ? kSignaledObjectIndexPrimary : kSignaledObjectIndexNone;
         }
         return signaled ? kHrOk : kHrFalse;
+    }
+
+    Hresult fillFrameStatistics(const FrameTimes* times, const FrameIntervalState& interval, uint64_t now,
+                                uint32_t type_set, uint32_t* count, FrameStatistics* statistics)
+    {
+        constexpr uint32_t kKnown = kFrameStatisticsFrameInterval | kFrameStatisticsFrameEvent |
+                                    kFrameStatisticsPowerScaling | kFrameStatisticsRender | kFrameStatisticsPresent |
+                                    kFrameStatisticsDisplay | kFrameStatisticsInput;
+        if (!count || type_set == 0 || (type_set & ~kKnown) != 0 || (*count != 0 && !statistics))
+        {
+            return kHrInvalidArg;
+        }
+        std::array<FrameStatistics, 5> entries;
+        std::memset(entries.data(), 0, sizeof(entries)); // the union: zero every member, not only the first
+        uint32_t available = 0;
+        auto add = [&](uint32_t type) -> FrameStatistics& {
+            FrameStatistics& e = entries[available++];
+            e.type = type;
+            return e;
+        };
+        if (times)
+        {
+            const uint64_t interval_qpc = uint64_t(interval.length_us) * 10u;
+            if (type_set & kFrameStatisticsFrameInterval)
+            {
+                FrameStatistics& e = add(kFrameStatisticsFrameInterval);
+                e.interval = {interval.length_us, interval.period, interval.flags};
+            }
+            if (type_set & kFrameStatisticsFrameEvent)
+            {
+                FrameStatistics& e = add(kFrameStatisticsFrameEvent);
+                e.event.event_type = kFrameEventOrigin;
+                e.event.wait_call_time = times->origin;
+                e.event.signal_time = times->origin;
+                e.event.wait_return_time = times->origin;
+            }
+            if (type_set & kFrameStatisticsRender)
+            {
+                FrameStatistics& e = add(kFrameStatisticsRender);
+                e.render.gpu_write_complete_time = times->present_call;
+                const uint64_t busy = times->present_call - std::min(times->origin, times->present_call);
+                e.render.gpu_busy_duration = std::min(busy, interval_qpc);
+            }
+            if (type_set & kFrameStatisticsPresent)
+            {
+                FrameStatistics& e = add(kFrameStatisticsPresent);
+                e.present.plane_count = static_cast<uint8_t>(times->plane_count);
+                e.present.view_count = 1;
+                e.present.present_call_time = times->present_call;
+                e.present.present_queue_time = times->present_queue;
+                e.present.present_return_time = times->present_queue;
+                e.present.gpu_process_time = times->present_queue;
+                e.present.plane_swap_mask = 1;
+            }
+            if ((type_set & kFrameStatisticsDisplay) && times->vsync <= now)
+            {
+                FrameStatistics& e = add(kFrameStatisticsDisplay);
+                e.display.vsync_time = times->vsync;
+                e.display.flip_time = times->vsync;
+            }
+        }
+        if (!statistics)
+        {
+            *count = available;
+            return available ? kHrOk : kHrFalse;
+        }
+        const uint32_t written = std::min(*count, available);
+        std::copy_n(entries.begin(), written, statistics);
+        *count = written;
+        return written ? kHrOk : kHrFalse;
+    }
+
+    Hresult AME_WINABI devGetFrameStatisticsX(Device* /*self*/, FramePipelineToken token, uint32_t type_set,
+                                              uint32_t* count, FrameStatistics* statistics)
+    {
+        auto& c = frames();
+        std::lock_guard lock(c.mutex);
+        if (token == 0 || token >= c.next_token)
+        {
+            if (count)
+            {
+                *count = 0;
+            }
+            return kHrInvalidArg;
+        }
+        const auto it = std::find_if(c.history.begin(), c.history.end(),
+                                     [&](const FrameTimes& f) { return f.token == token; });
+        const FrameIntervalState interval{static_cast<uint32_t>(c.interval.count()), c.period, c.interval_flags};
+        return fillFrameStatistics(it != c.history.end() ? &*it : nullptr, interval, qpcOf(Clock::now()), type_set,
+                                   count, statistics);
+    }
+
+    Hresult AME_WINABI devWaitFrameEventX(Device* /*self*/, uint32_t type, uint32_t timeout_ms,
+                                          const WaitFrameObjectList* waits, uint32_t flags, FramePipelineToken* token)
+    {
+        if (!gpuProfileEnabled())
+        {
+            return waitFrameEvent(type, timeout_ms, waits, flags, token);
+        }
+        const auto start = Clock::now();
+        const Hresult hr = waitFrameEvent(type, timeout_ms, waits, flags, token);
+        gpuProfileAddFrameWait(Clock::now() - start);
+        return hr;
     }
 } // namespace ame::xbox::d3d12

@@ -212,6 +212,7 @@ add_library(ame_xbox STATIC
     src/xbox/mmdevapi.cpp
     src/xbox/shape_xma.cpp
     src/xbox/d3d12/bindless_heap.cpp
+    src/xbox/d3d12/bvh_check.cpp
     src/xbox/d3d12/command_descriptors.cpp
     src/xbox/d3d12/command_execute.cpp
     src/xbox/d3d12/command_graphics.cpp
@@ -220,6 +221,7 @@ add_library(ame_xbox STATIC
     src/xbox/d3d12/descriptors.cpp
     src/xbox/d3d12/device.cpp
     src/xbox/d3d12/frame_dump.cpp
+    src/xbox/d3d12/gpu_profile.cpp
     src/xbox/d3d12/graphics_pipeline.cpp
     src/xbox/d3d12/memory_wait.cpp
     src/xbox/d3d12/overlay.cpp
@@ -250,6 +252,7 @@ add_library(ame_xbox STATIC
     src/xbox/xgameruntime.cpp
     src/xbox/xdisplay.cpp
     src/xbox/xgamesave.cpp
+    src/xbox/xpersistentlocalstorage.cpp
     src/xbox/xma2.cpp
     src/xbox/xma2_tables.cpp
     src/xbox/xmem.cpp
@@ -271,12 +274,18 @@ add_library(ame_shader STATIC
     src/shader/resource_tracker.cpp
     src/shader/ir.cpp
     src/shader/structurize.cpp
+    src/shader/lane_analysis.cpp
     src/shader/spirv_emit.cpp
+    src/shader/spirv_module.cpp
     src/shader/compiler.cpp
     src/shader/graphics.cpp
     src/shader/spirv_optimize.cpp
     src/shader/spirv_ssa.cpp
     src/shader/serialize.cpp
+    src/shader/tir.cpp
+    src/shader/tir_lower.cpp
+    src/shader/tir_passes.cpp
+    src/shader/tir_spirv.cpp
 )
 # The SPIR-V optimizer runs on every translated module at PSO creation, so it is part of the runtime.
 target_link_libraries(ame_shader PUBLIC ame_common ZLIB::ZLIB PRIVATE SPIRV-Headers::SPIRV-Headers SPIRV-Tools-opt)
@@ -352,15 +361,18 @@ ame_configure_warnings(ame-convert)
 
 # 3. Developer inspection, coverage census, and hardware oracle CLI
 add_executable(ame-dev
+    src/apps/dev/diff_graphics.cpp
+    src/apps/dev/diff_runner.cpp
+    src/apps/dev/diff_shaders.cpp
     src/apps/dev/main.cpp
     src/apps/dev/shader_archive.cpp
     src/apps/dev/validate_shaders.cpp
 )
-target_link_libraries(ame-dev PRIVATE ame_xbox ame_shader ame_shader_validate ZLIB::ZLIB)
+target_link_libraries(ame-dev PRIVATE ame_xbox ame_shader ame_shader_validate SPIRV-Headers::SPIRV-Headers Vulkan::Vulkan
+                                      ZLIB::ZLIB)
 # bench-shaders forks per driver compile and reads perf counters and /proc.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(ame-dev PRIVATE src/apps/dev/bench_shaders.cpp)
-    target_link_libraries(ame-dev PRIVATE SPIRV-Headers::SPIRV-Headers)
     target_compile_definitions(ame-dev PRIVATE AME_HAS_BENCH_SHADERS=1)
 endif()
 if(AME_ENABLE_RDNA2_ORACLE)
@@ -394,6 +406,12 @@ if(AME_BUILD_TESTS)
     target_link_libraries(test_d3d12_overlay PRIVATE ame_xbox)
     ame_configure_warnings(test_d3d12_overlay)
     add_test(NAME d3d12_overlay COMMAND test_d3d12_overlay)
+
+    # GetFrameStatisticsX entries as GTA 6 reads them.
+    add_executable(test_d3d12_frame_statistics tests/test_d3d12_frame_statistics.cpp)
+    target_link_libraries(test_d3d12_frame_statistics PRIVATE ame_xbox)
+    ame_configure_warnings(test_d3d12_frame_statistics)
+    add_test(NAME d3d12_frame_statistics COMMAND test_d3d12_frame_statistics)
 
     # Opt-in FidelityFX upscaler HLE stub (AME_UPSCALER=native|noop|passthrough) and D3D12 passthrough blit.
     add_executable(test_fidelityfx tests/test_fidelityfx.cpp)
@@ -446,6 +464,12 @@ if(AME_BUILD_TESTS)
     endif()
     add_test(NAME write_tracker_off COMMAND test_write_tracker)
     set_tests_properties(write_tracker_off PROPERTIES ENVIRONMENT AME_WRITE_TRACKER=off)
+    # WriteTracker cost at tens of thousands of watches; prints timings, skips (77) without uffd_wp.
+    add_executable(test_write_tracker_bench tests/test_write_tracker_bench.cpp)
+    target_link_libraries(test_write_tracker_bench PRIVATE ame_platform)
+    ame_configure_warnings(test_write_tracker_bench)
+    add_test(NAME write_tracker_bench COMMAND test_write_tracker_bench)
+    set_tests_properties(write_tracker_bench PROPERTIES SKIP_RETURN_CODE 77)
 
     # Multi-threaded CPU block-slab detiler: bit-exact parity with detile.comp across 256B/4KB/64KB swizzle modes.
     add_executable(test_cpu_detile tests/test_cpu_detile.cpp src/xbox/d3d12/cpu_detile.cpp)
@@ -453,6 +477,12 @@ if(AME_BUILD_TESTS)
     target_link_libraries(test_cpu_detile PRIVATE Threads::Threads)
     ame_configure_warnings(test_cpu_detile)
     add_test(NAME cpu_detile COMMAND test_cpu_detile)
+
+    # AME_BVH_CHECK's tree and counter checks for XboxBvhBuilder.dll's bottom-up kernels.
+    add_executable(test_bvh_check tests/test_bvh_check.cpp src/xbox/d3d12/bvh_check.cpp)
+    target_include_directories(test_bvh_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    ame_configure_warnings(test_bvh_check)
+    add_test(NAME bvh_check COMMAND test_bvh_check)
 
     # XMA2 decoder: codebooks, transforms, crafted bitstreams, fuzzing and the reference vectors.
     add_executable(test_xma2 tests/test_xma2.cpp)
@@ -508,6 +538,15 @@ if(AME_BUILD_TESTS)
     add_test(NAME vk_address_table COMMAND test_vk_address_table)
     set_tests_properties(vk_address_table PROPERTIES SKIP_RETURN_CODE 77)
 
+    # Per-page host-pointer imports against sparse rebinds into one long-lived import (prints the costs).
+    add_executable(test_vk_import_bench tests/test_vk_import_bench.cpp)
+    target_link_libraries(test_vk_import_bench PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_import_bench)
+    add_test(NAME vk_import_bench COMMAND test_vk_import_bench)
+    add_test(NAME vk_import_bench_amd COMMAND test_vk_import_bench)
+    set_tests_properties(vk_import_bench vk_import_bench_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_import_bench_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
     # Vulkan VRAM residency: memory budget, priority, pageable device-local memory, and host-memory overflow fallback.
     add_executable(test_vk_memory_residency tests/test_vk_memory_residency.cpp)
     target_link_libraries(test_vk_memory_residency PRIVATE ame_xbox)
@@ -520,6 +559,15 @@ if(AME_BUILD_TESTS)
     set_tests_properties(vk_memory_residency_vvl PROPERTIES ENVIRONMENT
         "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
 
+    # RGB9E5 images held as B10G11R11 (forced on any device): which images, conversion on upload and readback.
+    add_executable(test_rgb9e5_substitute tests/test_rgb9e5_substitute.cpp)
+    target_link_libraries(test_rgb9e5_substitute PRIVATE ame_xbox)
+    ame_configure_warnings(test_rgb9e5_substitute)
+    add_test(NAME rgb9e5_substitute COMMAND test_rgb9e5_substitute)
+    add_test(NAME rgb9e5_substitute_amd COMMAND test_rgb9e5_substitute)
+    set_tests_properties(rgb9e5_substitute rgb9e5_substitute_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(rgb9e5_substitute_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
     # Runtime-format typed buffers as storage buffers (as on NVIDIA) against the static-format path, on the default
     # device and on an AMD one when present; skipped (77) without a usable device.
     add_executable(test_vk_typed_buffers tests/test_vk_typed_buffers.cpp)
@@ -529,6 +577,24 @@ if(AME_BUILD_TESTS)
     add_test(NAME vk_typed_buffers_amd COMMAND test_vk_typed_buffers)
     set_tests_properties(vk_typed_buffers vk_typed_buffers_amd PROPERTIES SKIP_RETURN_CODE 77)
     set_tests_properties(vk_typed_buffers_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # image_gather4_l / _o against a hardware gather model, portable fallback and VK_AMD_texture_gather_bias_lod.
+    add_executable(test_vk_gather_lod tests/test_vk_gather_lod.cpp)
+    target_link_libraries(test_vk_gather_lod PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_gather_lod)
+    add_test(NAME vk_gather_lod COMMAND test_vk_gather_lod)
+    add_test(NAME vk_gather_lod_amd COMMAND test_vk_gather_lod)
+    set_tests_properties(vk_gather_lod vk_gather_lod_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_gather_lod_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # Contended global_atomic_fmin/fmax: native and compare-exchange lowering against the RDNA2 model.
+    add_executable(test_vk_float_atomics tests/test_vk_float_atomics.cpp)
+    target_link_libraries(test_vk_float_atomics PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_float_atomics)
+    add_test(NAME vk_float_atomics COMMAND test_vk_float_atomics)
+    add_test(NAME vk_float_atomics_amd COMMAND test_vk_float_atomics)
+    set_tests_properties(vk_float_atomics vk_float_atomics_amd PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    set_tests_properties(vk_float_atomics_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
 
     # Sync primitive stress test: host backends directly, plus guest kernelbase/ntdll paths when the
     # sysroot is vendored. AME_SYNC_STRESS_ITERS scales it up for soak runs.
@@ -843,16 +909,16 @@ if(AME_BUILD_TESTS)
                 set(floor "${AME_SHADER_CORPUS_MIN_OK_${stage_upper}}")
             endif()
             add_test(NAME ${test_name}
-                COMMAND ame-dev validate-shaders --skip-if-missing --stage ${stage} --min-ok "${floor}" --top 10)
+                COMMAND ame-dev validate-shaders --skip-if-missing --stage ${stage} --target radv --min-ok "${floor}" --top 10)
             # Every module also goes through the optimizer post-pass, which must keep it valid.
             set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT AME_SPIRV_OPT=1)
         endforeach()
         # Compute and mesh again as translated for 32-wide subgroups (dual-bank or half waves); the other stages'
         # modules do not change there.
         add_test(NAME shader_corpus_validation_subgroup32
-            COMMAND ame-dev validate-shaders --skip-if-missing --stage cs --subgroup32 --no-texel-buffers --min-ok "${AME_SHADER_CORPUS_MIN_OK}" --top 10)
+            COMMAND ame-dev validate-shaders --skip-if-missing --stage cs --target nvidia --min-ok "${AME_SHADER_CORPUS_MIN_OK}" --top 10)
         add_test(NAME shader_corpus_validation_ms_subgroup32
-            COMMAND ame-dev validate-shaders --skip-if-missing --stage ms --subgroup32 --no-texel-buffers --min-ok "${AME_SHADER_CORPUS_MIN_OK_MS}" --top 10)
+            COMMAND ame-dev validate-shaders --skip-if-missing --stage ms --target nvidia --min-ok "${AME_SHADER_CORPUS_MIN_OK_MS}" --top 10)
         set_tests_properties(shader_corpus_validation_subgroup32 shader_corpus_validation_ms_subgroup32 PROPERTIES
             SKIP_RETURN_CODE 77 ENVIRONMENT AME_SPIRV_OPT=1)
 

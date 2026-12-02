@@ -28,4 +28,9 @@ namespace ame::dev
     // The shaders.rpf record named `name` (e.g. "GpuParticleSort:CS_GpuSorting_Flip_c9a64187_Wrapped"), without
     // inflating the rest of the archive.
     std::optional<ArchiveShader> findNamedDxbc(std::span<const uint8_t> buf, std::string_view name);
+
+    // "0x<HEX>", as archive offsets appear in labels and dump file names.
+    std::string hexOffset(size_t off);
+    // The body of a JSON string literal for `s`.
+    std::string jsonEscape(std::string_view s);
 } // namespace ame::dev

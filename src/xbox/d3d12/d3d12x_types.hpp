@@ -611,6 +611,121 @@ namespace ame::xbox::d3d12
         kFrameEventDisplayVblank = 1,
         kFrameEventDisplayFlip = 2,
     };
+    enum : uint32_t // D3D12XBOX_FRAME_STATISTICS_TYPE
+    {
+        kFrameStatisticsFrameInterval = 0x1,
+        kFrameStatisticsFrameEvent = 0x2,
+        kFrameStatisticsPowerScaling = 0x4,
+        kFrameStatisticsRender = 0x100,
+        kFrameStatisticsPresent = 0x1000,
+        kFrameStatisticsDisplay = 0x10000,
+        kFrameStatisticsInput = 0x100000,
+    };
+
+    struct InputStatistics // D3D12XBOX_INPUT_STATISTICS
+    {
+        uint64_t context;
+        uint64_t origin_time;
+        uint64_t available_time;
+        uint64_t query_time;
+    };
+    static_assert(sizeof(InputStatistics) == 32);
+
+    struct FrameIntervalStatistics // D3D12XBOX_FRAME_INTERVAL_STATISTICS
+    {
+        uint32_t length_in_microseconds;
+        uint32_t period_in_intervals;
+        uint32_t flags; // D3D12XBOX_FRAME_INTERVAL_FLAGS
+    };
+    static_assert(sizeof(FrameIntervalStatistics) == 12);
+
+    struct FrameEventStatistics // D3D12XBOX_FRAME_EVENT_STATISTICS
+    {
+        uint32_t event_type; // D3D12XBOX_FRAME_EVENT_TYPE
+        uint32_t pad0;
+        uint64_t wait_call_time;
+        uint64_t signal_time;
+        uint64_t wait_return_time;
+        uint32_t interval_offset_in_microseconds;
+        uint32_t signal_flags;     // D3D12XBOX_SCHEDULE_FRAME_EVENT_FLAGS
+        uint32_t statistics_flags; // D3D12XBOX_FRAME_EVENT_STATISTICS_FLAGS
+        uint32_t pad1;
+    };
+    static_assert(sizeof(FrameEventStatistics) == 48);
+    static_assert(offsetof(FrameEventStatistics, wait_call_time) == 8);
+    static_assert(offsetof(FrameEventStatistics, interval_offset_in_microseconds) == 32);
+    static_assert(offsetof(FrameEventStatistics, statistics_flags) == 40);
+
+    struct PresentStatistics // D3D12XBOX_PRESENT_STATISTICS
+    {
+        uint8_t plane_index;
+        uint8_t plane_count;
+        uint8_t view_count;
+        uint8_t pad0[5];
+        uint64_t present_call_time;
+        uint64_t present_queue_time;
+        uint64_t present_return_time;
+        uint64_t gpu_process_time;
+        uint8_t queued_frame_count;
+        uint8_t pad1;
+        uint16_t plane_swap_mask;
+        uint32_t flags; // D3D12XBOX_FRAME_PRESENT_STATISTICS_FLAGS
+    };
+    static_assert(sizeof(PresentStatistics) == 48);
+    static_assert(offsetof(PresentStatistics, present_call_time) == 8);
+    static_assert(offsetof(PresentStatistics, gpu_process_time) == 32);
+    static_assert(offsetof(PresentStatistics, queued_frame_count) == 40);
+    static_assert(offsetof(PresentStatistics, plane_swap_mask) == 42);
+    static_assert(offsetof(PresentStatistics, flags) == 44);
+
+    struct RenderStatistics // D3D12XBOX_RENDER_STATISTICS
+    {
+        uint8_t plane_index;
+        uint8_t pad0[7];
+        uint64_t gpu_write_complete_time;
+        uint64_t gpu_busy_duration;
+    };
+    static_assert(sizeof(RenderStatistics) == 24);
+
+    struct DisplayStatistics // D3D12XBOX_DISPLAY_STATISTICS
+    {
+        uint8_t plane_index;
+        uint8_t pad0[7];
+        uint64_t vsync_time;
+        uint64_t flip_time;
+        float percent_scanned;
+        uint32_t pad1;
+    };
+    static_assert(sizeof(DisplayStatistics) == 32);
+    static_assert(offsetof(DisplayStatistics, flip_time) == 16);
+
+    struct PowerScalingStatistics // D3D12XBOX_POWERSCALING_STATISTICS
+    {
+        uint8_t plane_index;
+        uint8_t pad0[7];
+        uint64_t gpu_busy_duration_scaled;
+        double scale_factor;
+    };
+    static_assert(sizeof(PowerScalingStatistics) == 24);
+
+    struct FrameStatistics // D3D12XBOX_FRAME_STATISTICS
+    {
+        uint32_t type; // one D3D12XBOX_FRAME_STATISTICS_TYPE bit
+        uint32_t pad0;
+        union
+        {
+            FrameIntervalStatistics interval;
+            FrameEventStatistics event;
+            InputStatistics input;
+            RenderStatistics render;
+            PresentStatistics present;
+            DisplayStatistics display;
+            PowerScalingStatistics power_scaling;
+        };
+    };
+    static_assert(sizeof(FrameStatistics) == 56);
+    static_assert(offsetof(FrameStatistics, present) == 8);
+
     constexpr uint32_t kWaitFrameEventFlagWaitAll = 0x1;            // D3D12XBOX_WAIT_FRAME_EVENT_FLAG_WAIT_ALL
     constexpr uint32_t kWaitFrameEventFlagProcessTokenOnTimeout = 0x2; // ..._PROCESS_TOKEN_ON_TIMEOUT
     constexpr uint32_t kWaitFrameEventInfinite = 0xFFFFFFFFu;        // D3D12XBOX_WAIT_FRAME_EVENT_INFINITE

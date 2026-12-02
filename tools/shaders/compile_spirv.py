@@ -18,7 +18,7 @@ import tempfile
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 SHADERS = [
     os.path.join(ROOT, "src", "xbox", "d3d12", name)
-    for name in ("detile.comp", "present_color.comp", "texture_blit.comp")
+    for name in ("detile.comp", "present_color.comp", "rgb9e5_convert.comp", "texture_blit.comp")
 ]
 
 

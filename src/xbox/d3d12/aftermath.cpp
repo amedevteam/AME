@@ -6,9 +6,11 @@
 #include <vulkan/vulkan.h>
 
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -46,11 +48,21 @@ namespace ame::xbox::d3d12
         using IdentifierFn = uint32_t (*)(uint32_t version, const void* info, uint32_t size,
                                            ShaderDebugInfoIdentifier* out);
 
+        struct SpirvCode
+        {
+            const void* data;
+            uint32_t size;
+        };
+        using SpirvHashFn = uint32_t (*)(uint32_t version, const SpirvCode* code, uint64_t* hash);
+
         struct State
         {
             std::filesystem::path dir{};
             StatusFn get_status{nullptr};
             IdentifierFn get_identifier{nullptr};
+            SpirvHashFn spirv_hash{nullptr};
+            std::mutex shaders_mutex{};
+            std::FILE* shaders{nullptr};
             std::atomic<bool> enabled{false};
             std::atomic<uint32_t> dumps{0};
         };
@@ -111,6 +123,8 @@ namespace ame::xbox::d3d12
         s.get_status = reinterpret_cast<StatusFn>(platform::hostLibrarySymbol(lib, "GFSDK_Aftermath_GetCrashDumpStatus"));
         s.get_identifier = reinterpret_cast<IdentifierFn>(
             platform::hostLibrarySymbol(lib, "GFSDK_Aftermath_GetShaderDebugInfoIdentifier"));
+        s.spirv_hash =
+            reinterpret_cast<SpirvHashFn>(platform::hostLibrarySymbol(lib, "GFSDK_Aftermath_GetShaderHashSpirv"));
         if (!enable)
         {
             AME_LOG_WARN("d3d12_xs", "Aftermath: %s has no GFSDK_Aftermath_EnableGpuCrashDumps", lib_path);
@@ -144,6 +158,48 @@ namespace ame::xbox::d3d12
                VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_RESOURCE_TRACKING_BIT_NV |
                VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_AUTOMATIC_CHECKPOINTS_BIT_NV |
                VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_ERROR_REPORTING_BIT_NV;
+    }
+
+    void aftermathNoteShader(std::span<const uint32_t> spirv, uint64_t program_hash, unsigned stage)
+    {
+        State& s = aftermath();
+        if (!s.enabled.load() || s.spirv_hash == nullptr)
+        {
+            return;
+        }
+        const SpirvCode code{spirv.data(), static_cast<uint32_t>(spirv.size_bytes())};
+        uint64_t hash = 0;
+        if (s.spirv_hash(kVersionApi, &code, &hash) != kResultSuccess)
+        {
+            return;
+        }
+        // AME_AFTERMATH_SAVE=<program hash>[,...]: also keep those modules, as <Aftermath hash>.spv, for the dump
+        // decoder to map a faulting PC back to the SPIR-V.
+        if (const char* save = std::getenv("AME_AFTERMATH_SAVE"); save != nullptr && save[0] != '\0')
+        {
+            char hex[17];
+            std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(program_hash));
+            if (std::strstr(save, hex) != nullptr)
+            {
+                const std::string path = (s.dir / (std::to_string(hash) + ".spv")).string();
+                if (std::FILE* f = std::fopen(path.c_str(), "wb"))
+                {
+                    std::fwrite(spirv.data(), sizeof(uint32_t), spirv.size(), f);
+                    std::fclose(f);
+                }
+            }
+        }
+        std::lock_guard lock(s.shaders_mutex);
+        if (s.shaders == nullptr)
+        {
+            s.shaders = std::fopen((s.dir / "shaders.txt").string().c_str(), "w");
+        }
+        if (s.shaders != nullptr)
+        {
+            std::fprintf(s.shaders, "%llu %016llx 0x%X %zu\n", static_cast<unsigned long long>(hash),
+                         static_cast<unsigned long long>(program_hash), stage, spirv.size());
+            std::fflush(s.shaders);
+        }
     }
 
     void aftermathWaitForDump()

@@ -239,7 +239,7 @@ namespace ame::xbox::d3d12
     }
 
     std::unique_ptr<ImageReadback> recordReadback(VkBackend& vk, VkCommandBuffer cb, VkImage image, VkFormat format,
-                                                    uint32_t width, uint32_t height)
+                                                    uint32_t width, uint32_t height, uint32_t mip)
     {
         const Layout l = layoutOf(format);
         const uint32_t bpp = bytesOf(l);
@@ -290,7 +290,7 @@ namespace ame::xbox::d3d12
         VkBufferImageCopy r{};
         r.imageSubresource = {l == Layout::d32f ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT)
                                                 : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),
-                              0, 0, 1};
+                              mip, 0, 1};
         r.imageExtent = {width, height, 1};
         vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_GENERAL, rb->buffer, 1, &r);
         mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;

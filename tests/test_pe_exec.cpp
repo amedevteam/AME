@@ -109,6 +109,13 @@ int main()
         return 1;
     }
     rt.filesystem().mountDrive('G', scratch / "title");
+    // Persistent local storage: a volume with one 7-byte file, so GetSpaceInfo has usage to report.
+    std::filesystem::create_directories(scratch / "pls" / "cache", ec);
+    {
+        std::ofstream f(scratch / "pls" / "cache" / "seven.bin", std::ios::binary);
+        f << "1234567";
+    }
+    rt.filesystem().mountDrive('S', scratch / "pls");
 
     // Bind synthetic SSN 0x31 -> NtQueryPerformanceCounter (matching dummy_win64.c's syscall stub)
     rt.syscalls().bindSsn(0x31, "NtQueryPerformanceCounter",
@@ -151,6 +158,8 @@ int main()
     env.memory = &rt.memory();
     env.save_root = scratch / "saves";
     env.title_id = 0x7952987A;
+    env.pls_path = "S:\\";
+    env.pls_size_bytes = 64ull << 20;
     env.title_image_base = mod->base_va;
     env.start_guest_thread = [&rt](ame::xbox::GuestThreadRoutine routine, void* arg) {
         return rt.createGuestThread(reinterpret_cast<uint64_t>(routine), reinterpret_cast<uint64_t>(arg), false) !=
@@ -233,7 +242,7 @@ int main()
     std::filesystem::remove_all(scratch, ec);
 
     std::printf("[PASS] dummy_win64.exe loaded at 0x%016" PRIX64
-                " (relocs=%zu), executed natively (XMem, XAsync/XTaskQueue, XUser, XPackage, XGameSave, DStorage, GameInput, AcpHal, xapu, XDSP), "
+                " (relocs=%zu), executed natively (XMem, XAsync/XTaskQueue, XUser, XPackage, XGameSave, PLS, DStorage, GameInput, AcpHal, xapu, XDSP), "
                 "returned 0x%" PRIX64 "\n",
                 mod->base_va, mod->parsed.relocations.size(), ret);
     return 0;

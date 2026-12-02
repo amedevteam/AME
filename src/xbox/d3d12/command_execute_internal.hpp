@@ -4,6 +4,7 @@
 
 #include "xbox/d3d12/d3d12x_internal.hpp"
 #include "xbox/d3d12/frame_dump.hpp"
+#include "xbox/d3d12/gpu_profile.hpp"
 #include "xbox/d3d12/memory_wait.hpp"
 
 #include <algorithm>
@@ -219,6 +220,9 @@ namespace ame::xbox::d3d12
         }
     }
 
+    // While the AME_TRACE_DUMP clock window is open: the dump directory (ExecuteIndirect draws dump their targets).
+    std::optional<std::filesystem::path> traceWindowDir();
+
     struct Translation
     {
         Device& dev;
@@ -256,8 +260,16 @@ namespace ame::xbox::d3d12
 
         // A traced frame (PassDump::draws): the colour targets after each draw, read once the submission is done.
         bool trace_draws{false};
+        bool log_draws{false}; // AME_PRESENT_DUMP ...,drawlog: this submission logs each draw (logDraw)
+        uint32_t logged_draws{0};
         uint32_t traced_draws{0};
         std::vector<const VkGuestImage*> traced_images{}; // sampled or stored by the draw being traced
+        bool trace_dispatch{false}; // the dispatch being set up is traced (AME_TRACE_PROGRAMS)
+        std::vector<std::pair<uint64_t, uint64_t>> traced_buffers{}; // (va, bytes) of its buffer descriptors
+        std::vector<const VkGuestImage*> window_srvs{};               // images of the window draw being dumped
+        const GraphicsPipeline* window_pipeline{nullptr};
+        std::deque<std::string> recent_root_cmds{}; // AME_TRACE_ROOT_TABLES: root argument calls since the last draws
+        void noteRootCmd(const char* what, const Cmd& c);
         std::vector<std::unique_ptr<ImageReadback>> draw_readbacks{};
 
         uint32_t st_topology{0};
@@ -270,6 +282,8 @@ namespace ame::xbox::d3d12
         VkQueueState* mark_queue{nullptr};
         std::array<uint32_t, 3> mark_args{}; // the next mark's GpuMark::args
         uint32_t mark_snapshot{0};           // and its GpuMark::indirect_snapshot
+
+        GpuProfileSegmentPtr profile{}; // AME_GPU_PROFILE: the timestamps of `cb`
 
         // VkBackend::submitSplitDraws and memory waits: the work recorded so far goes to the GPU as its own
         // submission, and recording continues in a new command buffer. Not inside a query, which must begin and
@@ -301,6 +315,21 @@ namespace ame::xbox::d3d12
         // Copies run in order on the console's command processor, and the title rewrites the same bytes with
         // successive CopyBufferRegions; Vulkan copies are unordered without a barrier.
         bool copies_written{false};
+
+        // AME_BVH_CHECK: a title barrier was translated since the last dispatch, and the root descriptor ranges
+        // writeSet chose for the dispatch being traced (user-data dword, VA, bound bytes).
+        bool barrier_since_dispatch{false};
+        bool barrier_before_dispatch{false}; // barrier_since_dispatch as the current dispatch found it
+        std::string ops_since_dispatch{};    // AME_BVH_CHECK: command kinds recorded since the previous dispatch
+        std::string ops_before_dispatch{};   // ops_since_dispatch as the current dispatch found it
+        struct RootRange
+        {
+            uint32_t user_data_dword{0};
+            uint64_t va{0};
+            uint64_t range{0};
+        };
+        std::vector<RootRange>* root_ranges{nullptr};
+        uint32_t bvh_leaves{0}; // leaf count bvhBefore read for the dispatch being traced (0 = unknown)
 
         // --- Descriptor, arena, bindless, and image upload methods (command_descriptors.cpp) ---
         std::pair<uint8_t*, uint64_t> allocateSpill(uint64_t bytes);
@@ -338,8 +367,15 @@ namespace ame::xbox::d3d12
         void flushPending();
 
         // --- Graphics rendering, dynamic state, draws, clears, and tracing (command_graphics.cpp) ---
+        template <typename Shaders>
+        void dumpWindowTargets(const Shaders& shaders, const Cmd& c, const char* tag);
+        void traceBoundRootSignature(const PipelineStateObj& pso, const RootSignatureObj* bound);
+        void traceIndirectDraw(const std::vector<const GraphicsShader*>& shaders, const Cmd& c,
+                               const GraphicsState& g);
         void traceDraw(const GraphicsPipeline& p, const std::vector<const GraphicsShader*>& shaders, const Cmd& c,
                        const GraphicsState& g);
+        void logDraw(const ExecState& st, const GraphicsPipeline& p, const std::vector<const GraphicsShader*>& shaders,
+                     const Cmd& c);
         void endRendering();
         void orderAttachments();
         Attachment target(const TargetViewDescriptor& v, bool depth_view);
@@ -357,6 +393,7 @@ namespace ame::xbox::d3d12
 
         // --- Compute, copies, queries, waits, splitting, and command dispatch (command_execute.cpp) ---
         void mark(const Cmd& c);
+        void profileMark(const Cmd& c, const ExecState& st);
         void maybeSplit();
         uint64_t submitPiece(VkQueueState& q);
         bool cut();
@@ -366,6 +403,9 @@ namespace ame::xbox::d3d12
         void orderCopies();
         static uint32_t maxUserDataDword(const shader::NativeProgram& program) noexcept;
         void dispatch(const ExecState& st, const Cmd& c);
+        int bvhBefore(const ExecState& st, const Cmd& c, const shader::NativeProgram& program);
+        void bvhAfter(int role, const ExecState& st, const Cmd& c, const shader::NativeProgram& program,
+                      const std::vector<RootRange>& ranges);
         void writeValue(const Cmd& c);
         void query(const Cmd& c);
         void resolveQuery(const Cmd& c);

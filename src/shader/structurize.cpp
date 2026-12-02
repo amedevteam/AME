@@ -1956,6 +1956,18 @@ namespace ame::shader::cfg
         return forced;
     }
 
+    bool loopMergeReachable(const StructuredProgram& sp, uint32_t merge) noexcept
+    {
+        for (size_t i = 0; i + 1u < sp.steps.size(); ++i)
+        {
+            if (sp.steps[i].kind == Step::Op::label && sp.steps[i].a == merge)
+            {
+                return sp.steps[i + 1u].kind != Step::Op::unreachable;
+            }
+        }
+        return false;
+    }
+
     std::optional<StructuredProgram> structurize(const ir::Program& prog, std::string* why)
     {
         // Cascades come mostly from small join blocks reached from many nesting levels; duplicating those per

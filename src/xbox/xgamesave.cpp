@@ -316,6 +316,8 @@ namespace ame::xbox
                 }
             }
             loadContainers(*p);
+            AME_LOG_INFO("xgamesave", "XGameSaveInitializeProvider(%s): %zu containers in %s", configuration_id,
+                         p->containers.size(), p->dir.empty() ? "memory" : p->dir.string().c_str());
             *out = p;
             return kHrOk;
         }
@@ -346,6 +348,8 @@ namespace ame::xbox
         {
             if (!xuserIsValidHandle(user) || !validConfigurationId(configuration_id))
             {
+                AME_LOG_WARN("xgamesave", "XGameSaveInitializeProviderAsync: invalid %s",
+                             xuserIsValidHandle(user) ? "configuration id" : "user");
                 return kHrInvalidArg;
             }
             std::string id = configuration_id;
@@ -425,6 +429,7 @@ namespace ame::xbox
             {
                 return kHrInvalidArg;
             }
+            AME_LOG_INFO("xgamesave", "XGameSaveDeleteContainer(%s)", name.c_str());
             std::lock_guard lock(p->mutex);
             p->containers.erase(name);
             if (!p->dir.empty())
@@ -541,6 +546,7 @@ namespace ame::xbox
             }
             if (!validContainerName(name))
             {
+                AME_LOG_WARN("xgamesave", "XGameSaveCreateContainer: invalid name \"%s\"", name ? name : "(null)");
                 return kHrGsInvalidContainerName;
             }
             // The container itself only appears in storage once an update with at least one blob is submitted.
@@ -616,6 +622,8 @@ namespace ame::xbox
                     {
                         if (it == c->provider->containers.end() || !it->second.blobs.contains(n))
                         {
+                            AME_LOG_INFO("xgamesave", "XGameSaveReadBlobData(%s): no blob %s", c->name.c_str(),
+                                         n.c_str());
                             return kHrGsBlobNotFound;
                         }
                         picked.emplace_back(n, it->second.blobs.at(n));
@@ -653,6 +661,8 @@ namespace ame::xbox
                 (void)w.writeAt(i * sizeof(XgamesaveBlob), blob);
             }
             count = static_cast<uint32_t>(picked.size());
+            AME_LOG_INFO("xgamesave", "XGameSaveReadBlobData(%s): %u blobs, %zu bytes", c->name.c_str(), count,
+                         total);
             return kHrOk;
         }
 
@@ -828,17 +838,8 @@ namespace ame::xbox
             return kHrOk;
         }
 
-        Hresult submitUpdate(UpdateHandle* u)
+        Hresult applyUpdate(UpdateHandle* u, size_t written)
         {
-            if (!u || !asContainer(u->container) || !asProvider(u->container->provider))
-            {
-                return kHrGsHandleExpired;
-            }
-            size_t written = 0;
-            for (const auto& [name, data] : u->ops)
-            {
-                written += data ? data->size() : 0;
-            }
             if (written > kMaxBlobSize)
             {
                 return kHrGsUpdateTooBig;
@@ -901,6 +902,32 @@ namespace ame::xbox
             }
             p.containers[u->container->name] = std::move(next);
             return kHrOk;
+        }
+
+        Hresult submitUpdate(UpdateHandle* u)
+        {
+            if (!u || !asContainer(u->container) || !asProvider(u->container->provider))
+            {
+                AME_LOG_WARN("xgamesave", "XGameSaveSubmitUpdate: expired handle");
+                return kHrGsHandleExpired;
+            }
+            size_t written = 0;
+            for (const auto& [name, data] : u->ops)
+            {
+                written += data ? data->size() : 0;
+            }
+            const Hresult hr = applyUpdate(u, written);
+            if (hrFailed(hr))
+            {
+                AME_LOG_WARN("xgamesave", "XGameSaveSubmitUpdate(%s): %zu ops, %zu bytes -> 0x%08X",
+                             u->container->name.c_str(), u->ops.size(), written, static_cast<uint32_t>(hr));
+            }
+            else
+            {
+                AME_LOG_INFO("xgamesave", "XGameSaveSubmitUpdate(%s, \"%s\"): %zu ops, %zu bytes",
+                             u->container->name.c_str(), u->display_name.c_str(), u->ops.size(), written);
+            }
+            return hr;
         }
 
         Hresult AME_WINABI gs_submit_update(SelfT, void* update)

@@ -372,6 +372,12 @@ namespace ame::xbox::d3d12
                 }
             }
 
+            std::chrono::nanoseconds heldTime()
+            {
+                std::lock_guard lock(mutex_);
+                return held_time_;
+            }
+
           private:
             void ensureStartedLocked()
             {
@@ -877,6 +883,11 @@ namespace ame::xbox::d3d12
     void notifyMemoryWaiters()
     {
         waiter().notify();
+    }
+
+    std::chrono::nanoseconds memoryWaitHeldTime()
+    {
+        return waiter().heldTime();
     }
 
     void waitForMemoryCondition(VkBackend& vk, const MemoryWait& w)

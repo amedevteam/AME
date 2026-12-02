@@ -269,7 +269,7 @@ namespace ame::xbox::d3d12
             return VK_NULL_HANDLE;
         }
         pending.emplace_back(img, !storage || !img->gpu_written);
-        if (trace_draws)
+        if (trace_draws || trace_dispatch)
         {
             traced_images.push_back(img);
         }
@@ -333,6 +333,10 @@ namespace ame::xbox::d3d12
         {
             if (bd.va && bd.bytes && dev.isGpuAddressMapped(bd.va, bd.bytes))
             {
+                if (trace_dispatch)
+                {
+                    traced_buffers.emplace_back(bd.va, bd.bytes);
+                }
                 auto r = vk.resolve(bd.va, bd.bytes);
                 if (!r)
                 {
@@ -411,6 +415,20 @@ namespace ame::xbox::d3d12
         {
             image.imageView = imageView(b, hw);
             resolved = image.imageView != VK_NULL_HANDLE;
+        }
+        if (trace_dispatch && !resolved && !buffer_kind && type != VK_DESCRIPTOR_TYPE_SAMPLER)
+        {
+            TextureDescriptor t{};
+            const bool plausible = hw && isPlausibleTextureDescriptor(hw, t);
+            AME_LOG_INFO("d3d12_xs",
+                         "trace: unresolved image binding (kind %u, user data %u, table +%u B, hw %p%s) va %011llx "
+                         "%ux%u fmt %u known %d words %08X %08X %08X %08X %08X %08X %08X %08X",
+                         static_cast<unsigned>(b.kind), b.user_data_dword, b.table_offset_bytes,
+                         static_cast<const void*>(hw), plausible ? "" : " implausible",
+                         static_cast<unsigned long long>(t.va), t.width, t.height, static_cast<unsigned>(t.format),
+                         plausible ? static_cast<int>(dev.isKnownTexture(t.va)) : -1, hw ? hw[0] : 0u, hw ? hw[1] : 0u,
+                         hw ? hw[2] : 0u, hw ? hw[3] : 0u, hw ? hw[4] : 0u, hw ? hw[5] : 0u, hw ? hw[6] : 0u,
+                         hw ? hw[7] : 0u);
         }
         if (resolved)
         {
@@ -635,6 +653,10 @@ namespace ame::xbox::d3d12
             {
                 resolved = try_resolve(kPage) || try_resolve(kPage - (va % kPage)) || try_resolve(4u);
             }
+        }
+        if (root_ranges)
+        {
+            root_ranges->push_back({b.user_data_dword, va, addr.address != 0 ? addr.range : 0u});
         }
         if (addr.address == 0 || addr.address % vk.minStorageBufferAlignment() != 0)
         {
@@ -986,6 +1008,10 @@ namespace ame::xbox::d3d12
             }
             dev.images->prepareBatch(cb, pending, &completions, split_ptr);
             ++piece_work;
+            if (profile)
+            {
+                gpuProfileMark(*profile, cb, {.op = kGpuProfileUpload});
+            }
             recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
         }

@@ -2,6 +2,7 @@
 
 #include "common/log.hpp"
 #include "common/mem_stats.hpp"
+#include "xbox/d3d12/gpu_profile.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <set>
+#include <string>
 #include <tuple>
 
 #if defined(_WIN32)
@@ -55,6 +57,27 @@ namespace ame::xbox::d3d12
         static_assert(offsetof(DetileParams, src_slice_bytes) == 16);
         static_assert(offsetof(DetileParams, shape) == 56);
         static_assert(offsetof(DetileParams, offsets) == 60);
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc23-extensions"
+        alignas(4) constexpr uint8_t kRgb9e5ConvertSpirv[] = {
+#embed "rgb9e5_convert.spv"
+        };
+#pragma clang diagnostic pop
+
+        // rgb9e5_convert.comp's push constants.
+        struct Rgb9e5ConvertParams
+        {
+            uint64_t src;
+            uint64_t dst;
+            uint32_t src_row_bytes;
+            uint32_t dst_row_bytes;
+            uint32_t width;
+            uint32_t rows;
+            uint32_t to_rgb9e5;
+        };
+        static_assert(sizeof(Rgb9e5ConvertParams) == 40);
+        constexpr uint32_t kRgb9e5ConvertGroup = 64; // rgb9e5_convert.comp local_size_x
 
         constexpr uint32_t kDetileGroup = 8;                        // detile.comp local_size_x/y
         constexpr VkDeviceSize kStagingPoolBytes = 64ull << 20;     // free staging kept for reuse
@@ -199,6 +222,18 @@ namespace ame::xbox::d3d12
         return tie(*this) < tie(o);
     }
 
+    void ImageCacheMutex::lockContended()
+    {
+        if (!gpuProfileEnabled())
+        {
+            mutex_.lock();
+            return;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        mutex_.lock();
+        gpuProfileAddCpu(GpuProfileCpu::image_lock_wait, std::chrono::steady_clock::now() - start);
+    }
+
     VkImageCache::VkImageCache(VkBackend& vk) : vk_(vk)
     {
         VkPhysicalDeviceProperties props{};
@@ -226,6 +261,8 @@ namespace ame::xbox::d3d12
         const bool cpu_detile_off =
             cpu_detile_env && (cpu_detile_env[0] == '0' || std::strcmp(cpu_detile_env, "off") == 0);
         cpu_detile_enabled_ = !cpu_detile_off;
+        const char* hash_env = std::getenv("AME_UPLOAD_HASH");
+        upload_hash_ = hash_env && hash_env[0] == '1';
 
         if (hostPhysicalRamBytes() >= (32ull << 30))
         {
@@ -270,6 +307,10 @@ namespace ame::xbox::d3d12
                 destroy(*img);
             }
         }
+        for (auto& img : overwritten_retired_)
+        {
+            destroy(*img);
+        }
         for (auto& slab : slabs_)
         {
             if (slab && slab->memory != VK_NULL_HANDLE)
@@ -300,6 +341,118 @@ namespace ame::xbox::d3d12
         {
             vkDestroyPipelineLayout(vk_.device(), detile_layout_, nullptr);
         }
+        if (rgb9e5_shader_ != VK_NULL_HANDLE)
+        {
+            vk_.destroyShader(rgb9e5_shader_);
+        }
+        if (rgb9e5_layout_ != VK_NULL_HANDLE)
+        {
+            vkDestroyPipelineLayout(vk_.device(), rgb9e5_layout_, nullptr);
+        }
+    }
+
+    bool VkImageCache::rgb9e5ConvertReady()
+    {
+        if (rgb9e5_tried_)
+        {
+            return rgb9e5_shader_ != VK_NULL_HANDLE;
+        }
+        rgb9e5_tried_ = true;
+        const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Rgb9e5ConvertParams)};
+        VkPipelineLayoutCreateInfo li{};
+        li.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        li.pushConstantRangeCount = 1;
+        li.pPushConstantRanges = &range;
+        if (vkCreatePipelineLayout(vk_.device(), &li, nullptr, &rgb9e5_layout_) != VK_SUCCESS)
+        {
+            rgb9e5_layout_ = VK_NULL_HANDLE;
+            AME_LOG_WARN("d3d12_xs", "RGB9E5 conversion unavailable (pipeline layout)");
+            return false;
+        }
+        VkShaderCreateInfoEXT si{};
+        si.sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT;
+        si.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        si.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
+        si.codeSize = sizeof(kRgb9e5ConvertSpirv);
+        si.pCode = kRgb9e5ConvertSpirv;
+        si.pName = "main";
+        si.pushConstantRangeCount = 1;
+        si.pPushConstantRanges = &range;
+        if (VkResult r = vk_.createShader(si, 0, &rgb9e5_shader_); r != VK_SUCCESS)
+        {
+            rgb9e5_shader_ = VK_NULL_HANDLE;
+            AME_LOG_WARN("d3d12_xs", "RGB9E5 conversion unavailable (shader object: %d)", r);
+            return false;
+        }
+        return true;
+    }
+
+    bool VkImageCache::convertRgb9e5(VkCommandBuffer cb, VkGuestImage& img, const VkImageSubresourceLayers& sub,
+                                     VkOffset3D offset, VkExtent3D extent, bool to_rgb9e5,
+                                     std::vector<std::function<void()>>& after_submission, VkDeviceAddress dst,
+                                     uint32_t dst_row_bytes)
+    {
+        const uint64_t row_bytes = uint64_t(extent.width) * 4u;
+        const uint64_t rows = uint64_t(extent.height) * extent.depth * sub.layerCount;
+        if (row_bytes == 0 || rows == 0 || img.desc.texel_bytes != 4u || img.desc.block_compressed ||
+            !rgb9e5ConvertReady())
+        {
+            return false;
+        }
+        const std::optional<StagingBuffer> staging = acquireStaging(row_bytes * rows);
+        if (!staging)
+        {
+            return false;
+        }
+        after_submission.push_back([this, s = *staging] { releaseStaging(s); });
+        auto barrier = [cb](VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
+                            VkAccessFlags2 dst_access) {
+            VkMemoryBarrier2 mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            mb.srcStageMask = src_stage;
+            mb.srcAccessMask = src_access;
+            mb.dstStageMask = dst_stage;
+            mb.dstAccessMask = dst_access;
+            VkDependencyInfo di{};
+            di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            di.memoryBarrierCount = 1;
+            di.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cb, &di);
+        };
+        constexpr VkAccessFlags2 kAll = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, kAll, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkBufferImageCopy c{};
+        c.imageSubresource = sub;
+        c.imageOffset = offset;
+        c.imageExtent = extent;
+        vkCmdCopyImageToBuffer(cb, img.image, VK_IMAGE_LAYOUT_GENERAL, staging->buffer, 1, &c);
+        barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        vk_.vkCmdBindShadersEXT(cb, 1, &stage, &rgb9e5_shader_);
+        constexpr uint64_t kMaxRows = 65535; // the minimum maxComputeWorkGroupCount[1]
+        for (uint64_t row = 0; row < rows; row += kMaxRows)
+        {
+            Rgb9e5ConvertParams pc{};
+            pc.src = staging->address + row * row_bytes;
+            pc.src_row_bytes = static_cast<uint32_t>(row_bytes);
+            pc.dst = dst != 0 ? dst + row * dst_row_bytes : pc.src;
+            pc.dst_row_bytes = dst != 0 ? dst_row_bytes : pc.src_row_bytes;
+            pc.width = extent.width;
+            pc.rows = static_cast<uint32_t>(std::min(kMaxRows, rows - row));
+            pc.to_rgb9e5 = to_rgb9e5 ? 1u : 0u;
+            vkCmdPushConstants(cb, rgb9e5_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cb, (extent.width + kRgb9e5ConvertGroup - 1) / kRgb9e5ConvertGroup, pc.rows, 1);
+        }
+        if (dst == 0)
+        {
+            barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            vkCmdCopyBufferToImage(cb, staging->buffer, img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        }
+        barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, kAll, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, kAll);
+        return true;
     }
 
     bool VkImageCache::detileReady()
@@ -372,7 +525,7 @@ namespace ame::xbox::d3d12
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size = s.size;
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         VkDevice dev = vk_.device();
         if (vkCreateBuffer(dev, &bci, nullptr, &s.buffer) != VK_SUCCESS)
@@ -650,6 +803,56 @@ namespace ame::xbox::d3d12
         return drm_mod_cache_.emplace(format, std::move(props)).first->second;
     }
 
+    bool rgb9e5Trace() noexcept
+    {
+        static const bool enabled = [] {
+            const char* v = std::getenv("AME_RGB9E5_TRACE");
+            return v != nullptr && v[0] == '1';
+        }();
+        return enabled;
+    }
+
+    namespace
+    {
+        // AME_RGB9E5_TRACE: an acquire of an image, once per image, requested format, role and outcome.
+        void traceRgb9e5Once(const VkGuestImage& img, VkFormat requested, ImageRole role, const char* what)
+        {
+            static std::mutex m;
+            static std::set<std::tuple<const VkGuestImage*, int, int, const char*>> seen;
+            {
+                std::lock_guard lock(m);
+                if (!seen.emplace(&img, static_cast<int>(requested), static_cast<int>(role), what).second)
+                {
+                    return;
+                }
+            }
+            AME_LOG_INFO("d3d12_xs", "rgb9e5: %s 0x%llX %ux%u image format %d%s%s, requested %d role %d", what,
+                         static_cast<unsigned long long>(img.desc.va), img.desc.width, img.desc.height,
+                         static_cast<int>(img.desc.format), img.rgb9e5_as_b10g11r11 ? " substitute" : "",
+                         img.gpu_written ? " gpu-written" : "", static_cast<int>(requested), static_cast<int>(role));
+        }
+    } // namespace
+
+    bool VkImageCache::substituteRgb9e5Locked()
+    {
+        // RGB9E5 (DXGI R9G9B9E5_SHAREDEXP) is neither a storage image nor a colour attachment format on NVIDIA
+        // (driver 610; RADV has both), yet the title writes it: its upscaler output (1920x1080 at 0x5DEB20000,
+        // written by the FidelityFX kernels or our passthrough blit) feeds exposure, tone mapping and the
+        // composite. Every write was lost and the whole frame stayed black on NVIDIA only. Images the title writes
+        // as RGB9E5 are therefore created and viewed as B10G11R11_UFLOAT, which has both features there, the same
+        // 4-byte texel and a similar unsigned float range (VkGuestImage::rgb9e5_as_b10g11r11). Only those: the title also writes
+        // packed RGB9E5 through R32_UINT UAVs (its sky tables) and samples that memory as RGB9E5, so a substitute
+        // view there would decode real RGB9E5 bits as B10G11R11. NVIDIA samples RGB9E5 natively.
+        static const bool force = [] {
+            // AME_FORCE_RGB9E5_SUBSTITUTE=1 substitutes on every device, to compare the substitute on RADV.
+            const char* v = std::getenv("AME_FORCE_RGB9E5_SUBSTITUTE");
+            return v != nullptr && v[0] == '1';
+        }();
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+        return force ||
+               (formatPropsLocked(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32).optimalTilingFeatures & need) != need;
+    }
+
     const VkFormatProperties& VkImageCache::formatPropsLocked(VkFormat format)
     {
         if (auto it = format_props_cache_.find(format); it != format_props_cache_.end())
@@ -905,6 +1108,7 @@ namespace ame::xbox::d3d12
         unwatchLocked(img);
         dirty_images_.erase(&img);
         large_images_.erase(&img);
+        overwritten_images_.erase(&img);
     }
 
     void VkImageCache::noteImageSpanLocked(VkGuestImage& img, uint64_t span)
@@ -1480,6 +1684,15 @@ namespace ame::xbox::d3d12
             return nullptr;
         }
         VkImageDesc sanitized = want;
+        // An RGB9E5 image the title writes holds B10G11R11 bits where the device cannot write RGB9E5. The resource
+        // flags decide where known: bindless descriptors acquire storage images with the sampled role.
+        const bool rgb9e5_write = want.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&
+                                  (want.writable || role != ImageRole::sampled) &&
+                                  !rgb9e5_native_vas_.contains(want.va) && substituteRgb9e5Locked();
+        if (rgb9e5_write)
+        {
+            sanitized.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+        }
         const uint32_t extent_d = sanitized.type == VK_IMAGE_TYPE_3D ? sanitized.depth : 1u;
         const uint32_t max_mips =
             32u - static_cast<uint32_t>(std::countl_zero(std::max({sanitized.width, sanitized.height, extent_d, 1u})));
@@ -1529,12 +1742,25 @@ namespace ame::xbox::d3d12
             const bool same_class = isDepth(d.format) == isDepth(sanitized.format) &&
                                     d.texel_bytes == sanitized.texel_bytes &&
                                     d.block_compressed == sanitized.block_compressed;
+            // The bits of an existing image keep their encoding. An RGB9E5 write needs the B10G11R11 image, so a
+            // native RGB9E5 image (the title sampled the memory first, e.g. the upscaler output) is replaced: it has
+            // no storage or attachment use on such a device. A substitute is replaced by a native image once the
+            // title accesses its bits in another format (rgb9e5_native_vas_). Any other image (e.g. one written as
+            // R32_UINT) keeps its bits and stays native.
+            const bool rgb9e5_ok = img.rgb9e5_as_b10g11r11
+                                       ? !rgb9e5_native_vas_.contains(want.va)
+                                       : !(rgb9e5_write && d.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32);
             const bool role_ok =
                 !img.zero_copy ||
                 ((effective_role != ImageRole::target ||
                   (img.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0) &&
                  (effective_role != ImageRole::storage || (img.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0));
-            if (same_class && role_ok && d.mips >= sanitized.mips && d.layers >= sanitized.layers &&
+            if (rgb9e5Trace() && same_class &&
+                (img.rgb9e5_as_b10g11r11 || want.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32))
+            {
+                traceRgb9e5Once(img, want.format, role, rgb9e5_ok ? "acquire reuse" : "acquire replace (encoding)");
+            }
+            if (same_class && role_ok && rgb9e5_ok && d.mips >= sanitized.mips && d.layers >= sanitized.layers &&
                 d.depth >= sanitized.depth && d.samples == sanitized.samples)
             {
                 touch(img);
@@ -1568,9 +1794,14 @@ namespace ame::xbox::d3d12
                 break;
             }
         }
+        if (sanitized.layout && sanitized.layout->size != 0)
+        {
+            noteOverwrittenLocked(sanitized.va, sanitized.layout->size);
+        }
         reapLocked();
 
-        if (auto zc = tryCreateZeroCopy(sanitized, effective_role, cur_frame))
+        // A zero-copy substitute would leave B10G11R11 bits in guest memory, where everything else expects RGB9E5.
+        if (auto zc = rgb9e5_write ? nullptr : tryCreateZeroCopy(sanitized, effective_role, cur_frame))
         {
             noteImageSpanLocked(*zc, zc->guest_span);
             auto* out = zc.get();
@@ -1581,6 +1812,7 @@ namespace ame::xbox::d3d12
 
         auto img = std::make_unique<VkGuestImage>();
         img->desc = sanitized;
+        img->rgb9e5_as_b10g11r11 = rgb9e5_write;
         const bool depth = isDepth(sanitized.format);
         img->aspects = depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | (hasStencil(sanitized.format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u))
                              : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1794,6 +2026,13 @@ namespace ame::xbox::d3d12
                              reinterpret_cast<uint64_t>(img->image), true);
         }
         noteImageSpanLocked(*img, sanitized.layout ? sanitized.layout->size : req.size);
+        if (rgb9e5Trace() && want.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
+        {
+            AME_LOG_INFO("d3d12_xs", "rgb9e5: create 0x%llX %ux%u mips %u layers %u role %d writable %d -> %s",
+                         static_cast<unsigned long long>(want.va), want.width, want.height, sanitized.mips,
+                         sanitized.layers, static_cast<int>(role), want.writable ? 1 : 0,
+                         rgb9e5_write ? "B10G11R11 substitute" : "native RGB9E5");
+        }
         auto* out = img.get();
         images_.emplace(want.va, std::move(img));
         generation_.fetch_add(1, std::memory_order_relaxed);
@@ -1806,6 +2045,16 @@ namespace ame::xbox::d3d12
     {
         mip = std::min(mip, img.desc.mips - 1);
         mips = std::clamp<uint32_t>(mips, 1, img.desc.mips - mip);
+        const VkFormat requested = format;
+        format = viewFormat(img, format);
+        if (img.rgb9e5_as_b10g11r11 && format != img.desc.format && rgb9e5_native_vas_.insert(img.desc.va).second)
+        {
+            // Another format reads or writes the raw bits, which are B10G11R11 where the title expects RGB9E5 (e.g.
+            // R32_UINT stores of packed RGB9E5). No view makes that consistent, so the memory gets a native RGB9E5
+            // image on its next acquire.
+            AME_LOG_WARN("d3d12_xs", "rgb9e5: substitute 0x%llX viewed as format %d; native RGB9E5 from now on",
+                         static_cast<unsigned long long>(img.desc.va), static_cast<int>(requested));
+        }
         if (isDepth(img.desc.format))
         {
             // Depth images are only viewed in their own format; colour aliases read the depth aspect.
@@ -1936,6 +2185,14 @@ namespace ame::xbox::d3d12
             return VK_NULL_HANDLE;
         }
         img.views.emplace(key, v);
+        if (rgb9e5Trace() && (img.rgb9e5_as_b10g11r11 || requested == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
+                              img.desc.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32))
+        {
+            AME_LOG_INFO("d3d12_xs", "rgb9e5: view 0x%llX image format %d%s, requested %d -> %d usage 0x%X mip %u",
+                         static_cast<unsigned long long>(img.desc.va), static_cast<int>(img.desc.format),
+                         img.rgb9e5_as_b10g11r11 ? " substitute" : "", static_cast<int>(requested),
+                         static_cast<int>(format), effective_usage, mip);
+        }
         return v;
     }
 
@@ -2025,6 +2282,16 @@ namespace ame::xbox::d3d12
     {
         const uint64_t cur_frame = frame_.fetch_add(1, std::memory_order_relaxed) + 1;
         platform::WriteTracker::instance().nextEpoch();
+        if (overwritten_pending_.exchange(false, std::memory_order_acq_rel))
+        {
+            std::lock_guard lock(mutex_);
+            retireOverwrittenLocked();
+        }
+        if (std::chrono::steady_clock::now() - upload_log_time_ >= std::chrono::seconds(10))
+        {
+            std::lock_guard lock(mutex_);
+            logUploadCausesLocked();
+        }
         if (cur_frame % kResidencyUpdateFrames != 0)
         {
             return;
@@ -2072,10 +2339,126 @@ namespace ame::xbox::d3d12
         }
     }
 
+    void VkImageCache::markReloadLocked(VkGuestImage& img, uint16_t causes) noexcept
+    {
+        img.loaded = false;
+        img.reload_causes = causes;
+        reuploads_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void VkImageCache::noteUploadLocked(VkGuestImage& img, uint64_t bytes)
+    {
+        namespace wc = platform::write_cause;
+        const uint16_t c = img.reload_causes;
+        UploadKind kind = upload_other;
+        if (!img.uploaded)
+        {
+            kind = upload_new;
+        }
+        else if (c & reload_cause::mapping)
+        {
+            kind = upload_mapping;
+        }
+        else if (c & wc::lost)
+        {
+            kind = upload_lost;
+        }
+        else if (c & wc::producer)
+        {
+            kind = upload_producer;
+        }
+        else if (c & wc::reported)
+        {
+            kind = upload_reported;
+        }
+        else if (c & wc::scan)
+        {
+            kind = upload_scan;
+        }
+        else if (c & wc::rearm)
+        {
+            kind = upload_rearm;
+        }
+        else if (c & wc::own)
+        {
+            kind = upload_own;
+        }
+        else if (c & wc::epoch)
+        {
+            kind = upload_epoch;
+        }
+        else if (c & reload_cause::fingerprint)
+        {
+            kind = upload_fingerprint;
+        }
+        else if (c & reload_cause::watch_stale)
+        {
+            kind = upload_stale;
+        }
+        UploadCount& n = upload_counts_[kind];
+        ++n.images;
+        n.bytes += bytes;
+        if ((c & 0xFFu) != 0 && (c & wc::primary) == 0)
+        {
+            ++n.alias_only;
+        }
+        if (upload_hash_ && bytes != 0)
+        {
+            const uint64_t h = fingerprintOf(img.desc.va, bytes);
+            UploadedBytes& last = upload_hashes_[img.desc.va];
+            if (last.size == bytes && last.hash == h)
+            {
+                ++n.unchanged;
+            }
+            last = {bytes, h};
+        }
+        img.uploaded = true;
+        img.reload_causes = 0;
+    }
+
+    void VkImageCache::logUploadCausesLocked()
+    {
+        static constexpr const char* kNames[upload_kinds] = {"new",      "mapping", "lost",  "producer",
+                                                             "reported", "scan",    "rearm", "own",
+                                                             "epoch",    "fingerprint", "stale", "other"};
+        const auto now = std::chrono::steady_clock::now();
+        const double secs = std::chrono::duration<double>(now - upload_log_time_).count();
+        upload_log_time_ = now;
+        std::string causes;
+        uint64_t total = 0;
+        for (size_t k = 0; k < upload_kinds; ++k)
+        {
+            const UploadCount& n = upload_counts_[k];
+            total += n.images;
+            if (n.images == 0)
+            {
+                continue;
+            }
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), " %s %llu (%.0f MiB, %llu alias-only, %llu unchanged)", kNames[k],
+                          static_cast<unsigned long long>(n.images), static_cast<double>(n.bytes) / 1048576.0,
+                          static_cast<unsigned long long>(n.alias_only), static_cast<unsigned long long>(n.unchanged));
+            causes += buf;
+        }
+        const platform::WriteTracker::Counters t = platform::WriteTracker::instance().counters();
+        AME_LOG_INFO("d3d12_xs",
+                     "image uploads in the last %.0f s: %llu by cause:%s; watch time track %.0f ms, rearm %.0f ms, arm "
+                     "%.0f ms; tracker: %zu watches (%zu ranges, %.0f MiB), %zu spans, %zu pending, %llu span "
+                     "fallbacks (%llu collects), %llu lost ranges; %zu live images",
+                     secs, static_cast<unsigned long long>(total), causes.c_str(), track_ms_, rearm_ms_, arm_ms_,
+                     t.watches, t.ranges, static_cast<double>(t.watched_bytes) / 1048576.0, t.spans, t.pending,
+                     static_cast<unsigned long long>(t.span_fallbacks),
+                     static_cast<unsigned long long>(t.fallback_collects),
+                     static_cast<unsigned long long>(t.lost_ranges), images_.size());
+        upload_counts_ = {};
+        track_ms_ = rearm_ms_ = arm_ms_ = 0.0;
+    }
+
     VkImageCache::WriteStats VkImageCache::takeWriteStats() noexcept
     {
         return {reuploads_.exchange(0, std::memory_order_relaxed), hashed_bytes_.exchange(0, std::memory_order_relaxed),
-                watch_checks_.exchange(0, std::memory_order_relaxed)};
+                watch_checks_.exchange(0, std::memory_order_relaxed),
+                retired_overwritten_.exchange(0, std::memory_order_relaxed)};
     }
 
     void VkImageCache::mappingChanged(uint64_t va, uint64_t size)
@@ -2263,7 +2646,14 @@ namespace ame::xbox::d3d12
         if (img.watch)
         {
             // Acknowledge any writes queued before this upload and re-arm WP before guest bytes are read.
-            (void)tracker.takeWritten(img.watch);
+            if (pending_watches)
+            {
+                pending_watches->push_back({&img, false, {}, {}, true});
+            }
+            else
+            {
+                (void)tracker.takeWritten(img.watch);
+            }
         }
         else if (watchable && tracker.mode() != platform::WriteTracking::none)
         {
@@ -2345,7 +2735,14 @@ namespace ame::xbox::d3d12
                                    img.partial_watch_ranges == merged && tracker.isWatchIntact(img.watch);
         if (keep_existing)
         {
-            (void)tracker.takeWritten(img.watch);
+            if (pending_watches)
+            {
+                pending_watches->push_back({&img, true, {}, {}, true});
+            }
+            else
+            {
+                (void)tracker.takeWritten(img.watch);
+            }
         }
         else
         {
@@ -2392,17 +2789,25 @@ namespace ame::xbox::d3d12
         img.checked_frame = frame_.load(std::memory_order_relaxed);
     }
 
-    bool VkImageCache::harvestGuestWrites(std::vector<VkGuestImage*>& dirty_out,
-                                          platform::WriteTracker::HarvestStats* stats)
+    bool VkImageCache::harvestLocked(platform::WriteTracker::HarvestStats* stats)
     {
-        applyMappingChangesLocked();
         auto& tracker = platform::WriteTracker::instance();
+        if (tracker.mode() != platform::WriteTracking::uffd_wp)
+        {
+            return false;
+        }
+        // One harvest covers every submission that started before it, and a translation reads the pending flags
+        // only after its own start, so once per started submission is enough (not once per bindless sync).
+        const uint64_t submission = submission_.load(std::memory_order_relaxed);
+        if (harvested_submission_ == submission)
+        {
+            return true;
+        }
         std::vector<platform::WriteTracker::WatchId> pending;
         if (!tracker.harvest(pending, stats))
         {
             return false;
         }
-        const uint64_t submission = submission_.load(std::memory_order_relaxed);
         harvested_submission_ = submission;
         for (const platform::WriteTracker::WatchId wid : pending)
         {
@@ -2412,14 +2817,25 @@ namespace ame::xbox::d3d12
                 continue;
             }
             VkGuestImage* img = it->second;
-            tracker.takePending(wid);
+            uint8_t causes = 0;
+            tracker.takePending(wid, &causes);
             img->checked_submission = submission;
             if (!img->zero_copy && !img->gpu_written && img->loaded)
             {
-                img->loaded = false;
-                reuploads_.fetch_add(1, std::memory_order_relaxed);
+                markReloadLocked(*img, causes);
                 dirty_images_.insert(img);
             }
+        }
+        return true;
+    }
+
+    bool VkImageCache::harvestGuestWrites(std::vector<VkGuestImage*>& dirty_out,
+                                          platform::WriteTracker::HarvestStats* stats)
+    {
+        applyMappingChangesLocked();
+        if (!harvestLocked(stats))
+        {
+            return false;
         }
         for (VkGuestImage* img : dirty_images_)
         {
@@ -2428,8 +2844,7 @@ namespace ame::xbox::d3d12
                 img->mapping_dirty = false;
                 if (!img->zero_copy && !img->gpu_written && img->loaded)
                 {
-                    img->loaded = false;
-                    reuploads_.fetch_add(1, std::memory_order_relaxed);
+                    markReloadLocked(*img, reload_cause::mapping);
                 }
             }
             if (!img->layout_ready || (!img->gpu_written && !img->loaded))
@@ -2455,8 +2870,7 @@ namespace ame::xbox::d3d12
         {
             img.mapping_dirty = false;
             dirty_images_.erase(&img);
-            img.loaded = false;
-            reuploads_.fetch_add(1, std::memory_order_relaxed);
+            markReloadLocked(img, reload_cause::mapping);
             return;
         }
         if (!img.upload_bytes && !img.watch)
@@ -2464,6 +2878,7 @@ namespace ame::xbox::d3d12
             return;
         }
         bool changed = false;
+        uint16_t causes = 0;
         if (img.watch)
         {
             const uint64_t submission = submission_.load(std::memory_order_relaxed);
@@ -2474,9 +2889,10 @@ namespace ame::xbox::d3d12
             img.checked_submission = submission;
             watch_checks_.fetch_add(1, std::memory_order_relaxed);
             auto& tracker = platform::WriteTracker::instance();
-            changed = img.watch_stale ||
-                      (harvested_submission_ == submission ? tracker.takePending(img.watch)
-                                                           : tracker.takeWritten(img.watch));
+            uint8_t write_causes = 0;
+            changed = img.watch_stale || (harvestLocked(nullptr) ? tracker.takePending(img.watch, &write_causes)
+                                                                 : tracker.takeWritten(img.watch, &write_causes));
+            causes = img.watch_stale ? reload_cause::watch_stale : write_causes;
         }
         else if (!img.partial_upload && img.upload_bytes)
         {
@@ -2488,11 +2904,11 @@ namespace ame::xbox::d3d12
             img.checked_frame = frame;
             hashed_bytes_.fetch_add(fingerprintBytes(img.upload_bytes), std::memory_order_relaxed);
             changed = fingerprintOf(img.desc.va, img.upload_bytes) != img.fingerprint;
+            causes = reload_cause::fingerprint;
         }
         if (changed)
         {
-            img.loaded = false;
-            reuploads_.fetch_add(1, std::memory_order_relaxed);
+            markReloadLocked(img, causes);
             AME_LOG_DEBUG("d3d12_xs", "CPU-written image 0x%llX (%ux%u format %d, %llu bytes) changed; uploading again",
                           static_cast<unsigned long long>(img.desc.va), img.desc.width, img.desc.height,
                           img.desc.format, static_cast<unsigned long long>(img.upload_bytes));
@@ -2519,6 +2935,38 @@ namespace ame::xbox::d3d12
                                     std::vector<std::function<void()>>* after_submission,
                                     const PrepareSplit* split)
     {
+        const auto start = std::chrono::steady_clock::now();
+        rgb9e5_uploaded_.clear();
+        uploadBatch(cb, items, after_submission, split);
+        // Guest memory holds RGB9E5 bits, which substitutes keep as B10G11R11.
+        for (VkGuestImage* img : rgb9e5_uploaded_)
+        {
+            bool ok = after_submission != nullptr;
+            const bool volume = img->desc.type == VK_IMAGE_TYPE_3D;
+            for (uint32_t m = 0; ok && m < img->desc.mips; ++m)
+            {
+                const VkExtent3D extent{std::max(1u, img->desc.width >> m), std::max(1u, img->desc.height >> m),
+                                        volume ? std::max(1u, img->desc.depth >> m) : 1u};
+                const VkImageSubresourceLayers sub{VK_IMAGE_ASPECT_COLOR_BIT, m, 0, volume ? 1u : img->desc.layers};
+                ok = convertRgb9e5(cb, *img, sub, {0, 0, 0}, extent, false, *after_submission);
+            }
+            if (rgb9e5Trace() || !ok)
+            {
+                AME_LOG_INFO("d3d12_xs", "rgb9e5: upload 0x%llX %ux%u mips %u: guest RGB9E5 %s",
+                             static_cast<unsigned long long>(img->desc.va), img->desc.width, img->desc.height,
+                             img->desc.mips, ok ? "converted to B10G11R11" : "NOT converted");
+            }
+        }
+        rgb9e5_uploaded_.clear();
+        if (gpuProfileEnabled())
+        {
+            gpuProfileAddCpu(GpuProfileCpu::image_upload, std::chrono::steady_clock::now() - start);
+        }
+    }
+
+    void VkImageCache::uploadBatch(VkCommandBuffer& cb, std::span<const std::pair<VkGuestImage*, bool>> items,
+                                   std::vector<std::function<void()>>* after_submission, const PrepareSplit* split)
+    {
         if (items.empty())
         {
             return;
@@ -2535,6 +2983,8 @@ namespace ame::xbox::d3d12
         double alloc_ms = 0.0;
         double detile_ms = 0.0;
         double cut_ms = 0.0;
+        double rearm_ms = 0.0;
+        double arm_ms = 0.0;
 
         // Deduplicate items within the batch, combining load flags (load = load_a || load_b).
         std::vector<std::pair<VkGuestImage*, bool>> unique_items;
@@ -2677,6 +3127,10 @@ namespace ame::xbox::d3d12
             }
             img->loaded = true;
             ++uploaded_images;
+            if (img->rgb9e5_as_b10g11r11)
+            {
+                rgb9e5_uploaded_.push_back(img);
+            }
             const VkImageDesc& d = img->desc;
             if (d.block_compressed)
             {
@@ -2994,6 +3448,7 @@ namespace ame::xbox::d3d12
             if (map_state == RangeMapping::partial)
             {
                 logUpload(d, img_detiled.size(), partial_row_copies);
+                noteUploadLocked(*img, 0);
                 {
                     const auto t_watch = std::chrono::steady_clock::now();
                     trackPartialGuestWrites(*img, partial_watch_ranges, !partial_any_gpu_writes, &pending_watches);
@@ -3028,6 +3483,7 @@ namespace ame::xbox::d3d12
                 if (use_cpu_detile)
                 {
                     img->upload_bytes = total_guest_bytes;
+                    noteUploadLocked(*img, total_guest_bytes);
                     {
                         const auto t_watch = std::chrono::steady_clock::now();
                         trackGuestWrites(*img, !vk_.usesHostPointerForRange(d.va, total_guest_bytes),
@@ -3067,6 +3523,7 @@ namespace ame::xbox::d3d12
                     continue;
                 }
                 img->upload_bytes = total_guest_bytes;
+                noteUploadLocked(*img, total_guest_bytes);
                 {
                     const auto t_watch = std::chrono::steady_clock::now();
                     trackGuestWrites(*img, !range->gpu_use_writes_pages, &pending_watches);
@@ -3110,6 +3567,17 @@ namespace ame::xbox::d3d12
         if (!pending_watches.empty())
         {
             const auto t_watch = std::chrono::steady_clock::now();
+            std::vector<platform::WriteTracker::WatchId> rearms;
+            std::erase_if(pending_watches, [&](const PendingWatch& pw) {
+                if (pw.rearm && pw.img->watch != 0)
+                {
+                    rearms.push_back(pw.img->watch);
+                }
+                return pw.rearm;
+            });
+            platform::WriteTracker::instance().rearmBatch(rearms);
+            const auto t_arm = std::chrono::steady_clock::now();
+            rearm_ms = std::chrono::duration<double, std::milli>(t_arm - t_watch).count();
             std::vector<std::vector<platform::WriteRange>> batch_ranges;
             batch_ranges.reserve(pending_watches.size());
             for (PendingWatch& pw : pending_watches)
@@ -3118,6 +3586,7 @@ namespace ame::xbox::d3d12
             }
             std::vector<platform::WriteTracker::WatchId> out_ids(pending_watches.size(), 0);
             platform::WriteTracker::instance().watchBatch(batch_ranges, out_ids);
+            arm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_arm).count();
             const uint64_t cur_frame = frame_.load(std::memory_order_relaxed);
             for (size_t i = 0; i < pending_watches.size(); ++i)
             {
@@ -3145,6 +3614,9 @@ namespace ame::xbox::d3d12
             const double phase12_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
             prep_ms = std::max(0.0, phase12_ms - watch_ms - cut_ms);
+            track_ms_ += watch_ms - rearm_ms - arm_ms;
+            rearm_ms_ += rearm_ms;
+            arm_ms_ += arm_ms;
         }
 
         auto log_large_batch = [&] {
@@ -3153,12 +3625,13 @@ namespace ame::xbox::d3d12
             {
                 const double elapsed_ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
-                char timing_buf[128] = "";
+                char timing_buf[160] = "";
                 if (elapsed_ms >= 100.0)
                 {
                     std::snprintf(timing_buf, sizeof(timing_buf),
-                                  " [prep=%.1f watch=%.1f wait=%.1f alloc=%.1f detile=%.1f cut=%.1f]", prep_ms,
-                                  watch_ms, wait_ms, alloc_ms, detile_ms, cut_ms);
+                                  " [prep=%.1f watch=%.1f(rearm=%.1f arm=%.1f) wait=%.1f alloc=%.1f detile=%.1f "
+                                  "cut=%.1f]",
+                                  prep_ms, watch_ms, rearm_ms, arm_ms, wait_ms, alloc_ms, detile_ms, cut_ms);
                 }
                 AME_LOG_INFO("d3d12_xs",
                              "image prepareBatch: %u uploaded (%zu unique, %u BC, %llu zero-copy total), modes[lin=%u "
@@ -3569,6 +4042,110 @@ namespace ame::xbox::d3d12
             r.marks = vk_.queueMarks();
             retired_.push_back(std::move(r));
         }
+    }
+
+    bool VkImageCache::isStaleLocked(const VkGuestImage& img) const
+    {
+        // Only images uploaded before and whose bytes changed since: two live views of the same unchanged memory
+        // (aliases, sub-views) both stay, so they cannot evict each other on every use.
+        if (img.role != ImageRole::sampled || img.gpu_written || img.zero_copy || img.guest_span == 0)
+        {
+            return false;
+        }
+        return !img.loaded || img.mapping_dirty ||
+               (img.watch != 0 && platform::WriteTracker::instance().isPending(img.watch));
+    }
+
+    void VkImageCache::noteOverwrittenLocked(uint64_t va, uint64_t span)
+    {
+        // AME_RETIRE_OVERWRITTEN=0 keeps overwritten images (to rule the retirement out when chasing a fault).
+        static const bool enabled = [] {
+            const char* v = std::getenv("AME_RETIRE_OVERWRITTEN");
+            return !(v && v[0] == '0');
+        }();
+        if (!enabled || va > UINT64_MAX - span)
+        {
+            return;
+        }
+        const uint64_t end = va + span;
+        auto overwritten = [&](const VkGuestImage& img) {
+            const uint64_t img_span = std::max<uint64_t>({img.upload_bytes, img.guest_span, 1u});
+            const uint64_t img_end = img.desc.va > UINT64_MAX - img_span ? UINT64_MAX : img.desc.va + img_span;
+            return img.desc.va < end && img_end > va && isStaleLocked(img);
+        };
+        const size_t before = overwritten_images_.size();
+        const uint64_t from = va > max_small_guest_span_ ? va - max_small_guest_span_ : 0;
+        for (auto it = images_.lower_bound(from); it != images_.end() && it->first < end; ++it)
+        {
+            if (it->second->guest_span <= kLargeImageSpan && overwritten(*it->second))
+            {
+                overwritten_images_.insert(it->second.get());
+            }
+        }
+        for (VkGuestImage* img : large_images_)
+        {
+            if (overwritten(*img))
+            {
+                overwritten_images_.insert(img);
+            }
+        }
+        if (overwritten_images_.size() != before)
+        {
+            overwritten_pending_.store(true, std::memory_order_release);
+        }
+    }
+
+    void VkImageCache::retireOverwrittenLocked()
+    {
+        // Last frame's images get their queue marks now: a submission still being recorded when they left the map
+        // has been submitted since.
+        if (!overwritten_retired_.empty())
+        {
+            Retired r{};
+            r.images = std::move(overwritten_retired_);
+            overwritten_retired_.clear();
+            r.marks = vk_.queueMarks();
+            retired_.push_back(std::move(r));
+        }
+        if (overwritten_images_.empty())
+        {
+            return;
+        }
+        std::vector<std::pair<uint64_t, uint64_t>> retired_vas;
+        // An image uploaded again since it was noted is still in use through some descriptor: retiring it would
+        // only have that descriptor create it again (a driver free and allocation each time).
+        std::vector<VkGuestImage*> targets;
+        for (VkGuestImage* img : overwritten_images_)
+        {
+            if (isStaleLocked(*img))
+            {
+                targets.push_back(img);
+            }
+        }
+        overwritten_images_.clear();
+        const size_t before = overwritten_retired_.size();
+        for (VkGuestImage* target : targets)
+        {
+            retireImagePtrLocked(target, overwritten_retired_, retired_vas);
+        }
+        retired_overwritten_.fetch_add(overwritten_retired_.size() - before, std::memory_order_relaxed);
+        overwritten_log_count_ += overwritten_retired_.size() - before;
+        if (const auto now = std::chrono::steady_clock::now(); now - overwritten_log_time_ >= std::chrono::seconds(10))
+        {
+            AME_LOG_INFO("d3d12_xs", "overwritten images retired: %llu in the last %.0f s (%zu live images)",
+                         static_cast<unsigned long long>(overwritten_log_count_),
+                         std::chrono::duration<double>(now - overwritten_log_time_).count(), images_.size());
+            overwritten_log_count_ = 0;
+            overwritten_log_time_ = now;
+        }
+        generation_.fetch_add(1, std::memory_order_relaxed);
+        for (const auto& [r_va, r_span] : retired_vas)
+        {
+            const uint64_t new_gen = replace_generation_.fetch_add(1, std::memory_order_release) + 1u;
+            noteRetiredImageRangeLocked(new_gen, r_va, r_span);
+        }
+        // Back for the next frame's first step even when nothing new is noted by then.
+        overwritten_pending_.store(true, std::memory_order_release);
     }
 
     VkSampler VkImageCache::sampler(const std::array<uint32_t, 8>& key, const VkSamplerCreateInfo& info)

@@ -17,6 +17,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -85,6 +86,9 @@ namespace ame::xbox::d3d12
 
     // Wakes the ledger/completion waiter thread (e.g. after CPU Fence::Signal or ledger promotion).
     void notifyMemoryWaiters();
+
+    // How long parked waits held their queues in total, counting each once it is released.
+    std::chrono::nanoseconds memoryWaitHeldTime();
 
     // Blocks the calling thread until `w` passes in guest memory (or `vk.deviceLost()`), waking via ledger / WAIT_ANY
     // completions rather than busy-polling. Used for synchronous CPU fence waits (`SetEventOnCompletion(..., nullptr)`).

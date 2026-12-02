@@ -250,7 +250,6 @@ namespace ame::xbox::d3d12
         std::unordered_set<uint32_t> active_uav_image_slots_{};
         uint64_t last_pool_import_gen_{0};
         uint64_t last_prepared_token_{0};
-        uint64_t last_harvest_token_{0};
         bool last_harvest_ok_{false};
         uint64_t last_unwatched_frame_{0};
         uint64_t last_image_cache_gen_{0};

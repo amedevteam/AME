@@ -1,14 +1,552 @@
 // Command stream translation: compute dispatch, copies, queries, memory waits, piece splitting, and dispatch loop.
 
 #include "xbox/d3d12/command_execute_internal.hpp"
+#include "platform/host_vm.hpp"
+#include "xbox/d3d12/bvh_check.hpp"
 #include "xbox/d3d12/texture_layout.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace ame::xbox::d3d12
 {
+    namespace
+    {
+        std::unordered_set<uint64_t> programList(const char* env_name)
+        {
+            std::unordered_set<uint64_t> out;
+            const char* env = std::getenv(env_name);
+            for (const char* p = env; p && *p;)
+            {
+                char* end = nullptr;
+                const uint64_t h = std::strtoull(p, &end, 16);
+                if (end == p || (*end != ',' && *end != '\0'))
+                {
+                    // Not a hash (a keyword such as "refused"): skip the token.
+                    const char* comma = std::strchr(p, ',');
+                    if (!comma)
+                    {
+                        break;
+                    }
+                    p = comma + 1;
+                    continue;
+                }
+                out.insert(h);
+                p = *end == ',' ? end + 1 : end;
+            }
+            return out;
+        }
+
+        // AME_SKIP_PROGRAMS=<code hash>[,...]: dispatches of these programs are dropped, to see past a kernel that
+        // hangs the GPU. Whatever they would have written stays as it was. AME_TRACE_PROGRAMS=<code hash>[,...]:
+        // the first dispatch of each is logged.
+        bool skipProgram(const shader::NativeProgram& program)
+        {
+            static const std::unordered_set<uint64_t> skipped = programList("AME_SKIP_PROGRAMS");
+            static const std::unordered_set<uint64_t> traced = programList("AME_TRACE_PROGRAMS");
+            if (skipped.empty() && traced.empty())
+            {
+                return false;
+            }
+            static std::mutex mutex;
+            static std::unordered_map<const uint32_t*, bool> by_code;
+            std::lock_guard lock(mutex);
+            auto [it, inserted] = by_code.try_emplace(program.code.data(), false);
+            if (inserted)
+            {
+                const uint64_t h = shader::programCodeHash(program.code);
+                it->second = skipped.contains(h);
+                if (it->second || traced.contains(h))
+                {
+                    AME_LOG_WARN("d3d12_xs", "program %016llx: first dispatch%s", static_cast<unsigned long long>(h),
+                                 it->second ? " (skipped, AME_SKIP_PROGRAMS)" : "");
+                }
+            }
+            return it->second;
+        }
+
+        // AME_TRACE_PROGRAMS=<code hash>[,...]|all: every dispatch of a traced program also logs its queue, size,
+        // whether a barrier came before it and the images it samples and writes.
+        // AME_TRACE_DUMP=<dir>,<first>,<last>[,<clock hash>]: dispatches first..last of each traced program (counted
+        // from 0) also dump those images and their buffers once their submission has completed (nothing waits for
+        // it, so the frame keeps its timing). With a clock program, the window is instead every traced dispatch
+        // translated after the clock program's first-th dispatch and up to its (last+1)-th, i.e. about one frame
+        // per step when the clock runs once a frame; "all" then logs and dumps (written images only) just there.
+        struct TraceDump
+        {
+            std::filesystem::path dir{};
+            uint32_t first{1};
+            uint32_t last{0};
+            uint64_t clock{0};
+        };
+        const TraceDump& traceDump()
+        {
+            static const TraceDump d = [] {
+                TraceDump out;
+                if (const char* env = std::getenv("AME_TRACE_DUMP"); env && *env)
+                {
+                    const std::string spec(env);
+                    const size_t c1 = spec.find(',');
+                    const size_t c2 = c1 == std::string::npos ? c1 : spec.find(',', c1 + 1);
+                    if (c2 != std::string::npos)
+                    {
+                        out.dir = spec.substr(0, c1);
+                        out.first = static_cast<uint32_t>(std::strtoul(spec.c_str() + c1 + 1, nullptr, 10));
+                        out.last = static_cast<uint32_t>(std::strtoul(spec.c_str() + c2 + 1, nullptr, 10));
+                        if (const size_t c3 = spec.find(',', c2 + 1); c3 != std::string::npos)
+                        {
+                            out.clock = std::strtoull(spec.c_str() + c3 + 1, nullptr, 16);
+                        }
+                    }
+                }
+                return out;
+            }();
+            return d;
+        }
+
+        std::atomic<bool> trace_window_open{false};
+
+        struct TraceDecision
+        {
+            uint32_t ordinal{0};
+            bool dump{false};
+            bool all{false}; // traced through "all": dump written images only
+        };
+
+        std::optional<TraceDecision> traceDispatch(const shader::NativeProgram& program, uint64_t& hash)
+        {
+            static const char* env = std::getenv("AME_TRACE_PROGRAMS");
+            static const bool all = env && std::strstr(env, "all") != nullptr;
+            static const std::unordered_set<uint64_t> traced = programList("AME_TRACE_PROGRAMS");
+            if (traced.empty() && !all)
+            {
+                return std::nullopt;
+            }
+            struct Entry
+            {
+                uint64_t hash;
+                bool traced;
+                uint32_t next;
+            };
+            static std::mutex mutex;
+            static std::unordered_map<const uint32_t*, Entry> by_code;
+            static uint32_t clock_ticks = 0;
+            const TraceDump& td = traceDump();
+            std::lock_guard lock(mutex);
+            auto [it, inserted] = by_code.try_emplace(program.code.data(), Entry{0, false, 0});
+            if (inserted)
+            {
+                const uint64_t h = shader::programCodeHash(program.code);
+                it->second = {h, traced.contains(h), 0};
+            }
+            hash = it->second.hash;
+            const bool listed = it->second.traced;
+            if (td.clock != 0 && hash == td.clock)
+            {
+                ++clock_ticks;
+            }
+            const bool in_clock_window = td.clock != 0 && clock_ticks > td.first && clock_ticks <= td.last + 1u;
+            trace_window_open.store(in_clock_window, std::memory_order_relaxed);
+            if (!listed && !(all && in_clock_window))
+            {
+                return std::nullopt;
+            }
+            TraceDecision d{};
+            d.ordinal = it->second.next++;
+            d.all = !listed;
+            d.dump = !td.dir.empty() &&
+                     (td.clock != 0 ? in_clock_window : (d.ordinal >= td.first && d.ordinal <= td.last));
+            return d;
+        }
+
+        // AME_WHITE_PROGRAMS=refused|<code hash>[,...]: instead of running, the dispatch clears the storage images
+        // it would write to AME_WHITE_VALUE (default 1.0), e.g. a fully lit shadow mask for ray-traced shadow
+        // kernels the driver cannot compile. "refused" covers every compute program without a translated shader.
+        struct WhitePrograms
+        {
+            bool refused{false};
+            std::unordered_set<uint64_t> hashes{};
+            float value{1.0f};
+        };
+        const WhitePrograms& whitePrograms()
+        {
+            static const WhitePrograms w = [] {
+                WhitePrograms out;
+                if (const char* env = std::getenv("AME_WHITE_PROGRAMS"))
+                {
+                    out.refused = std::strstr(env, "refused") != nullptr;
+                    out.hashes = programList(env);
+                }
+                if (const char* v = std::getenv("AME_WHITE_VALUE"))
+                {
+                    out.value = std::strtof(v, nullptr);
+                }
+                return out;
+            }();
+            return w;
+        }
+
+        bool whitenProgram(const shader::NativeProgram& program, bool refused)
+        {
+            const WhitePrograms& w = whitePrograms();
+            if (refused)
+            {
+                return w.refused;
+            }
+            if (w.hashes.empty())
+            {
+                return false;
+            }
+            static std::mutex mutex;
+            static std::unordered_map<const uint32_t*, bool> by_code;
+            std::lock_guard lock(mutex);
+            auto [it, inserted] = by_code.try_emplace(program.code.data(), false);
+            if (inserted)
+            {
+                it->second = w.hashes.contains(shader::programCodeHash(program.code));
+            }
+            return it->second;
+        }
+    } // namespace
+
+    namespace
+    {
+        // AME_BVH_CHECK=1: XboxBvhBuilder.dll's build chain (leaf prep, Karras build, counter fill, treelet
+        // restructure, fill, refit; roles from the kernels' DXIL). Every dispatch of these programs is logged with
+        // its roots, constants, bound root ranges and whether a title barrier came before it; before each
+        // restructure and refit the work recorded so far is submitted and waited for, and the counters and the
+        // tree they climb are checked on the CPU (bvh_check.hpp). Waiting serializes the queue, which may itself
+        // hide an ordering bug: a hang that goes away with the check is evidence of one.
+        enum BvhRole : int
+        {
+            bvh_leaves = 0,
+            bvh_build,
+            bvh_fill,
+            bvh_restructure,
+            bvh_refit,
+        };
+        struct BvhKernel
+        {
+            uint64_t hash;
+            const char* name;
+        };
+        constexpr std::array<BvhKernel, 5> kBvhKernels{{
+            {0xd8792f38aaef7c46ull, "leaves@0xA3B80"},
+            {0x18942cbd3b151ba6ull, "build@0x5D1D0"},
+            {0x9c2d654fed8c2ebfull, "fill@0xB76E0"},
+            {0xc2e2ab4c037cd6faull, "restructure@0xAE100"},
+            {0xe71051496ceed11aull, "refit@0x53FD0"},
+        }};
+        constexpr uint32_t kBvhTracedDispatches = 600;
+        constexpr uint32_t kBvhReportedChecks = 64;
+        constexpr uint32_t kBvhMaxLeaves = 1u << 24;
+
+        bool bvhCheckEnabled()
+        {
+            static const bool on = [] {
+                const char* env = std::getenv("AME_BVH_CHECK");
+                return env && *env && std::strcmp(env, "0") != 0;
+            }();
+            return on;
+        }
+
+        int bvhRole(const shader::NativeProgram& program)
+        {
+            static std::mutex mutex;
+            static std::unordered_map<const uint32_t*, int> by_code;
+            std::lock_guard lock(mutex);
+            auto [it, inserted] = by_code.try_emplace(program.code.data(), -1);
+            if (inserted)
+            {
+                const uint64_t h = shader::programCodeHash(program.code);
+                for (size_t i = 0; i < kBvhKernels.size(); ++i)
+                {
+                    if (kBvhKernels[i].hash == h)
+                    {
+                        it->second = static_cast<int>(i);
+                    }
+                }
+            }
+            return it->second;
+        }
+
+        struct BvhFill
+        {
+            uint64_t va{0};
+            uint64_t bytes{0};
+            uint32_t value{0};
+            uint64_t seq{0};
+        };
+        struct BvhState
+        {
+            std::mutex mutex;
+            std::deque<BvhFill> fills;
+            uint64_t seq{0};
+            uint32_t traced{0};
+            uint32_t checks_reported{0};
+        };
+        BvhState& bvhState()
+        {
+            static BvhState s;
+            return s;
+        }
+
+        uint64_t bvhRootVa(const ExecState& st, uint32_t slot)
+        {
+            return slot < st.compute.params.size() ? st.compute.params[slot].va : 0u;
+        }
+
+        // The program's root constants (its one constants entry in the root layout).
+        std::vector<uint32_t> bvhConstants(const ExecState& st, const shader::NativeProgram& program)
+        {
+            for (const auto& rl : program.root_layout)
+            {
+                if (rl.root_type == shader::root_entry::constants && rl.root_slot < st.compute.params.size())
+                {
+                    const auto& c = st.compute.params[rl.root_slot].constants;
+                    return {c.begin(), c.begin() + std::min<size_t>(rl.user_sgprs, c.size())};
+                }
+            }
+            return {};
+        }
+
+        std::vector<uint32_t> bvhRead(uint64_t va, uint64_t dwords)
+        {
+            std::vector<uint32_t> out(dwords);
+            if (va == 0 || !platform::vmRead(va, out.data(), dwords * 4u))
+            {
+                out.clear();
+            }
+            return out;
+        }
+
+        uint32_t bvhRead32(uint64_t va)
+        {
+            const auto v = bvhRead(va, 1);
+            return v.empty() ? 0u : v[0];
+        }
+
+        // Leaf count as the kernel computes it (0 = unknown).
+        uint32_t bvhLeafCount(int role, const ExecState& st, const shader::NativeProgram& program)
+        {
+            if (role == bvh_refit)
+            {
+                return bvhRead32(bvhRootVa(st, 0) + 12u); // u0 header dword 3
+            }
+            const auto c = bvhConstants(st, program);
+            if (c.size() < 5)
+            {
+                return 0;
+            }
+            // cb0 qword 0: header VA; cb0[1].x: -1 = count in the header, -2 = per-instance table (not decoded),
+            // else an index into the 28-byte records at header + 80.
+            const uint64_t header = (uint64_t{c[0]} | uint64_t{c[1]} << 32) & ((uint64_t{1} << 48) - 1u);
+            if (c[4] == 0xFFFFFFFFu)
+            {
+                return bvhRead32(header + 12u);
+            }
+            if (c[4] == 0xFFFFFFFEu)
+            {
+                return 0;
+            }
+            return bvhRead32(header + 80u + uint64_t{c[4]} * 28u);
+        }
+    } // namespace
+
+    int Translation::bvhBefore(const ExecState& st, const Cmd& c, const shader::NativeProgram& program)
+    {
+        bvh_leaves = 0;
+        // A compute-to-compute barrier before every BVH builder kernel (AME_BVH_SERIALIZE=0 turns it off). The
+        // title records the build stages back to back with no barrier between them (AME_BVH_CHECK shows
+        // "barrier-before NO"), so without one the Karras build races the fill that initializes its children
+        // and the refit climbs a corrupt tree forever. Where the console gets this ordering from is open.
+        static const bool serialize = [] {
+            const char* env = std::getenv("AME_BVH_SERIALIZE");
+            return !(env && std::strcmp(env, "0") == 0);
+        }();
+        // AME_SERIALIZE_DISPATCHES=1: the same barrier before every dispatch, to tell missing ordering between
+        // dispatches the title records without barriers from bad data.
+        static const bool serialize_all = [] {
+            const char* env = std::getenv("AME_SERIALIZE_DISPATCHES");
+            return env && *env && std::strcmp(env, "0") != 0;
+        }();
+        if (!barrier_since_dispatch && (serialize_all || (serialize && bvhRole(program) >= 0)))
+        {
+            endRendering();
+            recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+        }
+        if (!bvhCheckEnabled())
+        {
+            return -1;
+        }
+        const int role = bvhRole(program);
+        if (role != bvh_restructure && role != bvh_refit)
+        {
+            return role;
+        }
+        if (!split_queue || open_queries != 0 || !cut())
+        {
+            AME_LOG_WARN("d3d12_xs", "AME_BVH_CHECK: %s: cannot submit the work before it, not checked",
+                         kBvhKernels[role].name);
+            return role;
+        }
+        if (!vk.waitSubmitted(*split_queue, 10'000'000'000ull))
+        {
+            AME_LOG_WARN("d3d12_xs", "AME_BVH_CHECK: %s: the work before it did not complete in 10 s",
+                         kBvhKernels[role].name);
+            return role;
+        }
+        const uint32_t leaves = bvhLeafCount(role, st, program);
+        bvh_leaves = leaves;
+        if (leaves == 0 || leaves > kBvhMaxLeaves)
+        {
+            AME_LOG_WARN("d3d12_xs", "AME_BVH_CHECK: %s: leaf count %u not checked", kBvhKernels[role].name, leaves);
+            return role;
+        }
+        // Refit: u1 counters, u2 parent, u3 children. Restructure: u0 parent, u1 children, u2 counters.
+        const bool refit = role == bvh_refit;
+        const uint64_t counters_va = bvhRootVa(st, refit ? 1u : 2u);
+        const uint64_t parent_va = bvhRootVa(st, refit ? 2u : 0u);
+        const uint64_t children_va = bvhRootVa(st, refit ? 3u : 1u);
+        const uint32_t internal = bvh_check::internalCount(leaves);
+        const uint32_t nodes = bvh_check::nodeCount(leaves);
+        const auto counters = bvhRead(counters_va, internal);
+        const auto parent = bvhRead(parent_va, nodes);
+        const auto children = bvhRead(children_va, uint64_t{internal} * 2u);
+        BvhState& s = bvhState();
+        std::lock_guard lock(s.mutex);
+        if (counters.empty() || parent.empty() || children.empty())
+        {
+            AME_LOG_WARN("d3d12_xs",
+                         "AME_BVH_CHECK: %s: unreadable buffers (counters 0x%llX %s, parent 0x%llX %s, children "
+                         "0x%llX %s)",
+                         kBvhKernels[role].name, static_cast<unsigned long long>(counters_va),
+                         counters.empty() ? "no" : "ok", static_cast<unsigned long long>(parent_va),
+                         parent.empty() ? "no" : "ok", static_cast<unsigned long long>(children_va),
+                         children.empty() ? "no" : "ok");
+            return role;
+        }
+        const bvh_check::Report r = bvh_check::check(leaves, counters, parent, children);
+        // The newest fill covering the counters, if any.
+        const BvhFill* cover = nullptr;
+        for (auto it = s.fills.rbegin(); it != s.fills.rend() && !cover; ++it)
+        {
+            if (it->va <= counters_va && counters_va + uint64_t{internal} * 4u <= it->va + it->bytes)
+            {
+                cover = &*it;
+            }
+        }
+        if (!r.ok() || s.checks_reported < kBvhReportedChecks)
+        {
+            ++s.checks_reported;
+            char fill[128];
+            if (cover)
+            {
+                std::snprintf(fill, sizeof(fill), "fill 0x%llX+0x%llX value %u, %llu BVH dispatches ago",
+                              static_cast<unsigned long long>(cover->va), static_cast<unsigned long long>(cover->bytes),
+                              cover->value, static_cast<unsigned long long>(s.seq - cover->seq));
+            }
+            else
+            {
+                std::snprintf(fill, sizeof(fill), "no recent fill covers them");
+            }
+            const std::string text = bvh_check::describe(r);
+            if (r.ok())
+            {
+                AME_LOG_INFO("d3d12_xs", "AME_BVH_CHECK: %s (vq %llu) ok: %s; counters 0x%llX: %s",
+                             kBvhKernels[role].name, static_cast<unsigned long long>(vq_id), text.c_str(),
+                             static_cast<unsigned long long>(counters_va), fill);
+            }
+            else
+            {
+                AME_LOG_WARN("d3d12_xs", "AME_BVH_CHECK: %s (vq %llu) BAD: %s; counters 0x%llX: %s; parent 0x%llX "
+                             "children 0x%llX",
+                             kBvhKernels[role].name, static_cast<unsigned long long>(vq_id), text.c_str(),
+                             static_cast<unsigned long long>(counters_va), fill,
+                             static_cast<unsigned long long>(parent_va), static_cast<unsigned long long>(children_va));
+            }
+        }
+        return role;
+    }
+
+    void Translation::bvhAfter(int role, const ExecState& st, const Cmd& c, const shader::NativeProgram& program,
+                               const std::vector<RootRange>& ranges)
+    {
+        const auto consts = bvhConstants(st, program);
+        const bool thread_dims = c.op == Cmd::Kind::dispatch && (c.index & kDispatchFlagUseThreadDimensions) != 0u;
+        BvhState& s = bvhState();
+        std::lock_guard lock(s.mutex);
+        const uint64_t seq = ++s.seq;
+        if (role == bvh_fill && consts.size() >= 3)
+        {
+            const uint64_t threads = thread_dims ? c.xyz[0] : uint64_t{c.xyz[0]} * 32u;
+            const uint64_t elements = std::min<uint64_t>(consts[1], threads);
+            s.fills.push_back({bvhRootVa(st, 1), elements * 16u, consts[2], seq});
+            if (s.fills.size() > 32)
+            {
+                s.fills.pop_front();
+            }
+        }
+        if (s.traced >= kBvhTracedDispatches)
+        {
+            return;
+        }
+        ++s.traced;
+        std::string roots;
+        char buf[160];
+        for (const auto& rl : program.root_layout)
+        {
+            if (rl.root_type != shader::root_entry::descriptor)
+            {
+                continue;
+            }
+            uint64_t range = UINT64_MAX;
+            for (const auto& rr : ranges)
+            {
+                if (rr.user_data_dword == rl.first_user_data_dword)
+                {
+                    range = std::min(range, rr.range);
+                }
+            }
+            if (range == UINT64_MAX)
+            {
+                std::snprintf(buf, sizeof(buf), " p%u=0x%llX", rl.root_slot,
+                              static_cast<unsigned long long>(bvhRootVa(st, rl.root_slot)));
+            }
+            else
+            {
+                std::snprintf(buf, sizeof(buf), " p%u=0x%llX[0x%llX]", rl.root_slot,
+                              static_cast<unsigned long long>(bvhRootVa(st, rl.root_slot)),
+                              static_cast<unsigned long long>(range));
+            }
+            roots += buf;
+        }
+        std::string cs;
+        for (const uint32_t v : consts)
+        {
+            std::snprintf(buf, sizeof(buf), " %X", v);
+            cs += buf;
+        }
+        AME_LOG_INFO("d3d12_xs",
+                     "AME_BVH_CHECK: #%llu %s vq %llu piece %u %s %u,%u,%u%s barrier-before %s leaves %u roots%s "
+                     "consts%s ops-before [%s]",
+                     static_cast<unsigned long long>(seq), kBvhKernels[role].name,
+                     static_cast<unsigned long long>(vq_id), piece_index,
+                     c.op == Cmd::Kind::execute_indirect ? "indirect" : "groups", c.xyz[0], c.xyz[1], c.xyz[2],
+                     thread_dims ? " (threads)" : "", barrier_before_dispatch ? "yes" : "NO", bvh_leaves, roots.c_str(),
+                     cs.c_str(), ops_before_dispatch.c_str());
+    }
+
     void Translation::mark(const Cmd& c)
     {
         if (!mark_queue || marks.size() >= 0xFFFF)
@@ -28,6 +566,41 @@ namespace ame::xbox::d3d12
         }
         marks.push_back(m);
         vk.writeMarker(cb, *mark_queue, (mark_tag << 16) | static_cast<uint32_t>(marks.size()));
+    }
+
+    void Translation::profileMark(const Cmd& c, const ExecState& st)
+    {
+        GpuProfileWork w{.op = static_cast<uint8_t>(c.op)};
+        bool draw = c.op == Cmd::Kind::draw || c.op == Cmd::Kind::draw_indexed || c.op == Cmd::Kind::dispatch_mesh;
+        w.compute = c.op == Cmd::Kind::dispatch;
+        if (c.op == Cmd::Kind::execute_indirect)
+        {
+            const auto* sig = reinterpret_cast<const CommandSignatureObj*>(c.a);
+            const uint32_t type = sig->arguments.empty() ? 0u : sig->arguments[0].type;
+            w.compute = type == kIndirectArgumentDispatch || type == kIndirectArgumentXboxDispatchX ||
+                        type == kIndirectArgumentXboxDispatchSingle;
+            draw = !w.compute;
+            w.indirect_args = c.b;
+            w.indirect_count = c.count;
+        }
+        else if (w.compute || draw)
+        {
+            w.dims = mark_args;
+        }
+        if (w.compute && st.pso)
+        {
+            w.programs[0] = st.pso->code_hash;
+        }
+        else if (draw && st.gfx_pso && st.gfx_pso->graphics && !st.gfx_pso->graphics->shaders.empty())
+        {
+            const auto& shaders = st.gfx_pso->graphics->shaders;
+            w.programs[0] = shaders.front() ? shaders.front()->code_hash : 0;
+            if (shaders.size() > 1 && shaders.back() && shaders.back()->stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+            {
+                w.programs[1] = shaders.back()->code_hash;
+            }
+        }
+        gpuProfileMark(*profile, cb, w);
     }
 
     void Translation::maybeSplit()
@@ -53,6 +626,10 @@ namespace ame::xbox::d3d12
     {
         // Make GPU writes visible to CPU reads of the guest pages once the fence/progress value is reached.
         fullBarrier(VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT);
+        if (auto read_back = gpuProfileFinish(std::move(profile), cb))
+        {
+            completions.push_back(std::move(read_back));
+        }
         vkEndCommandBuffer(cb);
         const VkCommandBuffer piece = cb;
         cb = VK_NULL_HANDLE;
@@ -116,6 +693,7 @@ namespace ame::xbox::d3d12
         submitPiece(*split_queue);
         // submit() subtracted only `piece` from recording, so `next` stayed counted throughout.
         cb = next;
+        profile = gpuProfileBegin(vk, cb, split_queue->index);
         // As at the start of a list: the work after a memory wait reads what other queues wrote.
         recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                             VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
@@ -156,6 +734,35 @@ namespace ame::xbox::d3d12
         paused_wait = std::pair<MemoryWait, uint64_t>{w, res.own_entry_id};
     }
 
+    std::optional<std::filesystem::path> traceWindowDir()
+    {
+        if (!trace_window_open.load(std::memory_order_relaxed))
+        {
+            return std::nullopt;
+        }
+        return traceDump().dir;
+    }
+
+    void Translation::noteRootCmd(const char* what, const Cmd& c)
+    {
+        static const bool enabled = [] {
+            const char* v = std::getenv("AME_TRACE_ROOT_TABLES");
+            return v && v[0] == '1';
+        }();
+        if (!enabled)
+        {
+            return;
+        }
+        char line[160];
+        std::snprintf(line, sizeof(line), "%s %s idx %u a %llx b %llx count %u", c.graphics ? "gfx" : "cs", what,
+                      c.index, static_cast<unsigned long long>(c.a), static_cast<unsigned long long>(c.b), c.count);
+        recent_root_cmds.emplace_back(line);
+        if (recent_root_cmds.size() > 24)
+        {
+            recent_root_cmds.pop_front();
+        }
+    }
+
     void Translation::fullBarrier(VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access)
     {
         endRendering();
@@ -191,7 +798,10 @@ namespace ame::xbox::d3d12
     void Translation::dispatch(const ExecState& st, const Cmd& c)
     {
         PipelineStateObj* pso = st.pso;
-        if (!pso || pso->shader == VK_NULL_HANDLE)
+        const VkShaderEXT shader = (pso && pso->compute_shader) ? pso->compute_shader->handle() : VK_NULL_HANDLE;
+        const bool whiten = pso && pso->pipeline_layout != VK_NULL_HANDLE &&
+                            whitenProgram(pso->program, shader == VK_NULL_HANDLE);
+        if (shader == VK_NULL_HANDLE && !whiten)
         {
             static std::atomic<bool> logged{false};
             logOnce(logged, "Dispatch skipped: pipeline %p has no translated shader", static_cast<void*>(pso));
@@ -201,6 +811,15 @@ namespace ame::xbox::d3d12
         {
             return;
         }
+        if (!whiten && skipProgram(pso->program))
+        {
+            return;
+        }
+        const int bvh_role = whiten ? -1 : bvhBefore(st, c, pso->program);
+        barrier_before_dispatch = barrier_since_dispatch;
+        barrier_since_dispatch = false;
+        ops_before_dispatch = std::move(ops_since_dispatch);
+        ops_since_dispatch.clear();
         endRendering();
         const uint32_t max_dword = maxUserDataDword(pso->program);
         const bool has_spill = max_dword > kUserDataDwords;
@@ -229,10 +848,85 @@ namespace ame::xbox::d3d12
                 full_user[1] = static_cast<uint32_t>(spill_va >> 32);
             }
         }
+        uint64_t trace_hash = 0;
+        const std::optional<TraceDecision> trace = traceDispatch(pso->program, trace_hash);
+        const std::optional<uint32_t> trace_ordinal =
+            trace ? std::optional<uint32_t>(trace->ordinal) : std::nullopt;
+        trace_dispatch = trace_ordinal.has_value();
+        traced_images.clear();
+        traced_buffers.clear();
         VkDeviceSize offset = 0;
-        if (!writeSet(st, st.compute, pso->program, pso->plan, pso->set_layout_size, pso->set_layout_size,
-                      pso->binding_offsets, pso->binding_counts, offset))
+        std::vector<RootRange> bvh_ranges;
+        root_ranges = bvh_role >= 0 ? &bvh_ranges : nullptr;
+        const bool set_written = writeSet(st, st.compute, pso->program, pso->plan, pso->set_layout_size,
+                                          pso->set_layout_size, pso->binding_offsets, pso->binding_counts, offset);
+        root_ranges = nullptr;
+        if (bvh_role >= 0)
         {
+            bvhAfter(bvh_role, st, c, pso->program, bvh_ranges);
+        }
+        trace_dispatch = false;
+        if (!set_written)
+        {
+            return;
+        }
+        std::vector<const VkGuestImage*> trace_images;
+        if (trace_ordinal)
+        {
+            trace_images = std::exchange(traced_images, {});
+        }
+        if (trace_ordinal)
+        {
+            std::string desc;
+            for (const VkGuestImage* img : trace_images)
+            {
+                const bool w = std::find(written.begin(), written.end(), img) != written.end();
+                char part[64];
+                std::snprintf(part, sizeof(part), " %s %011llx %ux%u f%d", w ? "uav" : "srv",
+                              static_cast<unsigned long long>(img->desc.va), img->desc.width, img->desc.height,
+                              img->desc.format);
+                desc += part;
+            }
+            AME_LOG_INFO("d3d12_xs", "trace: program %016llx #%u vq %llu %s %ux%ux%u args %llx barrier-before %s:%s",
+                         static_cast<unsigned long long>(trace_hash), *trace_ordinal,
+                         static_cast<unsigned long long>(vq_id),
+                         c.op == Cmd::Kind::execute_indirect ? "indirect" : "direct", c.xyz[0], c.xyz[1], c.xyz[2],
+                         static_cast<unsigned long long>(c.op == Cmd::Kind::execute_indirect ? c.b : 0u),
+                         barrier_before_dispatch ? "yes" : "no", desc.c_str());
+            if (!trace->dump)
+            {
+                trace_images.clear();
+            }
+            else if (trace->all)
+            {
+                // Only screen-sized outputs: a frame has thousands of small ones.
+                std::erase_if(trace_images, [&](const VkGuestImage* img) {
+                    return img->desc.width < 1280u || img->desc.height < 720u ||
+                           std::find(written.begin(), written.end(), img) == written.end();
+                });
+            }
+        }
+        if (whiten)
+        {
+            const std::vector<VkGuestImage*> targets = written;
+            flushPending();
+            const float v = whitePrograms().value;
+            const VkClearColorValue color{{v, v, v, v}};
+            recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            for (VkGuestImage* img : targets)
+            {
+                if (img->aspects != VK_IMAGE_ASPECT_COLOR_BIT || img->desc.block_compressed)
+                {
+                    continue;
+                }
+                const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0,
+                                                    VK_REMAINING_ARRAY_LAYERS};
+                vkCmdClearColorImage(cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
+            }
+            recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+            static std::atomic<bool> logged{false};
+            logOnce(logged, "AME_WHITE_PROGRAMS: first dispatch cleared instead of run (%zu images)", targets.size());
             return;
         }
         flushPending();
@@ -290,17 +984,96 @@ namespace ame::xbox::d3d12
         vkCmdPushConstants(cb, pso->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                            kComputePushDwords * sizeof(uint32_t), push_data.data());
         const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        vk.vkCmdBindShadersEXT(cb, 1, &stage, &pso->shader);
+        vk.vkCmdBindShadersEXT(cb, 1, &stage, &shader);
         if (c.op == Cmd::Kind::execute_indirect)
         {
             if (auto args = vk.resolve(c.b, sizeof(DispatchArguments)))
             {
                 vkCmdDispatchIndirect(cb, args->buffer, args->offset);
             }
-            return;
         }
-        mark_args = {gx, gy, gz};
-        vkCmdDispatch(cb, gx, gy, gz);
+        else
+        {
+            mark_args = {gx, gy, gz};
+            vkCmdDispatch(cb, gx, gy, gz);
+        }
+        if (trace && trace->dump && !trace->all)
+        {
+            // Buffers stay in guest memory, so their contents can be read once the submission has completed.
+            std::vector<std::pair<uint64_t, uint64_t>> ranges = std::exchange(traced_buffers, {});
+            if (c.op == Cmd::Kind::execute_indirect)
+            {
+                ranges.emplace_back(c.b, sizeof(DispatchArguments));
+            }
+            std::sort(ranges.begin(), ranges.end());
+            ranges.erase(std::unique(ranges.begin(), ranges.end()), ranges.end());
+            char name[96];
+            std::snprintf(name, sizeof(name), "%016llx_n%03u_buffers.txt", static_cast<unsigned long long>(trace_hash),
+                          *trace_ordinal);
+            completions.push_back([ranges, path = traceDump().dir / name] {
+                std::error_code ec;
+                std::filesystem::create_directories(path.parent_path(), ec);
+                FILE* f = std::fopen(path.string().c_str(), "w");
+                if (!f)
+                {
+                    return;
+                }
+                for (const auto& [va, bytes] : ranges)
+                {
+                    std::vector<uint32_t> words(std::min<uint64_t>(bytes, 64u * 1024u) / 4u);
+                    const bool ok = platform::vmRead(va, words.data(), words.size() * 4u);
+                    std::fprintf(f, "buffer %llx bytes %llu%s\n", static_cast<unsigned long long>(va),
+                                 static_cast<unsigned long long>(bytes), ok ? "" : " (unreadable)");
+                    for (size_t i = 0; ok && i < words.size(); ++i)
+                    {
+                        std::fprintf(f, "%08x%c", words[i], (i % 8u) == 7u ? '\n' : ' ');
+                    }
+                    std::fprintf(f, "\n");
+                }
+                std::fclose(f);
+            });
+        }
+        std::sort(trace_images.begin(), trace_images.end());
+        trace_images.erase(std::unique(trace_images.begin(), trace_images.end()), trace_images.end());
+        for (const VkGuestImage* img : trace_images)
+        {
+            const VkImageDesc& d = img->desc;
+            if (d.type != VK_IMAGE_TYPE_2D || d.samples != VK_SAMPLE_COUNT_1_BIT || !frameDumpSupported(d.format))
+            {
+                continue;
+            }
+            for (uint32_t mip = 0; mip < std::max(1u, d.mips); ++mip)
+            {
+                const uint32_t mw = std::max(1u, d.width >> mip);
+                const uint32_t mh = std::max(1u, d.height >> mip);
+                std::shared_ptr<ImageReadback> rb = recordReadback(vk, cb, img->image, d.format, mw, mh, mip);
+                if (!rb)
+                {
+                    continue;
+                }
+                char name[128];
+                std::snprintf(name, sizeof(name), "%016llx_n%03u_%s_%011llx_%ux%u_f%d_m%u.png",
+                              static_cast<unsigned long long>(trace_hash), *trace_ordinal,
+                              std::find(written.begin(), written.end(), img) != written.end() ? "uav" : "srv",
+                              static_cast<unsigned long long>(d.va), d.width, d.height, d.format, mip);
+                completions.push_back([rb, path = traceDump().dir / name] {
+                    std::error_code ec;
+                    std::filesystem::create_directories(path.parent_path(), ec);
+                    // The raw texels too: an 8-bit PNG of HDR colour loses the dark range.
+                    if (const uint32_t bpp = vkFormatBytes(rb->format); bpp != 0u && rb->mapped)
+                    {
+                        std::filesystem::path raw = path;
+                        raw.replace_extension(".bin");
+                        if (FILE* f = std::fopen(raw.string().c_str(), "wb"))
+                        {
+                            std::fwrite(rb->mapped, 1, size_t{rb->width} * rb->height * bpp, f);
+                            std::fclose(f);
+                        }
+                    }
+                    writeDump(path, finishReadback(*rb), "traced dispatch image");
+                });
+            }
+        }
     }
 
     void Translation::writeValue(const Cmd& c)
@@ -619,6 +1392,22 @@ namespace ame::xbox::d3d12
         {
             return;
         }
+        // RGB9E5 substitutes hold B10G11R11 bits; whatever reaches another image or memory must be RGB9E5 again.
+        // Copies between two substitutes, or between two other images, move bits unchanged.
+        auto trace_copy = [&](const char* what, const Endpoint& e, bool converted) {
+            if (rgb9e5Trace() && e.image &&
+                (e.image->rgb9e5_as_b10g11r11 || e.image->desc.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32))
+            {
+                AME_LOG_INFO("d3d12_xs", "rgb9e5: %s 0x%llX (format %d%s) mip %u %ux%u%s", what,
+                             static_cast<unsigned long long>(e.image->desc.va), static_cast<int>(e.image->desc.format),
+                             e.image->rgb9e5_as_b10g11r11 ? " substitute" : "", e.mip, extent.width, extent.height,
+                             converted ? ", converted" : "");
+            }
+        };
+        auto convert_dst = [&](const Endpoint& e, bool to_rgb9e5) {
+            const VkImageSubresourceLayers sub{e.aspect, e.mip, e.layer, 1};
+            return dev.images->convertRgb9e5(cb, *e.image, sub, dst_offset, extent, to_rgb9e5, completions);
+        };
         auto row_length = [](const Endpoint& e) {
             const uint32_t bpp = dxgiFormat(e.footprint.format).bytes;
             const bool bc = (dxgiFormat(e.footprint.format).flags & kFormatBlockCompressed) != 0;
@@ -634,6 +1423,10 @@ namespace ame::xbox::d3d12
             region.extent = extent;
             vkCmdCopyImage(cb, src.image->image, VK_IMAGE_LAYOUT_GENERAL, dst.image->image, VK_IMAGE_LAYOUT_GENERAL, 1,
                            &region);
+            const bool convert = src.image->rgb9e5_as_b10g11r11 != dst.image->rgb9e5_as_b10g11r11;
+            const bool converted = convert && convert_dst(dst, src.image->rgb9e5_as_b10g11r11);
+            trace_copy("copy from image", src, converted);
+            trace_copy("copy to image", dst, converted);
             dst.image->loaded = dst.image->gpu_written = true;
             touched.push_back(dst.image);
         }
@@ -645,7 +1438,18 @@ namespace ame::xbox::d3d12
             region.imageSubresource = {src.aspect, src.mip, src.layer, 1};
             region.imageOffset = src_offset;
             region.imageExtent = extent;
-            vkCmdCopyImageToBuffer(cb, src.image->image, VK_IMAGE_LAYOUT_GENERAL, dst.buffer->buffer, 1, &region);
+            bool converted = false;
+            if (src.image->rgb9e5_as_b10g11r11)
+            {
+                const VkImageSubresourceLayers sub{src.aspect, src.mip, src.layer, 1};
+                converted = dev.images->convertRgb9e5(cb, *src.image, sub, src_offset, extent, true, completions,
+                                                      dst.buffer->address, dst.footprint.row_pitch);
+            }
+            if (!converted)
+            {
+                vkCmdCopyImageToBuffer(cb, src.image->image, VK_IMAGE_LAYOUT_GENERAL, dst.buffer->buffer, 1, &region);
+            }
+            trace_copy("readback to memory", src, converted);
         }
         else if (src.buffer && dst.image)
         {
@@ -682,6 +1486,8 @@ namespace ame::xbox::d3d12
             region.imageOffset = dst_offset;
             region.imageExtent = extent;
             vkCmdCopyBufferToImage(cb, src.buffer->buffer, dst.image->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+            const bool converted = dst.image->rgb9e5_as_b10g11r11 && convert_dst(dst, false);
+            trace_copy("copy from memory", dst, converted);
             dst.image->loaded = dst.image->gpu_written = true;
             touched.push_back(dst.image);
         }
@@ -723,6 +1529,12 @@ namespace ame::xbox::d3d12
 
     void Translation::runOne(const Cmd& c, const CommandListStream& list, ExecState& st)
     {
+        if (bvhCheckEnabled() && c.op != Cmd::Kind::dispatch && ops_since_dispatch.size() < 96)
+        {
+            // What the title recorded between two dispatches, for AME_BVH_CHECK (how the build stages are ordered).
+            ops_since_dispatch += std::to_string(static_cast<int>(c.op));
+            ops_since_dispatch += ' ';
+        }
         switch (c.op)
         {
         case Cmd::Kind::set_pipeline: {
@@ -738,6 +1550,7 @@ namespace ame::xbox::d3d12
             st.gfx_pso = nullptr;
             break;
         case Cmd::Kind::set_root_signature: {
+            noteRootCmd("signature", c);
             // xgs12_pc_xs.dll: NULL root signature is an error (does not wipe graphics state, C12), and
             // re-setting the same root signature keeps existing root arguments intact (C8).
             if (c.a == 0)
@@ -754,12 +1567,14 @@ namespace ame::xbox::d3d12
             break;
         }
         case Cmd::Kind::set_root_table:
+            noteRootCmd("table", c);
             if (c.index <= kRootParameterMaxIndex)
             {
                 st.roots(c.graphics).param(c.index).table = c.a;
             }
             break;
         case Cmd::Kind::set_root_va:
+            noteRootCmd("va", c);
             if (c.index <= kRootParameterMaxIndex)
             {
                 st.roots(c.graphics).param(c.index).va = c.a;
@@ -770,6 +1585,7 @@ namespace ame::xbox::d3d12
             st.sampler_heap = c.b;
             break;
         case Cmd::Kind::set_root_constants: {
+            noteRootCmd("constants", c);
             if (c.index <= kRootParameterMaxIndex)
             {
                 auto& p = st.roots(c.graphics).param(c.index);
@@ -782,7 +1598,10 @@ namespace ame::xbox::d3d12
         }
         case Cmd::Kind::dispatch: dispatch(st, c); break;
         case Cmd::Kind::copy_buffer: copy(c); break;
-        case Cmd::Kind::barrier: fullBarrier(); break;
+        case Cmd::Kind::barrier:
+            fullBarrier();
+            barrier_since_dispatch = true;
+            break;
         case Cmd::Kind::set_topology: st.gfx.topology = c.index; break;
         case Cmd::Kind::set_viewports: st.gfx.viewports = payload<Viewport>(list, c, c.count); break;
         case Cmd::Kind::set_scissors: st.gfx.scissors = payload<Rect>(list, c, c.count); break;
@@ -861,6 +1680,10 @@ namespace ame::xbox::d3d12
         case Cmd::Kind::copy_texture:
         case Cmd::Kind::blit_texture:
             ++piece_work;
+            if (profile)
+            {
+                profileMark(c, st);
+            }
             mark(c);
             break;
         default: break;

@@ -1,12 +1,17 @@
 // Graphics dynamic rendering, pipeline state binding, draws, indirect execution, clears, and draw tracing.
 
 #include "xbox/d3d12/command_execute_internal.hpp"
+#include "platform/host_vm.hpp"
 #include "xbox/d3d12/texture_layout.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 
 namespace ame::xbox::d3d12
@@ -175,6 +180,366 @@ namespace ame::xbox::d3d12
                      static_cast<unsigned>(c.op), st_topology, static_cast<const void*>(&p), desc.c_str());
     }
 
+    // AME_PRESENT_DUMP ...,drawlog: one line per draw of the dumped frame with its stages, counts, targets, blend and
+    // depth/stencil state, then a line per root parameter (table address, constants, root VA) and per table entry a
+    // stage reads (descriptor words; for a CBV also its first 16 dwords).
+    void Translation::logDraw(const ExecState& st, const GraphicsPipeline& p,
+                              const std::vector<const GraphicsShader*>& shaders, const Cmd& c)
+    {
+        const uint32_t index = logged_draws++;
+        std::string desc;
+        char part[192];
+        for (const GraphicsShader* sh : shaders)
+        {
+            std::snprintf(part, sizeof(part), " %s %016llx", sh->stage == VK_SHADER_STAGE_FRAGMENT_BIT ? "PS" : "VS",
+                          static_cast<unsigned long long>(shader::programCodeHash(sh->program.code)));
+            desc += part;
+        }
+        for (size_t i = 0; i < colors.size(); ++i)
+        {
+            if (colors[i].image)
+            {
+                std::snprintf(part, sizeof(part), " RT%zu %011llx %ux%u f%d", i,
+                              static_cast<unsigned long long>(colors[i].image->desc.va), colors[i].width,
+                              colors[i].height, colors[i].format);
+                desc += part;
+            }
+        }
+        if (depth.image)
+        {
+            std::snprintf(part, sizeof(part), " DS %011llx %ux%u f%d", static_cast<unsigned long long>(depth.image->desc.va),
+                          depth.width, depth.height, depth.format);
+            desc += part;
+        }
+        const RenderTargetBlendDesc& b = p.blend.render_target[0];
+        const DepthStencilDesc1& ds = p.depth_stencil;
+        AME_LOG_INFO("d3d12_xs",
+                     "draw log: %u op %u args %u/%u/%u topo %u%s | blend0 en%u %u/%u/%u a %u/%u/%u wm%x | depth en%u "
+                     "w%u f%u | stencil en%u rm%02x wm%02x ref %u front %u/%u/%u f%u back %u/%u/%u f%u",
+                     index, static_cast<unsigned>(c.op), mark_args[0], mark_args[1], mark_args[2], st.gfx.topology,
+                     desc.c_str(), b.blend_enable, b.src_blend, b.dest_blend, b.blend_op, b.src_blend_alpha,
+                     b.dest_blend_alpha, b.blend_op_alpha, b.render_target_write_mask, ds.depth_enable,
+                     ds.depth_write_mask, ds.depth_func, ds.stencil_enable, ds.stencil_read_mask, ds.stencil_write_mask,
+                     st.gfx.stencil_ref, ds.front_face.stencil_fail_op, ds.front_face.stencil_depth_fail_op,
+                     ds.front_face.stencil_pass_op, ds.front_face.stencil_func, ds.back_face.stencil_fail_op,
+                     ds.back_face.stencil_depth_fail_op, ds.back_face.stencil_pass_op, ds.back_face.stencil_func);
+
+        const RootState& roots = st.graphics;
+        const RootSignatureObj* rs = roots.root_signature.get();
+        for (size_t i = 0; rs && i < rs->layout.parameters.size() && i < roots.params.size(); ++i)
+        {
+            const auto& prm = rs->layout.parameters[i];
+            const RootParamState& v = roots.params[i];
+            std::string vals;
+            if (prm.type == 1) // 32-bit constants
+            {
+                for (uint32_t k = 0; k < std::min<uint32_t>(prm.num_32bit_values, 16u); ++k)
+                {
+                    std::snprintf(part, sizeof(part), " %08x", v.constants[k]);
+                    vals += part;
+                }
+            }
+            std::array<uint32_t, 48> t{};
+            if (prm.type == 0 && v.table && platform::vmRead(v.table, t.data(), sizeof(t)))
+            {
+                for (size_t e = 0; e < t.size(); e += 8)
+                {
+                    std::snprintf(part, sizeof(part), " [%08x %08x %08x %08x]", t[e], t[e + 1], t[e + 2], t[e + 3]);
+                    vals += part;
+                }
+            }
+            AME_LOG_INFO("d3d12_xs", "draw log: %u   p%zu type %u table %011llx va %011llx%s", index, i, prm.type,
+                         static_cast<unsigned long long>(v.table), static_cast<unsigned long long>(v.va), vals.c_str());
+        }
+        for (const GraphicsShader* sh : shaders)
+        {
+            for (const auto& u : sh->program.used_resources)
+            {
+                if (u.root_type != shader::root_entry::table || u.root_slot >= roots.params.size())
+                {
+                    continue;
+                }
+                const uint64_t at = roots.params[u.root_slot].table + u.table_offset_dwords * 4ull;
+                std::array<uint32_t, 8> w{};
+                const bool ok = roots.params[u.root_slot].table != 0 && platform::vmRead(at, w.data(), sizeof(w));
+                std::string words;
+                for (uint32_t x : w)
+                {
+                    std::snprintf(part, sizeof(part), " %08x", x);
+                    words += part;
+                }
+                std::string cb;
+                // SRV T# of a small image (gradient ramps, dither tables): its first texels in guest memory.
+                const uint32_t tex_w = (w[2] & 0x3FFFu) + 1u;
+                const uint32_t tex_h = ((w[2] >> 14) & 0x3FFFu) + 1u;
+                if (ok && u.resource_type == 0 && (w[3] >> 28) >= 8u && tex_w * tex_h <= 4096u)
+                {
+                    const uint64_t base = (w[0] | (uint64_t(w[1] & 0xFFu) << 32)) << 8;
+                    std::array<uint32_t, 16> data{};
+                    if (base && platform::vmRead(base, data.data(), sizeof(data)))
+                    {
+                        std::snprintf(part, sizeof(part), " tex %ux%u fmt%u mem", tex_w, tex_h, (w[1] >> 20) & 0x1FFu);
+                        cb = part;
+                        for (uint32_t x : data)
+                        {
+                            std::snprintf(part, sizeof(part), " %08x", x);
+                            cb += part;
+                        }
+                    }
+                }
+                if (ok && u.resource_type == 2) // CBV: a V#, base in words 0-1
+                {
+                    const uint64_t base = w[0] | (uint64_t(w[1] & 0xFFFFu) << 32);
+                    std::array<uint32_t, 16> data{};
+                    if (base && platform::vmRead(base, data.data(), sizeof(data)))
+                    {
+                        cb = " cb";
+                        for (uint32_t x : data)
+                        {
+                            std::snprintf(part, sizeof(part), " %08x", x);
+                            cb += part;
+                        }
+                    }
+                }
+                AME_LOG_INFO("d3d12_xs", "draw log: %u   %s s%u+%uB t%u r%u:%s%s%s", index,
+                             sh->stage == VK_SHADER_STAGE_FRAGMENT_BIT ? "PS" : "VS", u.root_slot,
+                             u.table_offset_dwords * 4u, u.resource_type, u.lower_bound, ok ? "" : " (unreadable)",
+                             words.c_str(), cb.c_str());
+            }
+        }
+    }
+
+
+    // While the AME_TRACE_DUMP clock window is open, an ExecuteIndirect draw dumps its screen-sized colour targets
+    // before and after it (`tag`), once the submission has completed.
+    template <typename Shaders>
+    void Translation::dumpWindowTargets(const Shaders& shaders, const Cmd& c, const char* tag)
+    {
+        const auto dir = traceWindowDir();
+        if (!dir)
+        {
+            return;
+        }
+        uint64_t ps = 0;
+        for (const auto& sh : shaders)
+        {
+            if (sh->stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+            {
+                ps = shader::programCodeHash(sh->program.code);
+            }
+        }
+        // AME_TRACE_DRAW_PS=<hash>[,...]: only these pixel shaders' draws, since every readback holds host memory
+        // until its submission completes (dumping all indirect G-buffer draws ran a title past its memory limit).
+        static const std::string only = [] {
+            const char* env = std::getenv("AME_TRACE_DRAW_PS");
+            return std::string(env ? env : "");
+        }();
+        char hex[17];
+        std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(ps));
+        if (!only.empty() && only.find(hex) == std::string::npos)
+        {
+            return;
+        }
+        endRendering();
+        static std::atomic<uint32_t> seq{0};
+        const uint32_t n = seq++;
+        std::array<uint32_t, 5> rec{};
+        platform::vmRead(c.b, rec.data(), sizeof(rec));
+        AME_LOG_INFO("d3d12_xs", "trace: window indirect draw %u %s args %llx PS %016llx record [%u %u %u %u %u]", n, tag,
+                     static_cast<unsigned long long>(c.b), static_cast<unsigned long long>(ps), rec[0], rec[1], rec[2],
+                     rec[3], rec[4]);
+        std::vector<std::pair<const VkGuestImage*, bool>> dumps; // image, is a colour target
+        for (const Attachment& a : colors)
+        {
+            if (a.image && a.width >= 1280u && a.width <= 1920u && a.height <= 1080u)
+            {
+                dumps.emplace_back(a.image, true);
+            }
+        }
+        if (std::strcmp(tag, "pre") == 0)
+        {
+            std::string srvs;
+            for (const VkGuestImage* img : window_srvs)
+            {
+                char part[64];
+                std::snprintf(part, sizeof(part), " %011llx %ux%u f%d%s", static_cast<unsigned long long>(img->desc.va),
+                              img->desc.width, img->desc.height, img->desc.format,
+                              img->rgb9e5_as_b10g11r11 ? " sub9e5" : "");
+                srvs += part;
+                if (img->desc.width <= 1920u && img->desc.height <= 1080u)
+                {
+                    dumps.emplace_back(img, false);
+                }
+            }
+            if (window_pipeline)
+            {
+                const auto& b = window_pipeline->blend.render_target[0];
+                srvs += " | blend0 en " + std::to_string(b.blend_enable) + " src " + std::to_string(b.src_blend) +
+                        " dst " + std::to_string(b.dest_blend) + " op " + std::to_string(b.blend_op) + " mask " +
+                        std::to_string(b.render_target_write_mask);
+            }
+            AME_LOG_INFO("d3d12_xs", "trace: window indirect draw %u images:%s", n, srvs.c_str());
+            for (const std::string& r : recent_root_cmds)
+            {
+                AME_LOG_INFO("d3d12_xs", "trace: window indirect draw %u recent root call: %s", n, r.c_str());
+            }
+        }
+        for (size_t i = 0; i < dumps.size(); ++i)
+        {
+            const VkGuestImage* img = dumps[i].first;
+            const VkImageDesc& d = img->desc;
+            if (d.type != VK_IMAGE_TYPE_2D || d.samples != VK_SAMPLE_COUNT_1_BIT || !frameDumpSupported(d.format))
+            {
+                continue;
+            }
+            std::shared_ptr<ImageReadback> rb = recordReadback(vk, cb, img->image, d.format, d.width, d.height);
+            if (!rb)
+            {
+                continue;
+            }
+            char name[128];
+            std::snprintf(name, sizeof(name), "draw%05u_%s_%016llx_%s%zu_%011llx_%ux%u_f%d_m0.png", n, tag,
+                          static_cast<unsigned long long>(ps), dumps[i].second ? "rt" : "srv", i,
+                          static_cast<unsigned long long>(d.va), d.width, d.height, d.format);
+            completions.push_back([rb, path = *dir / name] {
+                std::error_code ec;
+                std::filesystem::create_directories(path.parent_path(), ec);
+                if (const uint32_t bpp = vkFormatBytes(rb->format); bpp != 0u && rb->mapped)
+                {
+                    std::filesystem::path raw = path;
+                    raw.replace_extension(".bin");
+                    if (FILE* f = std::fopen(raw.string().c_str(), "wb"))
+                    {
+                        std::fwrite(rb->mapped, 1, size_t{rb->width} * rb->height * bpp, f);
+                        std::fclose(f);
+                    }
+                }
+                writeDump(path, finishReadback(*rb), "traced draw target");
+            });
+        }
+    }
+
+    // With AME_TRACE_PROGRAMS set, each distinct ExecuteIndirect draw (argument address, shaders) is logged once
+    // with its argument records, topology and colour targets.
+    void Translation::traceIndirectDraw(const std::vector<const GraphicsShader*>& shaders, const Cmd& c,
+                                        const GraphicsState& g)
+    {
+        static const bool enabled = [] {
+            const char* env = std::getenv("AME_TRACE_PROGRAMS");
+            return env && *env;
+        }();
+        if (!enabled)
+        {
+            return;
+        }
+        std::string desc;
+        uint64_t ps = 0;
+        for (const GraphicsShader* sh : shaders)
+        {
+            const uint64_t h = shader::programCodeHash(sh->program.code);
+            if (sh->stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+            {
+                ps = h;
+            }
+            char part[64];
+            std::snprintf(part, sizeof(part), " %s %016llx",
+                          sh->stage == VK_SHADER_STAGE_FRAGMENT_BIT   ? "PS"
+                          : sh->stage == VK_SHADER_STAGE_GEOMETRY_BIT ? "GS"
+                          : sh->stage == VK_SHADER_STAGE_MESH_BIT_EXT ? "MS"
+                                                                      : "VS",
+                          static_cast<unsigned long long>(h));
+            desc += part;
+        }
+        static std::mutex mutex;
+        static std::set<std::tuple<uint64_t, uint64_t>> seen;
+        {
+            std::lock_guard lock(mutex);
+            if (seen.size() >= 8192 || !seen.emplace(c.b, ps).second)
+            {
+                return;
+            }
+        }
+        for (size_t i = 0; i < colors.size(); ++i)
+        {
+            if (colors[i].image)
+            {
+                char part[64];
+                std::snprintf(part, sizeof(part), " RT%zu %011llx %ux%u f%d", i,
+                              static_cast<unsigned long long>(colors[i].image->desc.va), colors[i].width,
+                              colors[i].height, colors[i].format);
+                desc += part;
+            }
+        }
+        const auto* sig = reinterpret_cast<const CommandSignatureObj*>(c.a);
+        std::array<uint32_t, 5> rec{};
+        platform::vmRead(c.b, rec.data(), sizeof(rec));
+        AME_LOG_INFO("d3d12_xs",
+                     "trace: indirect draw args %llx count %u stride %u type %u topology %u record [%u %u %u %u %u]:%s",
+                     static_cast<unsigned long long>(c.b), c.count, sig->byte_stride,
+                     sig->arguments.empty() ? 0u : sig->arguments.back().type, g.topology, rec[0], rec[1], rec[2],
+                     rec[3], rec[4], desc.c_str());
+    }
+
+    namespace
+    {
+        std::string rootSignatureText(const RootSignatureObj* rs)
+        {
+            if (!rs)
+            {
+                return " (none)";
+            }
+            std::string out;
+            const RootSignatureLayout& l = rs->layout;
+            for (size_t i = 0; i < l.parameters.size(); ++i)
+            {
+                const auto& prm = l.parameters[i];
+                out += " [p" + std::to_string(i) + " t" + std::to_string(prm.type) + " vis" + std::to_string(prm.visibility);
+                for (const auto& r : prm.ranges)
+                {
+                    out += " (rt" + std::to_string(r.type) + " n" + std::to_string(r.num_descriptors) + " r" +
+                           std::to_string(r.base_register) + " sp" + std::to_string(r.space) + " off" +
+                           std::to_string(static_cast<int32_t>(r.offset)) + ")";
+                }
+                out += "]";
+            }
+            return out;
+        }
+    } // namespace
+
+    // AME_TRACE_ROOT_TABLES=1: each distinct (PSO root signature, bound root signature) pair of a draw whose two
+    // differ is logged once with both layouts and the stages' code hashes.
+    void Translation::traceBoundRootSignature(const PipelineStateObj& pso, const RootSignatureObj* bound)
+    {
+        static const bool enabled = [] {
+            const char* v = std::getenv("AME_TRACE_ROOT_TABLES");
+            return v && v[0] == '1';
+        }();
+        if (!enabled || pso.root_signature == bound)
+        {
+            return;
+        }
+        static std::mutex mutex;
+        static std::set<std::pair<const void*, const void*>> seen;
+        {
+            std::lock_guard lock(mutex);
+            if (seen.size() >= 4096 || !seen.emplace(pso.root_signature, bound).second)
+            {
+                return;
+            }
+        }
+        std::string stages;
+        for (const auto& sh : pso.graphics->shaders)
+        {
+            char part[32];
+            std::snprintf(part, sizeof(part), " %016llx",
+                          static_cast<unsigned long long>(shader::programCodeHash(sh->program.code)));
+            stages += part;
+        }
+        AME_LOG_INFO("d3d12_xs", "root tables: draw with PSO root signature %p:%s | bound %p:%s | stages%s",
+                     static_cast<const void*>(pso.root_signature), rootSignatureText(pso.root_signature).c_str(),
+                     static_cast<const void*>(bound), rootSignatureText(bound).c_str(), stages.c_str());
+    }
+
     void Translation::endRendering()
     {
         if (rendering)
@@ -249,7 +614,7 @@ namespace ame::xbox::d3d12
         }
         else
         {
-            a.format = dxgiFormat(v.format).vk;
+            a.format = VkImageCache::viewFormat(*a.image, dxgiFormat(v.format).vk);
             if (vkFormatBytes(a.format) != vkFormatBytes(a.image->desc.format))
             {
                 a.format = a.image->desc.format;
@@ -606,6 +971,7 @@ namespace ame::xbox::d3d12
             return;
         }
         const GraphicsPipeline& p = *pso->graphics;
+        traceBoundRootSignature(*pso, st.graphics.root_signature.get());
         const bool mesh_draw = c.op == Cmd::Kind::dispatch_mesh || (c.op == Cmd::Kind::execute_indirect && p.mesh);
         if (mesh_draw != p.mesh)
         {
@@ -635,6 +1001,11 @@ namespace ame::xbox::d3d12
         }
         std::array<VkDeviceSize, kGraphicsSets> offsets{};
         std::array<uint32_t, kGraphicsUserDataDwords * 2> user{};
+        trace_dispatch = c.op == Cmd::Kind::execute_indirect && traceWindowDir().has_value();
+        if (trace_dispatch)
+        {
+            traced_images.clear();
+        }
         for (const auto& sh : p.shaders)
         {
             table_remaps = sh == p.shaders.front() && !p.geo_table_remap.empty() ? &p.geo_table_remap : nullptr;
@@ -662,6 +1033,16 @@ namespace ame::xbox::d3d12
             }
         }
         beginRendering(st.gfx);
+        if (std::exchange(trace_dispatch, false))
+        {
+            window_srvs = std::exchange(traced_images, {});
+            window_pipeline = &p;
+        }
+        if (c.op == Cmd::Kind::execute_indirect && traceWindowDir())
+        {
+            dumpWindowTargets(pso->graphics->shaders, c, "pre");
+            beginRendering(st.gfx);
+        }
         ++dev.draws;
         ++dev.draws_total;
         setGraphicsState(st, p);
@@ -715,11 +1096,19 @@ namespace ame::xbox::d3d12
         }
         for (const GraphicsShader* sh : bound)
         {
+            const VkShaderEXT handle = sh->handle();
+            if (handle == VK_NULL_HANDLE)
+            {
+                static std::atomic<bool> logged{false};
+                logOnce(logged, "draw skipped: the driver failed to compile a stage 0x%X shader",
+                        static_cast<uint32_t>(sh->stage));
+                return;
+            }
             for (size_t i = 0; i < stages.size(); ++i)
             {
                 if (stages[i] == sh->stage)
                 {
-                    shaders[i] = sh->shader;
+                    shaders[i] = handle;
                 }
             }
         }
@@ -752,10 +1141,19 @@ namespace ame::xbox::d3d12
             break;
         default: drawIndirect(st, c); break;
         }
+        if (c.op == Cmd::Kind::execute_indirect)
+        {
+            traceIndirectDraw(bound, c, st.gfx);
+            dumpWindowTargets(bound, c, "post");
+        }
         if (trace_draws)
         {
             st_topology = st.gfx.topology;
             traceDraw(p, bound, c, st.gfx);
+        }
+        if (log_draws)
+        {
+            logDraw(st, p, bound, c);
         }
     }
 
@@ -1058,6 +1456,14 @@ namespace ame::xbox::d3d12
         else
         {
             std::memcpy(value.uint32, p.values, sizeof(value.uint32));
+        }
+        if (rgb9e5Trace() && (img->rgb9e5_as_b10g11r11 || img->desc.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32))
+        {
+            // vkCmdClearColorImage reads the value as floats for both encodings, so a substitute clears alike.
+            AME_LOG_INFO("d3d12_xs", "rgb9e5: clear UAV 0x%llX (format %d%s) %s %08X %08X %08X %08X",
+                         static_cast<unsigned long long>(img->desc.va), static_cast<int>(img->desc.format),
+                         img->rgb9e5_as_b10g11r11 ? " substitute" : "", p.is_float ? "float" : "uint", p.values[0],
+                         p.values[1], p.values[2], p.values[3]);
         }
         recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         if (c.count == 0)

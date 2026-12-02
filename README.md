@@ -12,7 +12,7 @@ The GPU translation is validated by running each program on an actual RDNA2 GPU 
 
 ## Status
 
-Loads in-game with major visual glitches. Very experimental.
+Loads in-game with major visual glitches (in particular when running on dGPU) and can progress through prologue at low frame rate. Very experimental.
 
 All shaders translate successfully. See [notes/shader-coverage.md](notes/shader-coverage.md) for the shader and hardware coverage census.
 
@@ -22,7 +22,7 @@ Audio and input is fully implemented.
 
 Minimum requirements:
 
-- 16 GB of RAM, more if you use a discrete GPU
+- 16 GB of RAM, more if you use a discrete GPU. You may need a headroom (even another 16GB) for shader compilation, this is actively being worked on.
 - a CPU with the x86-64-v3 instruction set (AVX2), the ISA level of the console's Zen 2 CPU. A weaker host prints a warning at startup and the game then mostly crashes
 - a GPU with RDNA2 capabilities. NVIDIA works too, with each 64-lane wave emulated as two lanes per shader invocation
 - as the original game relies on the unified memory model, a strong integrated GPU is currently recommended over discrete GPU.

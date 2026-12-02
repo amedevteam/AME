@@ -9,6 +9,7 @@
 #include "common/byte_writer.hpp"
 #include "nt/vfs.hpp"
 #include "platform/host_file.hpp"
+#include "platform/host_write_tracker.hpp"
 
 #include <zlib.h>
 
@@ -832,11 +833,27 @@ namespace ame::xbox
             {
                 std::memcpy(dst.data(), data.data(), data.size());
             }
-            if (to_physical &&
-                !xmemCopyPhysical(reinterpret_cast<const uint64_t*>(r.destination), r.destination_page_offset,
-                                    staged.data(), staged.size(), true))
+            if (to_physical)
             {
-                return kHrDsAccessViolation;
+                if (!xmemCopyPhysical(reinterpret_cast<const uint64_t*>(r.destination), r.destination_page_offset,
+                                      staged.data(), staged.size(), true))
+                {
+                    return kHrDsAccessViolation;
+                }
+            }
+            else
+            {
+                // Virtual destinations hold data the title fixes up with the CPU afterwards (RAGE's virtual
+                // resource chunks), so they stay write-protected: only physical-page loads (texture chunks) are
+                // the loader's alone (xmemCopyPhysical).
+                std::vector<platform::WriteRange> written{{r.destination, r.destination_size}};
+                std::vector<XmemRange> aliases;
+                xmemPageAliases(r.destination, r.destination_size, aliases);
+                for (const XmemRange& a : aliases)
+                {
+                    written.push_back({a.va, a.size});
+                }
+                platform::WriteTracker::instance().markWritten(written);
             }
             return kHrOk;
         }
