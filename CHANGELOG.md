@@ -2,6 +2,56 @@
 
 This contains LLM generated summaries of changes made in recent revisions. Might be inaccurate.
 
+## 12/01/2026-A
+
+### Shaders: TIR and per-thread execution
+
+- Add TIR, a typed per-thread IR behind `AME_SHADER_IR` for VS/PS and `AME_SHADER_IR_CS` for compute. It builds SSA from the lifted program (registers, EXEC, VCC and SCC only exist during construction), keeps semantic value types, and runs simplify, branch facts/folding, value numbering and DCE before the SPIR-V backend structurizes the folded CFG. The emitter's module infrastructure moved into `SpirvModule` with byte-identical output.
+- TIR lowers guest-address vector loads/stores, typed and runtime-format buffers, atomics/coherent accesses, 64-bit compares and shifts, SGPR spills and code-table loads, with mask/bitcast folding through selects and merges. The first coverage pass cut the PS corpus from 343.0M to 307.1M words; mask/bitcast folding alone later cut TIR PS modules 148.9M to 102.6M, and the RTShadowTrace32 family fell from 8.99M to 5.77M.
+- Vertex and pixel shaders now use the per-thread form: all 12,101 PS and 2,236 VS qualify, `s_wqm` enables helper fragments, and quad-neighbour reads (`ds_swizzle`, DPP quad permutations) are rebuilt from the fragment's own value plus `OpDPdxFine`/`OpDPdyFine` instead of subgroup shuffles. Only mesh shaders still use subgroup operations.
+- Compute runs per thread only where lanes provably cannot interact; wave operations otherwise use the wave-emulated form. Wave32 programs with interacting lanes can use an opt-in invocation mode (`AME_SHADER_SIMT=1`, with ballots, reductions, readlane, DPP and swizzles as subgroup operations); `=full` adds shuffles and wave-synchronous LDS. It stays opt-in because of a lit-pass colour miscompile.
+- Add `AME_SHADER_IR_QUAD` per-quad control flow for pixel shaders as an opt-in experiment, and a loop budget (`AME_SHADER_LOOP_BUDGET`, default 1M turns) so a non-terminating shader leaves its loop instead of hanging the GPU.
+
+### Shader correctness and compile time
+
+- Bounds-check LDS accesses like the hardware: out-of-range reads return 0 and writes are dropped into spare dwords, preventing the `CS_SortRayTiles` histogram from faulting the device.
+- Keep wave-synchronous LDS code (a read after a write with no `s_barrier`) in dual-banked half waves, add a subgroup barrier after its LDS writes, and keep scalar-destination VALU out of lane-varying analysis; prefix scans no longer count as reductions.
+- Shape guest address arithmetic for NIR (`OpBitFieldUExtract` for dword indices, `a - (a & 3)` for alignment), unguard non-array texel-buffer loads, and outline runtime-format typed loads. OneOver2RPP compiles in 29.7 s instead of 77.8 s and `CS_ScreenProbes_ActivateProbes` shrinks from 1.31M to 513K words.
+- Fix the TIR code-table base being read after `sdata` writes, forward SGPR spills through pure spill VGPR lanes, and add fallbacks for float atomic min/max and gather4 LOD (`AME_SHADER_GATHER_LOD=0`, `AME_SHADER_FLOAT_ATOMICS=0` reproduce the old NVIDIA form).
+
+### D3D12 runtime
+
+- Substitute RGB9E5 images with B10G11R11 only when the title writes them as storage or targets, and convert at the boundaries (uploads, copies, readbacks, blit fallback) with `rgb9e5_convert.comp`. Other RGB9E5 uses stay native; `AME_FORCE_RGB9E5_SUBSTITUTE=1` forces the substitute.
+- Key graphics shader objects by program and cache only the driver compile by final SPIR-V, fixing variants that shared a root layout and read the wrong descriptors. Decide robust-buffer-access support before naming the cache directory and keep `robustBufferAccess` on (`AME_VK_ROBUST_BUFFERS=0` disables) so out-of-buffer guest reads cannot fault the GPU.
+- Compile shader objects on a runtime pool, wait at first use, size the pool by admission and a 3/4 memory limit, and admit compiles of 4K+ words; the NVIDIA estimate is 2.5 KiB per SPIR-V word. When the title binds a pipeline, its still-queued shaders move to the front; urgent compiles jump the gate, and the title is held at present during a PSO backlog while idle presents keep the overlay visible.
+- Raise the NVIDIA word cap to 600K, serialise the `XboxBvhBuilder` kernels with a compute barrier (`AME_BVH_SERIALIZE=0` off), and add `AME_SERIALIZE_DISPATCHES=1` for title dispatches recorded without barriers.
+- Reap retired imports from the front, stopping at the first batch the GPU still uses, and add `AME_RETIRE_OVERWRITTEN=0`, `AME_SKIP_PROGRAMS`, `AME_WHITE_PROGRAMS` and `AME_DEBUG_NO_RETIRE` diagnostics.
+
+### Memory, imports and write tracking
+
+- Import XMem backing once per slab instead of per guest range: long-lived slab imports (`AME_VK_SLAB_MIB`, default 64) become windows for contiguous ranges, sparse views where the driver allows (RADV `vkQueueBindSparse` per remap batch), or page lists keyed by physical page sequence; NVIDIA uses windows/page lists. Freed pinned pages are zeroed instead of hole-punched.
+- Scale `WriteTracker` to tens of thousands of watches with a per-size-class spatial hash and interval-set trees, release the lock during `harvest()`/`rearmBatch()`, and re-arm all watches of a batch in one coalesced scan.
+- Mark only the exact bytes the loader wrote, recover a harvest span that lost tracking by halving it with read-only scans down to 64 KiB, and stop null pages from aliasing every other null mapping.
+- Harvest guest writes once per started submission rather than on every bindless sync, drop producer-page ownership per remapped range, and retire overwritten images at the frame boundary only if still stale. Log why images re-uploaded and the tracker's size every 10 s.
+
+### Xbox runtime and presentation
+
+- Serve XPersistentLocalStorage from `<save-dir>/PersistentLocalStorage/<title id>` mounted as `S:\` with the `MicrosoftGame.config` `SizeMB`, answering `GetPathSize`, `GetPath`, `GetSpaceInfo` and the space prompt; log XGameSave operations.
+- Implement `GetFrameStatisticsX` with QPC times of the last 17 presented frames (present queue, origin and display interval), which the title uses for its frame-timing table.
+- Add launcher `AME_PEEK=[+]<va>[:bytes],...` to sample guest globals once a second until they change.
+
+### Debugging and profiling
+
+- `AME_GPU_PROFILE` times each translated command with GPU timestamps, reports GPU time per program and queue, idle gaps and CPU waits, and splits translation into image-cache lock waits, bindless heap sync and uploads.
+- Add `AME_TRACE_PROGRAMS`, `AME_TRACE_DUMP` (per-dispatch images/buffers), `AME_TRACE_DRAW_PS`, `AME_TRACE_ROOT_TABLES` and `AME_SHADER_EXPLAIN_BLOCKERS`; extend present dumps with `snap`/F9, `AME_SNAP_PEEK`, per-draw drawlog state/root tables/constant buffers, and text-only drawlogs.
+- Map Aftermath shader hashes to guest programs and keep their SPIR-V with `AME_AFTERMATH_SAVE`; the fault report names the descriptor or address-table entry behind a bad access.
+- Improve `ame-dev` diffing: `diff-shaders` dual-bank/partial limits/no-contraction and `diff-graphics` shards, draws, vertex output stages and noise-floor candidates; dev tools translate with the runtime's target features.
+
+### Tests
+
+- Add RGB9E5 substitute, D3D12 frame statistics, BVH check, float atomics and gather4 LOD tests, plus page-mapping remap coverage and the `pe_exec` autosave/XGameSave sequence.
+- Extend write-tracker tests and add 40,000-watch and Vulkan import benchmarks; grow the shader tests with TIR and per-thread lowering, wave64 LDS lockstep, and RDNA2 oracle cases.
+
 ## 11/29/2026-E
 
 ### Platform / memory imports
