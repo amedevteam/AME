@@ -1,6 +1,7 @@
 // d3d12_xs GetFrameStatisticsX: the entries fillFrameStatistics writes for a presented frame, as GTA 6 reads them
 // (stride 56, plane index at +8, present-queue / flip time at +24), and the S_FALSE / E_INVALIDARG cases.
 
+#include "check.hpp"
 #include "xbox/d3d12/d3d12x_internal.hpp"
 
 #include <cstdio>
@@ -8,18 +9,6 @@
 
 namespace
 {
-    int g_failures = 0;
-
-#define CHECK(expr)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(expr))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, __LINE__, #expr);                       \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
-
     namespace d3d = ame::xbox::d3d12;
 
     d3d::FrameTimes frame()

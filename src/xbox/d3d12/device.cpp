@@ -1,5 +1,6 @@
 // d3d12_xs device and the objects it creates; guest memory is the source of truth (UMA).
 
+#include "common/config.hpp"
 #include "common/hash.hpp"
 #include "shader/build_id.hpp"
 #include "shader/compiler.hpp"
@@ -33,6 +34,7 @@ namespace ame::xbox::d3d12
         shader::NativeProgram program{};
         shader::CompiledCompute compiled{};
         uint64_t spirv_hash{0};
+        Md5Digest program_key{}; // the compute_program_translations key
         std::vector<uint8_t> bytecode{}; // kept for AME_SHADER_DUMP only
     };
 
@@ -72,8 +74,13 @@ namespace ame::xbox::d3d12
             }
             nt::MemorySpace* mem = environment().memory;
             nt::MemoryBasicInformation mbi{};
+            // Host-pointer imports of read-only runs fail (the code of modules the loader maps, e.g. ntdll's at
+            // 0x180001000), and coverage passes would retry them forever.
             auto usable = [](const nt::MemoryBasicInformation& m) {
-                return m.state == nt::kMemCommit && m.type != nt::kMemImage && (m.protect & 0xFF) != nt::kPageNoAccess &&
+                const uint32_t p = m.protect & 0xFF;
+                const bool writable = p == nt::kPageReadWrite || p == nt::kPageWriteCopy ||
+                                      p == nt::kPageExecuteReadWrite || p == nt::kPageExecuteWriteCopy;
+                return m.state == nt::kMemCommit && m.type != nt::kMemImage && writable &&
                        (m.protect & nt::kPageGuard) == 0;
             };
             if (!mem || mem->query(va, mbi) != nt::kStatusSuccess || !usable(mbi))
@@ -106,20 +113,13 @@ namespace ame::xbox::d3d12
 
     bool traceCalls() noexcept
     {
-        static const bool on = [] {
-            const char* v = std::getenv("AME_D3D12_TRACE");
-            return v && v[0] == '1';
-        }();
-        return on;
+        return ame::config().debug.d3d12_trace == D3d12TraceMode::all;
     }
 
     bool traceCallsArmed() noexcept
     {
-        static const bool snap = [] {
-            const char* v = std::getenv("AME_D3D12_TRACE");
-            return v && std::string_view(v) == "snap";
-        }();
-        return snap && passDumps().armed.load(std::memory_order_relaxed);
+        return ame::config().debug.d3d12_trace == D3d12TraceMode::snap &&
+               passDumps().armed.load(std::memory_order_relaxed);
     }
 
     uint32_t objectAddRef(uint32_t& count) noexcept
@@ -251,6 +251,13 @@ namespace ame::xbox::d3d12
         const uint32_t oob = (d[3] >> 28) & 3u;
         out.bytes = (out.stride == 0 || oob == 3) ? d[2] : static_cast<uint64_t>(d[2]) * out.stride;
         return out;
+    }
+
+    uint32_t boundNumRecords(const uint32_t* d, uint64_t bytes) noexcept
+    {
+        const uint32_t stride = (d[1] >> 16) & 0x3FFFu;
+        const bool raw = stride == 0u || ((d[3] >> 28) & 3u) == 3u;
+        return static_cast<uint32_t>(std::min<uint64_t>(d[2], raw ? bytes : bytes / stride));
     }
 
     void encodeBufferDescriptor(uint32_t* d, uint64_t va, uint32_t num_records, uint32_t stride, uint32_t format,
@@ -398,18 +405,36 @@ namespace ame::xbox::d3d12
     uint64_t* Device::allocateFenceSlot()
     {
         constexpr uint32_t kSlotsPerPage = kAllocGranularity / sizeof(uint64_t);
-        std::lock_guard lock(mutex);
-        if (fence_pages.empty() || fence_slots_used == kSlotsPerPage)
         {
-            auto* page = static_cast<uint64_t*>(guestAlloc(kAllocGranularity, true));
-            if (!page)
+            std::lock_guard lock(mutex);
+            if (!fence_pages.empty() && fence_slots_used < kSlotsPerPage)
             {
-                return nullptr;
+                return fence_pages.back() + fence_slots_used++;
             }
-            fence_pages.push_back(page);
-            fence_slots_used = 0;
         }
-        return fence_pages.back() + fence_slots_used++;
+        // guestAlloc runs the title's XMem hooks, so the new page is allocated outside dev.mutex.
+        auto* page = static_cast<uint64_t*>(guestAlloc(kAllocGranularity, true));
+        if (!page)
+        {
+            return nullptr;
+        }
+        uint64_t* slot = nullptr;
+        {
+            std::lock_guard lock(mutex);
+            if (!fence_pages.empty() && fence_slots_used < kSlotsPerPage)
+            {
+                // Another thread added a page meanwhile: use its slots and give ours back.
+                slot = fence_pages.back() + fence_slots_used++;
+            }
+            else
+            {
+                fence_pages.push_back(page);
+                fence_slots_used = 1;
+                return page;
+            }
+        }
+        guestFree(page, kAllocGranularity, true);
+        return slot;
     }
 
     std::unique_ptr<Device::SpillChunk> Device::acquireSpillChunk(uint64_t min_bytes)
@@ -551,11 +576,48 @@ namespace ame::xbox::d3d12
         return false;
     }
 
+    uint64_t Device::mappedPrefix(uint64_t va, uint64_t size)
+    {
+        if (isGpuAddressMapped(va, size))
+        {
+            return size;
+        }
+        // Mapped spans are page-granular: search the page-aligned end of the mapped prefix.
+        constexpr uint64_t kPage = 4096u;
+        const uint64_t first_end = std::min(size, kPage - (va & (kPage - 1u)));
+        if (!isGpuAddressMapped(va, first_end))
+        {
+            return 0u;
+        }
+        uint64_t lo = 0u; // pages past the first known mapped
+        uint64_t hi = (size - first_end) / kPage; // pages past the first possibly mapped
+        while (lo < hi)
+        {
+            const uint64_t mid = lo + (hi - lo + 1u) / 2u;
+            if (isGpuAddressMapped(va, first_end + mid * kPage))
+            {
+                lo = mid;
+            }
+            else
+            {
+                hi = mid - 1u;
+            }
+        }
+        return first_end + lo * kPage;
+    }
+
     uint64_t Device::bufferTailAt(uint64_t va)
+    {
+        uint64_t base = 0;
+        uint64_t size = 0;
+        return bufferRangeAt(va, base, size) ? base + size - va : 0u;
+    }
+
+    bool Device::bufferRangeAt(uint64_t va, uint64_t& base, uint64_t& size)
     {
         if (!va)
         {
-            return 0u;
+            return false;
         }
         std::lock_guard lock(mutex);
         if (auto it = buffers.upper_bound(va); it != buffers.begin())
@@ -563,16 +625,17 @@ namespace ame::xbox::d3d12
             --it;
             if (va < it->first + it->second.size)
             {
-                return it->first + it->second.size - va;
+                base = it->first;
+                size = it->second.size;
+                return true;
             }
         }
-        return 0u;
+        return false;
     }
 
     uint64_t Device::memoryGeneration() noexcept
     {
-        std::lock_guard lock(mutex);
-        return memory_generation;
+        return memory_generation.load(std::memory_order_acquire);
     }
 
     uint64_t Device::bufferSubrangesOverlapping(uint64_t va, uint64_t size,
@@ -932,12 +995,15 @@ namespace ame::xbox::d3d12
 
     QueryHeapObj::~QueryHeapObj()
     {
-        if (dev && dev->vk && pool != VK_NULL_HANDLE)
+        if (dev && dev->vk && (pool != VK_NULL_HANDLE || results != VK_NULL_HANDLE))
         {
             // W5: defer destruction until in-flight queues pass current marks instead of blocking in Release.
             VkBackend* backend = dev->vk.get();
-            VkQueryPool qp = pool;
-            backend->retireAfterQueues([backend, qp] { vkDestroyQueryPool(backend->device(), qp, nullptr); });
+            backend->retireAfterQueues([backend, qp = pool, buffer = results, memory = results_memory] {
+                vkDestroyQueryPool(backend->device(), qp, nullptr);
+                vkDestroyBuffer(backend->device(), buffer, nullptr);
+                backend->freeMemory(memory);
+            });
         }
     }
 
@@ -2367,45 +2433,77 @@ namespace ame::xbox::d3d12
         {
         }
 
-        uint32_t indirectArgumentSize(const IndirectArgumentDesc& a) noexcept
+        // The checks CCommandSignature::Initialize reports as errors (which fail the call with E_INVALIDARG).
+        bool validCommandSignature(const CommandSignatureDesc& desc, const RootSignatureObj* root)
         {
-            switch (a.type)
+            if (desc.num_argument_descs == 0 || desc.num_argument_descs > 15u || !desc.argument_descs ||
+                (desc.byte_stride & 3u) != 0u || desc.byte_stride > 256u)
             {
-            case kIndirectArgumentDraw: return sizeof(DrawArguments);
-            case kIndirectArgumentDrawIndexed: return sizeof(DrawIndexedArguments);
-            case kIndirectArgumentDispatch:
-            case kIndirectArgumentDispatchMesh:
-            case kIndirectArgumentXboxDispatchX:
-            case kIndirectArgumentXboxDispatchSingle: return sizeof(DispatchArguments);
-            case kIndirectArgumentVertexBufferView: return sizeof(VertexBufferView);
-            case kIndirectArgumentIndexBufferView: return sizeof(IndexBufferView);
-            case kIndirectArgumentConstant: return a.words[2] * 4u;
-            case kIndirectArgumentConstantBufferView:
-            case kIndirectArgumentShaderResourceView:
-            case kIndirectArgumentUnorderedAccessView:
-            case kIndirectArgumentXboxPipelineState: return 8u;
-            case kIndirectArgumentXboxDescriptorTable:
-            case kIndirectArgumentXboxPrimitiveTopology: return 4u;
-            case kIndirectArgumentXboxPadding: return a.words[0];
-            case kIndirectArgumentDispatchRays: return 104u;
-            default: return 0u;
+                return false;
             }
+            uint64_t min_stride = 0;
+            for (uint32_t i = 0; i < desc.num_argument_descs; ++i)
+            {
+                const IndirectArgumentDesc& a = desc.argument_descs[i];
+                switch (a.type)
+                {
+                case kIndirectArgumentDraw:
+                case kIndirectArgumentDrawIndexed:
+                case kIndirectArgumentDispatch:
+                case kIndirectArgumentIndexBufferView:
+                case kIndirectArgumentDispatchRays:
+                case kIndirectArgumentDispatchMesh:
+                case kIndirectArgumentXboxPrimitiveTopology:
+                case kIndirectArgumentXboxPipelineState:
+                case kIndirectArgumentXboxDispatchX:
+                case kIndirectArgumentXboxDpbbBreakBatch:
+                case kIndirectArgumentXboxDispatchMeshX:
+                case kIndirectArgumentXboxFlushPipelineX:
+                case kIndirectArgumentXboxComputeShaderLaunchParametersX: break;
+                case kIndirectArgumentVertexBufferView:
+                    if (a.words[0] >= 32u)
+                    {
+                        return false;
+                    }
+                    break;
+                case kIndirectArgumentConstant:
+                case kIndirectArgumentConstantBufferView:
+                case kIndirectArgumentShaderResourceView:
+                case kIndirectArgumentUnorderedAccessView:
+                case kIndirectArgumentXboxDescriptorTable:
+                    if (!root || a.words[0] >= root->layout.parameters.size())
+                    {
+                        return false;
+                    }
+                    if (a.type == kIndirectArgumentConstant &&
+                        (a.words[2] == 0u || a.words[2] >= 16u || a.words[1] >= 16u))
+                    {
+                        return false;
+                    }
+                    break;
+                case kIndirectArgumentXboxPadding:
+                    if (a.words[0] == 0u || (a.words[0] & 3u) != 0u || a.words[0] > 64u)
+                    {
+                        return false;
+                    }
+                    break;
+                case kIndirectArgumentXboxDispatchSingle:
+                    if (desc.num_argument_descs != 1u || (a.words[0] & 0xFFFF7103u) != 0u)
+                    {
+                        return false;
+                    }
+                    break;
+                default: return false;
+                }
+                min_stride += indirectArgumentSize(a);
+            }
+            return desc.byte_stride >= min_stride;
         }
 
         Hresult AME_WINABI dev_create_command_signature(Device* self, const CommandSignatureDesc* desc,
-                                                        void* /*root_sig*/, const Guid* riid, void** out)
+                                                        void* root_sig, const Guid* riid, void** out)
         {
-            // xgs12_pc_xs.dll C4: 1..15 argument descs, byte_stride >= sum of argument sizes.
-            if (!desc || desc->num_argument_descs == 0 || desc->num_argument_descs > 15u || !desc->argument_descs)
-            {
-                return kHrInvalidArg;
-            }
-            uint64_t min_stride = 0;
-            for (uint32_t i = 0; i < desc->num_argument_descs; ++i)
-            {
-                min_stride += indirectArgumentSize(desc->argument_descs[i]);
-            }
-            if (desc->byte_stride < min_stride)
+            if (!desc || !validCommandSignature(*desc, guestCast<RootSignatureObj>(root_sig)))
             {
                 return kHrInvalidArg;
             }
@@ -2423,6 +2521,51 @@ namespace ame::xbox::d3d12
             return returnObject(s, riid, out);
         }
 
+        // QueryHeapObj::results: host-visible so the slots start at 0 without a GPU fill (8 or 88 bytes a query).
+        bool createQueryResults(VkBackend& vk, QueryHeapObj& q)
+        {
+            VkBufferCreateInfo bci{};
+            bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bci.size = uint64_t{std::max(1u, q.desc.count)} * queryResultBytes(q.desc.type);
+            bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            if (vkCreateBuffer(vk.device(), &bci, nullptr, &q.results) != VK_SUCCESS)
+            {
+                q.results = VK_NULL_HANDLE;
+                return false;
+            }
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(vk.device(), q.results, &req);
+            VkMemoryAllocateFlagsInfo flags{};
+            flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+            flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+            VkMemoryAllocRequest alloc_req{};
+            alloc_req.requirements = req;
+            alloc_req.required_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            alloc_req.priority = memory_priority::kCritical;
+            alloc_req.next = &flags;
+            q.results_memory = vk.allocateMemory(alloc_req).memory;
+            void* mapped = nullptr;
+            if (q.results_memory == VK_NULL_HANDLE ||
+                vkBindBufferMemory(vk.device(), q.results, q.results_memory, 0) != VK_SUCCESS ||
+                vkMapMemory(vk.device(), q.results_memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+            {
+                vkDestroyBuffer(vk.device(), q.results, nullptr);
+                vk.freeMemory(q.results_memory);
+                q.results = VK_NULL_HANDLE;
+                q.results_memory = VK_NULL_HANDLE;
+                return false;
+            }
+            std::memset(mapped, 0, bci.size);
+            vkUnmapMemory(vk.device(), q.results_memory);
+            VkBufferDeviceAddressInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+            ai.buffer = q.results;
+            q.results_address = vkGetBufferDeviceAddress(vk.device(), &ai);
+            return true;
+        }
+
         Hresult AME_WINABI dev_create_query_heap(Device* self, const QueryHeapDesc* desc, const Guid* riid, void** out)
         {
             if (!desc)
@@ -2432,22 +2575,25 @@ namespace ame::xbox::d3d12
             auto* q = new QueryHeapObj();
             initObject(*q, self, reinterpret_cast<uint64_t>(queryHeapTable()));
             q->desc = *desc;
-            q->written.assign(desc->count, 0u);
             VkQueryPoolCreateInfo qi{};
             qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
             qi.queryCount = std::max(1u, desc->count);
             switch (desc->type)
             {
             case kQueryHeapTypeOcclusion:
-            case kQueryHeapTypeXboxOcclusionNoSync: qi.queryType = VK_QUERY_TYPE_OCCLUSION; break;
+            case kQueryHeapTypeXboxOcclusionNoSync:
             case kQueryHeapTypePipelineStatistics:
-                qi.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
-                // D3D12_QUERY_DATA_PIPELINE_STATISTICS lists its 11 counters in Vulkan's flag-bit order.
-                qi.pipelineStatistics = (1u << 11) - 1u;
-                break;
+                if (!createQueryResults(*self->vk, *q))
+                {
+                    AME_LOG_WARN("d3d12_xs", "CreateQueryHeap: no memory for %u query results", desc->count);
+                }
+                return returnObject(q, riid, out);
             case kQueryHeapTypeTimestamp:
             case kQueryHeapTypeCopyQueueTimestamp:
-            case kQueryHeapTypeXboxTimestampNoSync: qi.queryType = VK_QUERY_TYPE_TIMESTAMP; break;
+            case kQueryHeapTypeXboxTimestampNoSync:
+                qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                q->written.assign(desc->count, 0u);
+                break;
             default:
                 AME_LOG_WARN("d3d12_xs", "CreateQueryHeap: query heap type %u is not supported", desc->type);
                 return returnObject(q, riid, out);
@@ -2469,6 +2615,70 @@ namespace ame::xbox::d3d12
             const bool series_x = environment().console == ConsoleModel::series_x;
             out->gpu_frequency = series_x ? 1'825'000'000ull : 1'565'000'000ull;
             out->hardware_version = series_x ? kHardwareVersionScarlettAnaconda : kHardwareVersionScarlettLockhart;
+        }
+
+        // The translation of compute program `cs` (shared by every PSO with the same program and features), with
+        // the image bindings in `classes` declared with integer types (shader::applyImageClasses).
+        std::shared_ptr<const TranslatedCompute> translateComputeProgram(Device& dev, const shader::NativeProgram& cs,
+                                                                         std::span<const uint8_t> bytecode_span,
+                                                                         const shader::ImageClasses& classes)
+        {
+            const shader::TargetFeatures features = dev.vk->shaderFeatures();
+            Md5 h = TranslationCache::keyBase("compute", features);
+            TranslationCache::hashProgram(h, cs);
+            if (!classes.empty())
+            {
+                h.updateValue(classes);
+            }
+            const Md5Digest prog_key = h.finish();
+
+            return dev.compute_program_translations.getOrCreate(
+                prog_key, [&]() -> std::shared_ptr<const TranslatedCompute> {
+                    noteUniqueTranslation();
+                    std::string compile_err;
+                    const size_t code_bytes = cs.code.size() * sizeof(uint32_t);
+                    auto compiled = dev.translation_store.getOrTranslate<shader::CompiledCompute>(
+                        prog_key,
+                        [&] {
+                            auto fresh = shader::compileXboxCompute(cs, &compile_err, features, classes);
+                            const shader::RtCoverage& rt = fresh ? fresh->spirv.rt : shader::RtCoverage{};
+                            // Unlifted walks over native structures miss everywhere (docs/native_raytracing.md,
+                            // "Mixing"). Cached translations do not keep the coverage, so only fresh ones log.
+                            if (features.rt_native && rt.traversals != 0u && rt.lifted == 0u)
+                            {
+                                AME_LOG_WARN("d3d12_xs",
+                                             "CS %016llx: %u ray traversals not lifted (%s); its rays miss native "
+                                             "acceleration structures",
+                                             static_cast<unsigned long long>(shader::programCodeHash(cs.code)),
+                                             rt.traversals, rt.lift_decline.c_str());
+                            }
+                            return fresh;
+                        },
+                        code_bytes);
+                    if (!compiled)
+                    {
+                        AME_LOG_WARN("d3d12_xs",
+                                     "CreateComputePipelineState: shader translation failed (CS %016llx): %s",
+                                     static_cast<unsigned long long>(shader::programCodeHash(cs.code)),
+                                     compile_err.c_str());
+                        shaderDumpRecord(cs, bytecode_span, {},
+                                           compile_err.empty() ? "translation failed" : compile_err);
+                        return nullptr;
+                    }
+
+                    auto out = std::make_shared<TranslatedCompute>();
+                    out->program = cs;
+                    out->program_key = prog_key;
+                    out->compiled = std::move(*compiled);
+                    out->spirv_hash = fnv1a(out->compiled.spirv.words.data(),
+                                            out->compiled.spirv.words.size() * sizeof(uint32_t));
+                    if (shaderDumpEnabled())
+                    {
+                        out->bytecode.assign(bytecode_span.begin(), bytecode_span.end());
+                        shaderDumpRecord(out->program, bytecode_span, out->compiled.spirv.words, {});
+                    }
+                    return out;
+                });
         }
 
         std::shared_ptr<const TranslatedCompute> translateCompute(Device& dev, const uint8_t* bytecode, size_t size)
@@ -2497,43 +2707,138 @@ namespace ame::xbox::d3d12
                     return nullptr;
                 }
 
-                const shader::TargetFeatures features = dev.vk->shaderFeatures();
-                Md5 h = TranslationCache::keyBase("compute", features);
-                TranslationCache::hashProgram(h, *cs);
-                const Md5Digest prog_key = h.finish();
-
-                return dev.compute_program_translations.getOrCreate(
-                    prog_key, [&]() -> std::shared_ptr<const TranslatedCompute> {
-                        noteUniqueTranslation();
-                        std::string compile_err;
-                        const size_t code_bytes = cs->code.size() * sizeof(uint32_t);
-                        auto compiled = dev.translation_store.getOrTranslate<shader::CompiledCompute>(
-                            prog_key, [&] { return shader::compileXboxCompute(*cs, &compile_err, features); },
-                            code_bytes);
-                        if (!compiled)
-                        {
-                            AME_LOG_WARN("d3d12_xs",
-                                         "CreateComputePipelineState: shader translation failed (CS %016llx): %s",
-                                         static_cast<unsigned long long>(shader::programCodeHash(cs->code)),
-                                         compile_err.c_str());
-                            shaderDumpRecord(*cs, bytecode_span, {},
-                                               compile_err.empty() ? "translation failed" : compile_err);
-                            return nullptr;
-                        }
-
-                        auto out = std::make_shared<TranslatedCompute>();
-                        out->program = *cs;
-                        out->compiled = std::move(*compiled);
-                        out->spirv_hash = fnv1a(out->compiled.spirv.words.data(),
-                                                out->compiled.spirv.words.size() * sizeof(uint32_t));
-                        if (shaderDumpEnabled())
-                        {
-                            out->bytecode.assign(bytecode_span.begin(), bytecode_span.end());
-                            shaderDumpRecord(out->program, bytecode_span, out->compiled.spirv.words, {});
-                        }
-                        return out;
-                    });
+                return translateComputeProgram(dev, *cs, bytecode_span, {});
             });
+        }
+
+        // The shader object of translation `tc` for compute PSO `pso`'s layout, shared by the PSOs (and variants)
+        // with the same SPIR-V and bindings; its driver compile runs on the backend's pool.
+        std::shared_ptr<ComputeShaderObject> computeShaderObject(Device& dev, const PipelineStateObj& pso,
+                                                                 std::shared_ptr<const TranslatedCompute> tc)
+        {
+            VkBackend& vk = *dev.vk;
+            const shader::CompiledSpirv* spirv = &tc->compiled.spirv;
+            const bool any_bindless = pso.has_bindless_resources || pso.has_bindless_samplers;
+            const uint32_t pipeline_set_count = any_bindless ? kComputeSets : 1u;
+            const std::array<VkDescriptorSetLayout, kComputeSets> pipeline_sets = {
+                pso.set_layout, pso.has_bindless_resources ? dev.bindless_res_set_layout : dev.empty_set_layout,
+                pso.has_bindless_samplers ? dev.bindless_smp_set_layout : dev.empty_set_layout};
+            const uint8_t bindless_flags =
+                (pso.has_bindless_resources ? 1u : 0u) | (pso.has_bindless_samplers ? 2u : 0u);
+            VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, kComputePushDwords * 4};
+
+            // Translated code maps wave lane i to subgroup invocation i.
+            VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg{};
+            sg.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+            sg.requiredSubgroupSize = pso.wave_size;
+            VkShaderCreateInfoEXT si{};
+            si.sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT;
+            si.pNext = &sg;
+            // Full subgroups need the X dimension to be a multiple of the wave; smaller groups run one partial
+            // wave, as on the hardware.
+            if (spirv->local_size[0] % pso.wave_size == 0)
+            {
+                si.flags = VK_SHADER_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
+            }
+            si.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            si.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
+            si.codeSize = spirv->words.size() * sizeof(uint32_t);
+            si.pCode = spirv->words.data();
+            si.pName = "main";
+            si.setLayoutCount = pipeline_set_count;
+            si.pSetLayouts = pipeline_sets.data();
+            si.pushConstantRangeCount = 1;
+            si.pPushConstantRanges = &pc;
+
+            // Identically defined set layouts are interchangeable, so the binding definitions stand in for the layout.
+            uint64_t shader_key = tc->spirv_hash;
+            shader_key = fnv1a(&si.flags, sizeof(si.flags), shader_key);
+            shader_key = fnv1a(&pso.wave_size, sizeof(pso.wave_size), shader_key);
+            shader_key = fnv1a(&bindless_flags, sizeof(bindless_flags), shader_key);
+            for (const auto& b : pso.plan.bindings)
+            {
+                if (!b.is_array)
+                {
+                    const uint32_t def[3] = {b.binding, static_cast<uint32_t>(vkDescriptorType(b.kind)), 1u};
+                    shader_key = fnv1a(def, sizeof(def), shader_key);
+                }
+            }
+
+            {
+                std::unique_lock lock(dev.shader_mutex);
+                for (;;)
+                {
+                    if (auto it = dev.compute_shaders.find(shader_key); it != dev.compute_shaders.end())
+                    {
+                        if (auto shared = it->second.lock())
+                        {
+                            return shared;
+                        }
+                    }
+                    if (dev.compute_shaders_in_flight.insert(shader_key).second)
+                    {
+                        break;
+                    }
+                    dev.compute_shaders_cv.wait(lock);
+                }
+            }
+
+            struct ComputeInFlightGuard
+            {
+                Device& dev;
+                uint64_t key;
+                bool done{false};
+                ~ComputeInFlightGuard()
+                {
+                    if (!done)
+                    {
+                        std::lock_guard lock(dev.shader_mutex);
+                        dev.compute_shaders_in_flight.erase(key);
+                        dev.compute_shaders_cv.notify_all();
+                    }
+                }
+            } in_flight_guard{dev, shader_key};
+
+            noteUniqueShaderObject();
+            auto object = std::make_shared<ComputeShaderObject>();
+            object->vk = &vk;
+            // The driver compile runs on the backend's pool; the first dispatch that binds the shader waits for it.
+            psoCompileBegin();
+            object->async = vk.compileAsync(
+                // The translation is shared and cached; holding it costs nothing, a copy of its SPIR-V per queued
+                // compile added up to gigabytes.
+                [&vk, si, tc, sets = pipeline_sets, pc, required = sg, blocks = spirv->dispatch_blocks,
+                 code_hash = pso.code_hash]() mutable {
+                    const auto& code = tc->compiled.spirv.words;
+                    const auto& program = tc->program;
+                    const auto& bytecode = tc->bytecode;
+                    si.pNext = &required;
+                    si.pCode = code.data();
+                    si.pSetLayouts = sets.data();
+                    si.pPushConstantRanges = &pc;
+                    aftermathNoteShader(code, code_hash, si.stage);
+                    VkShaderEXT shader = VK_NULL_HANDLE;
+                    const auto started = std::chrono::steady_clock::now();
+                    const VkResult r = vk.createShader(si, blocks, &shader);
+                    logSlowCompile(code_hash, code.size(), started);
+                    if (r != VK_SUCCESS)
+                    {
+                        AME_LOG_WARN("d3d12_xs", "CreateComputePipelineState: vkCreateShadersEXT failed (%d) (CS %016llx)",
+                                     r, static_cast<unsigned long long>(code_hash));
+                        shaderDumpRecord(program, bytecode, code, "vkCreateShadersEXT failed (" + std::to_string(r) + ")");
+                        shader = VK_NULL_HANDLE;
+                    }
+                    psoCompileEnd(r != VK_SUCCESS);
+                    return shader;
+                });
+            {
+                std::lock_guard lock(dev.shader_mutex);
+                dev.compute_shaders[shader_key] = object;
+                dev.compute_shaders_in_flight.erase(shader_key);
+                in_flight_guard.done = true;
+            }
+            dev.compute_shaders_cv.notify_all();
+            return object;
         }
 
         // Builds the Vulkan side of a compute PSO. A program that does not translate yet still yields a PSO
@@ -2670,118 +2975,134 @@ namespace ame::xbox::d3d12
                 pso.binding_offsets.push_back(off);
             }
 
-            // Translated code maps wave lane i to subgroup invocation i.
-            VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg{};
-            sg.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
-            sg.requiredSubgroupSize = pso.wave_size;
-            VkShaderCreateInfoEXT si{};
-            si.sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT;
-            si.pNext = &sg;
-            // Full subgroups need the X dimension to be a multiple of the wave; smaller groups run one partial
-            // wave, as on the hardware.
-            if (spirv->local_size[0] % pso.wave_size == 0)
+            pso.translation = tc;
+            pso.class_bindings = shader::imageClassBindings(pso.plan);
+            pso.compute_shader = computeShaderObject(dev, pso, tc);
+            if (pso.class_bindings != 0u)
             {
-                si.flags = VK_SHADER_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
-            }
-            si.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-            si.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
-            si.codeSize = spirv->words.size() * sizeof(uint32_t);
-            si.pCode = spirv->words.data();
-            si.pName = "main";
-            si.setLayoutCount = pipeline_set_count;
-            si.pSetLayouts = pipeline_sets.data();
-            si.pushConstantRangeCount = 1;
-            si.pPushConstantRanges = &pc;
-
-            // Identically defined set layouts are interchangeable, so the binding definitions stand in for the layout.
-            uint64_t shader_key = tc->spirv_hash;
-            shader_key = fnv1a(&si.flags, sizeof(si.flags), shader_key);
-            shader_key = fnv1a(&pso.wave_size, sizeof(pso.wave_size), shader_key);
-            shader_key = fnv1a(&bindless_flags, sizeof(bindless_flags), shader_key);
-            for (const auto& lb : bindings)
-            {
-                const uint32_t def[3] = {lb.binding, static_cast<uint32_t>(lb.descriptorType), lb.descriptorCount};
-                shader_key = fnv1a(def, sizeof(def), shader_key);
-            }
-
-            {
-                std::unique_lock lock(dev.shader_mutex);
-                for (;;)
+                for (const shader::ImageClasses& classes : knownImageVariants(dev, tc->program_key))
                 {
-                    if (auto it = dev.compute_shaders.find(shader_key); it != dev.compute_shaders.end())
-                    {
-                        if (auto shared = it->second.lock())
-                        {
-                            pso.compute_shader = std::move(shared);
-                            return;
-                        }
-                    }
-                    if (dev.compute_shaders_in_flight.insert(shader_key).second)
-                    {
-                        break;
-                    }
-                    dev.compute_shaders_cv.wait(lock);
+                    computeShaderVariant(dev, pso, classes, false);
                 }
             }
-
-            struct ComputeInFlightGuard
-            {
-                Device& dev;
-                uint64_t key;
-                bool done{false};
-                ~ComputeInFlightGuard()
-                {
-                    if (!done)
-                    {
-                        std::lock_guard lock(dev.shader_mutex);
-                        dev.compute_shaders_in_flight.erase(key);
-                        dev.compute_shaders_cv.notify_all();
-                    }
-                }
-            } in_flight_guard{dev, shader_key};
-
-            noteUniqueShaderObject();
-            auto object = std::make_shared<ComputeShaderObject>();
-            object->vk = &vk;
-            // The driver compile runs on the backend's pool; the first dispatch that binds the shader waits for it.
-            psoCompileBegin();
-            object->async = vk.compileAsync(
-                // The translation is shared and cached; holding it costs nothing, a copy of its SPIR-V per queued
-                // compile added up to gigabytes.
-                [&vk, si, tc, sets = pipeline_sets, pc, required = sg, blocks = spirv->dispatch_blocks,
-                 code_hash = pso.code_hash]() mutable {
-                    const auto& code = tc->compiled.spirv.words;
-                    const auto& program = tc->program;
-                    const auto& bytecode = tc->bytecode;
-                    si.pNext = &required;
-                    si.pCode = code.data();
-                    si.pSetLayouts = sets.data();
-                    si.pPushConstantRanges = &pc;
-                    aftermathNoteShader(code, code_hash, si.stage);
-                    VkShaderEXT shader = VK_NULL_HANDLE;
-                    const auto started = std::chrono::steady_clock::now();
-                    const VkResult r = vk.createShader(si, blocks, &shader);
-                    logSlowCompile(code_hash, code.size(), started);
-                    if (r != VK_SUCCESS)
-                    {
-                        AME_LOG_WARN("d3d12_xs", "CreateComputePipelineState: vkCreateShadersEXT failed (%d) (CS %016llx)",
-                                     r, static_cast<unsigned long long>(code_hash));
-                        shaderDumpRecord(program, bytecode, code, "vkCreateShadersEXT failed (" + std::to_string(r) + ")");
-                        shader = VK_NULL_HANDLE;
-                    }
-                    psoCompileEnd(r != VK_SUCCESS);
-                    return shader;
-                });
-            {
-                std::lock_guard lock(dev.shader_mutex);
-                dev.compute_shaders[shader_key] = object;
-                dev.compute_shaders_in_flight.erase(shader_key);
-                in_flight_guard.done = true;
-            }
-            dev.compute_shaders_cv.notify_all();
-            pso.compute_shader = std::move(object);
         }
 
+        Md5Digest imageVariantIndexKey(const Md5Digest& program_key)
+        {
+            Md5 h;
+            h.update("image variants").update(program_key.data(), program_key.size());
+            return h.finish();
+        }
+
+        // The entry of `program_key` in dev.image_variants, loaded from the translation store on first use.
+        std::vector<shader::ImageClasses>& imageVariantEntry(Device& dev, const Md5Digest& program_key,
+                                                             std::unique_lock<std::mutex>& lock)
+        {
+            if (auto it = dev.image_variants.find(program_key); it != dev.image_variants.end())
+            {
+                return it->second;
+            }
+            std::vector<shader::ImageClasses> loaded;
+            lock.unlock();
+            if (dev.translation_store.enabled())
+            {
+                if (const auto payload = dev.translation_store.load(imageVariantIndexKey(program_key));
+                    payload && payload->size() % sizeof(shader::ImageClasses) == 0u)
+                {
+                    loaded.resize(payload->size() / sizeof(shader::ImageClasses));
+                    std::memcpy(loaded.data(), payload->data(), payload->size());
+                }
+            }
+            lock.lock();
+            return dev.image_variants.try_emplace(program_key, std::move(loaded)).first->second;
+        }
+
+    } // namespace
+
+    std::vector<shader::ImageClasses> knownImageVariants(Device& dev, const Md5Digest& program_key)
+    {
+        std::unique_lock lock(dev.image_variant_mutex);
+        return imageVariantEntry(dev, program_key, lock);
+    }
+
+    void noteImageVariant(Device& dev, const Md5Digest& program_key, const shader::ImageClasses& classes)
+    {
+        std::unique_lock lock(dev.image_variant_mutex);
+        std::vector<shader::ImageClasses>& known = imageVariantEntry(dev, program_key, lock);
+        if (std::find(known.begin(), known.end(), classes) != known.end())
+        {
+            return;
+        }
+        known.push_back(classes);
+        if (dev.translation_store.enabled())
+        {
+            const auto* bytes = reinterpret_cast<const uint8_t*>(known.data());
+            dev.translation_store.store(imageVariantIndexKey(program_key),
+                                        std::span(bytes, known.size() * sizeof(shader::ImageClasses)));
+        }
+    }
+
+    std::shared_ptr<ShaderVariant> computeShaderVariant(Device& dev, PipelineStateObj& pso,
+                                                        const shader::ImageClasses& classes, bool urgent)
+    {
+        std::shared_ptr<ShaderVariant> v;
+        {
+            std::lock_guard lock(pso.variant_mutex);
+            std::shared_ptr<ShaderVariant>& slot = pso.variants[classes];
+            if (slot)
+            {
+                return slot;
+            }
+            slot = v = std::make_shared<ShaderVariant>();
+            // The job keeps the PSO (and so `v`, in its variants) alive.
+            objectAddRef(pso.refCount());
+            variantCompileBegin();
+            v->build = dev.vk->compileAsync([&dev, p = &pso, raw = v.get(), base = pso.translation, classes,
+                                             urgent]() -> VkShaderEXT {
+                std::shared_ptr<ComputeShaderObject> made;
+                if (base)
+                {
+                    if (auto tc = translateComputeProgram(dev, base->program, base->bytecode, classes))
+                    {
+                        made = computeShaderObject(dev, *p, std::move(tc));
+                    }
+                }
+                const VkShaderEXT shader = !made ? VK_NULL_HANDLE : made->async ? made->async->wait(urgent) : made->shader;
+                if (shader == VK_NULL_HANDLE)
+                {
+                    AME_LOG_WARN("d3d12_xs", "CS %016llx: variant for image classes (u32 %llx, i32 %llx, f32 %llx) "
+                                             "failed; its dispatches are skipped",
+                                 static_cast<unsigned long long>(p->code_hash),
+                                 static_cast<unsigned long long>(classes.u32),
+                                 static_cast<unsigned long long>(classes.i32),
+                                 static_cast<unsigned long long>(classes.f32));
+                }
+                raw->compute = std::move(made);
+                variantCompileEnd(shader == VK_NULL_HANDLE);
+                objRelease(p);
+                return shader;
+            });
+        }
+        const CompileCounts pending = variantCompileCounts();
+        AME_LOG_INFO("d3d12_xs", "CS %016llx: variant for image classes (u32 %llx, i32 %llx, f32 %llx) %s; %llu "
+                                 "variant compiles pending",
+                     static_cast<unsigned long long>(pso.code_hash), static_cast<unsigned long long>(classes.u32),
+                     static_cast<unsigned long long>(classes.i32), static_cast<unsigned long long>(classes.f32),
+                     urgent ? "needed by a dispatch" : "started at PSO creation (needed in an earlier run)",
+                     static_cast<unsigned long long>(pending.requested - pending.finished));
+        if (urgent)
+        {
+            dev.vk->prioritizeCompile(v->build);
+            if (pso.translation)
+            {
+                noteImageVariant(dev, pso.translation->program_key, classes);
+            }
+        }
+        return v;
+    }
+
+    namespace
+    {
         Hresult AME_WINABI devCreateComputePipelineState(Device* self, const ComputePipelineStateDesc* desc,
                                                              const Guid* riid, void** out)
         {
@@ -2929,14 +3250,8 @@ namespace ame::xbox::d3d12
                     vkDestroySurfaceKHR(instance, surface, nullptr);
                 };
             }
-            if (const char* dev = std::getenv("AME_VK_DEVICE"))
-            {
-                cfg.preferred_device = dev;
-            }
-            if (const char* v = std::getenv("AME_VK_VALIDATION"))
-            {
-                cfg.validation = v[0] == '1';
-            }
+            cfg.preferred_device = ame::config().vk.device;
+            cfg.validation = ame::config().vk.validation;
             // The title's one window (user32 HLE) is the host window; without one, d3d12_xs runs headless.
             if (platform::HostWindow* win = capture_tool ? nullptr : environment().window)
             {
@@ -3077,7 +3392,33 @@ namespace ame::xbox::d3d12
             }
             return VkImageCache::RangeMapping::unmapped;
         });
+        dev->vk->setGuestDescriber([](uint64_t va) {
+            std::string what = xmemDescribe(va);
+            if (g_device)
+            {
+                what += g_device->raw_cells.contains(va) ? ", cell noted" : ", cell not noted";
+            }
+            return what;
+        });
+        dev->vk->setRetireHook([dev](uint64_t va, uint64_t size) { dev->raw_cells.changed(va, size); });
+        xmemSetGpuAllocHook([](uint64_t va, uint64_t size) {
+            if (g_device)
+            {
+                g_device->raw_cells.note(va, size);
+            }
+        });
+        for (const XmemRange& r : xmemGpuAllocations())
+        {
+            dev->raw_cells.note(r.va, r.size);
+        }
         xmemSetMappingChangeHook([](const XmemRange* ranges, size_t count) {
+            if (g_device)
+            {
+                for (size_t i = 0; i < count; ++i)
+                {
+                    g_device->raw_cells.changed(ranges[i].va, ranges[i].size);
+                }
+            }
             if (g_device && g_device->bindless)
             {
                 for (size_t i = 0; i < count; ++i)

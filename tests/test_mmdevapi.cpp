@@ -1,6 +1,8 @@
 // MMDevice API / SpatialAudioClient COM lifecycle, ITU-R BS.775 stereo downmix, volume/EOS, clipping/NaN
 // sanitization, overrun protection, and clock thread restart tests.
 
+#include "check.hpp"
+#include "nt/guest_clock.hpp"
 #include "nt/nt_structs.hpp"
 #include "platform/host_audio.hpp"
 #include "xbox/hle_com.hpp"
@@ -8,6 +10,7 @@
 #include "xbox/hle_registry.hpp"
 #include "xbox/wave_format.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -23,18 +26,6 @@
 namespace
 {
     using namespace ame::xbox;
-
-    int g_failures = 0;
-
-#define CHECK(cond)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(cond))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);                                     \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
 
     constexpr Guid kIidUnknown{0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
     constexpr Guid kClsidMmDeviceEnumerator{0xbcde0395, 0xe52f, 0x467c, {0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}};
@@ -370,6 +361,24 @@ namespace
         }
         CHECK(g_event_ticks.load() >= 3);
         CHECK(g_last_event_handle.load() == 0xCAFE);
+
+        // While guest time is paused the title gets no passes and the host output gets silence instead.
+        {
+            (void)host_audio.takeCaptured();
+            const ame::nt::GuestTimePause pause{};
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const uint32_t ticks_paused = g_event_ticks.load();
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            CHECK(g_event_ticks.load() == ticks_paused);
+            const auto silent = host_audio.takeCaptured();
+            CHECK(silent.size() >= 3 * 480 * 2);
+            CHECK(std::all_of(silent.begin(), silent.end(), [](float s) { return s == 0.0f; }));
+        }
+        {
+            const uint32_t ticks_resumed = g_event_ticks.load();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            CHECK(g_event_ticks.load() >= ticks_resumed + 2);
+        }
 
         // Stop pauses event ticks.
         using VoidHrFn = Hresult(AME_WINABI*)(void*);

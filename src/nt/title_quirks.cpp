@@ -1,4 +1,5 @@
 #include "nt/title_quirks.hpp"
+#include "common/config.hpp"
 #include "common/log.hpp"
 #include "common/pe_image.hpp"
 #include "nt/runtime.hpp"
@@ -96,21 +97,7 @@ namespace ame::nt
 
         Mode modeFromEnv() noexcept
         {
-            const char* v = std::getenv("AME_WATCHDOG");
-            if (!v || std::strcmp(v, "hold") == 0)
-            {
-                return Mode::hold;
-            }
-            if (std::strcmp(v, "off") == 0)
-            {
-                return Mode::off;
-            }
-            if (std::strcmp(v, "normal") != 0)
-            {
-                AME_LOG_WARN("nt", "AME_WATCHDOG=%s is not hold, off or normal; using hold", v);
-                return Mode::hold;
-            }
-            return Mode::normal;
+            return ame::config().xbox.watchdog;
         }
 
         const char* modeName(Mode m) noexcept
@@ -230,7 +217,8 @@ namespace ame::nt
                 {
                     break;
                 }
-                std::this_thread::sleep_until(std::min(limit, now + kPollInterval));
+                // A host sleep: while guest time is paused the loop keeps polling for termination.
+                std::this_thread::sleep_for(std::min<Clock::duration>(limit - now, kPollInterval));
             }
             return true;
         }

@@ -6,6 +6,7 @@
 // imports add. Prints the numbers; fails only when a Vulkan call fails. Skips (77) without a device, host-pointer
 // import or a sparse binding queue.
 
+#include "common/config.hpp"
 #include "platform/host_vm.hpp"
 #include "xbox/d3d12/vk_backend.hpp"
 
@@ -54,10 +55,7 @@ int main()
 {
     using namespace ame;
     xbox::d3d12::VkConfig config{};
-    if (const char* device = std::getenv("AME_VK_DEVICE"))
-    {
-        config.preferred_device = device;
-    }
+    config.preferred_device = ame::config().vk.device;
     std::string err;
     auto vk = xbox::d3d12::VkBackend::create(config, &err);
     if (!vk)

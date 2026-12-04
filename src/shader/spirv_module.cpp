@@ -1,9 +1,12 @@
 #include "shader/spirv_module.hpp"
 
+#include "common/config.hpp"
+
 #include <spirv/unified1/GLSL.std.450.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace ame::shader
 {
@@ -219,6 +222,18 @@ namespace ame::shader
         return ty;
     }
 
+    // DescriptorSet and Binding of the variable of plan binding `binding`: set 0 at the binding, or the bindless
+    // array of its kind.
+    void SpirvModule::decorateDescriptor(uint32_t var, uint32_t binding, ResourceKind kind, bool is_array)
+    {
+        const uint32_t desc_set =
+            is_array ? (kind == ResourceKind::sampler ? bindless_layout::kSamplerSet : bindless_layout::kResourceSet)
+                     : 0u;
+        const uint32_t desc_binding = is_array ? bindless_layout::bindingForKind(kind) : binding;
+        pushInst(annotations_, spv::OpDecorate, {var, spv::DecorationDescriptorSet, desc_set});
+        pushInst(annotations_, spv::OpDecorate, {var, spv::DecorationBinding, desc_binding});
+    }
+
     // Declares the per-binding descriptor type (OpTypeImage / OpTypeSampler / SSBO block, optionally as a
     // bindless runtime array) and its module-scope variable.
     void SpirvModule::emitDescriptorVariables()
@@ -230,6 +245,7 @@ namespace ame::shader
             di.kind = b.kind;
             di.is_array = b.is_array;
             di.stype = b.stype;
+            di.atomic64 = b.atomic64;
             di.shape = shapeOf(b.dim);
             uint32_t storage = spv::StorageClassUniformConstant;
             const bool coherent = coherent_bindings_.contains(b.binding);
@@ -272,7 +288,15 @@ namespace ame::shader
             {
                 const bool storage_img = (b.kind == ResourceKind::storage_image);
                 uint32_t fmt = spv::ImageFormatUnknown;
-                if (storage_img && b.atomic_image)
+                uint32_t sampled_ty = scalarTypeOf(b.stype);
+                if (storage_img && b.atomic64)
+                {
+                    requireCap(spv::CapabilityInt64ImageEXT);
+                    extensions_.insert("SPV_EXT_shader_image_int64");
+                    fmt = spv::ImageFormatR64ui;
+                    sampled_ty = u64Type();
+                }
+                else if (storage_img && b.atomic_image)
                 {
                     fmt = (b.stype == SampledType::i32) ? spv::ImageFormatR32i : spv::ImageFormatR32ui;
                 }
@@ -293,8 +317,8 @@ namespace ame::shader
                         requireCap(spv::CapabilityImageMSArray);
                     }
                 }
-                di.elem_type = typeImage(scalarTypeOf(b.stype), di.shape.spv_dim, di.shape.arrayed,
-                                          di.shape.ms, storage_img ? 2u : 1u, fmt);
+                di.elem_type = typeImage(sampled_ty, di.shape.spv_dim, di.shape.arrayed, di.shape.ms,
+                                          storage_img ? 2u : 1u, fmt);
                 break;
             }
             }
@@ -310,13 +334,7 @@ namespace ame::shader
             di.elem_ptr_type = typePtr(storage, di.elem_type);
             const uint32_t var_ptr_type = b.is_array ? typePtr(storage, var_type) : di.elem_ptr_type;
             pushInst(types_consts_, spv::OpVariable, {var_ptr_type, var_id, storage});
-            const uint32_t desc_set =
-                b.is_array ? (b.kind == ResourceKind::sampler ? bindless_layout::kSamplerSet
-                                                              : bindless_layout::kResourceSet)
-                           : 0u;
-            const uint32_t desc_binding = b.is_array ? bindless_layout::bindingForKind(b.kind) : b.binding;
-            pushInst(annotations_, spv::OpDecorate, {var_id, spv::DecorationDescriptorSet, desc_set});
-            pushInst(annotations_, spv::OpDecorate, {var_id, spv::DecorationBinding, desc_binding});
+            decorateDescriptor(var_id, b.binding, b.kind, b.is_array);
             emitName(var_id, b.debug_name.empty() ? ("res_b" + std::to_string(b.binding)) : b.debug_name);
             di.var = var_id;
             descriptors_.emplace(b.binding, di);
@@ -487,6 +505,44 @@ namespace ame::shader
         return ptr;
     }
 
+    uint32_t SpirvModule::bufferView(uint32_t binding, uint32_t elem_ty, uint32_t elem_bytes)
+    {
+        const auto key = std::make_pair(binding, elem_ty);
+        if (const auto it = buffer_views_.find(key); it != buffer_views_.end())
+        {
+            return it->second;
+        }
+        const auto d = descriptors_.find(binding);
+        if (d == descriptors_.end() || d->second.storage != spv::StorageClassStorageBuffer)
+        {
+            return 0u;
+        }
+        const uint32_t arr = allocId();
+        const uint32_t st = allocId();
+        const uint32_t var = allocId();
+        pushInst(types_consts_, spv::OpTypeRuntimeArray, {arr, elem_ty});
+        pushInst(types_consts_, spv::OpTypeStruct, {st, arr});
+        uint32_t var_ty = st;
+        if (d->second.is_array)
+        {
+            var_ty = allocId();
+            pushInst(types_consts_, spv::OpTypeRuntimeArray, {var_ty, st});
+        }
+        pushInst(types_consts_, spv::OpVariable, {typePtr(spv::StorageClassStorageBuffer, var_ty), var,
+                                                   spv::StorageClassStorageBuffer});
+        pushInst(annotations_, spv::OpDecorate, {arr, spv::DecorationArrayStride, elem_bytes});
+        pushInst(annotations_, spv::OpMemberDecorate, {st, 0u, spv::DecorationOffset, 0u});
+        if (coherent_bindings_.contains(binding))
+        {
+            pushInst(annotations_, spv::OpMemberDecorate, {st, 0u, spv::DecorationCoherent});
+        }
+        pushInst(annotations_, spv::OpDecorate, {st, spv::DecorationBlock});
+        decorateDescriptor(var, binding, d->second.kind, d->second.is_array);
+        addEntryInterface(var);
+        buffer_views_.emplace(key, var);
+        return var;
+    }
+
     uint32_t SpirvModule::u64Type()
     {
         if (ty_u64_ == 0u)
@@ -559,85 +615,432 @@ namespace ame::shader
     // [va, va + bytes): a binary search over the address table (address_table_layout), emitted once as its
     // own function. Callers add offsets within `bytes` to the result, and the entry after this one need not
     // follow it on the device (an access running past the end of a buffer reads mapped memory on the
-    // console, here it would fault).
+    // console, here it would fault): a span that misses as a whole goes dword by dword
+    // (emitTranslateGuestDword).
     uint32_t SpirvModule::emitTranslateGuestAddress(uint32_t va, uint32_t bytes)
     {
         if (translate_fn_ == 0u)
         {
             uses_bda_ = true;
             requireCap(spv::CapabilityPhysicalStorageBufferAddresses);
-            const uint32_t u64 = u64Type();
-            const uint32_t fn_ty = allocId();
-            pushInst(types_consts_, spv::OpTypeFunction, {fn_ty, u64, u64, u64});
-            const uint32_t table = descriptors_.at(plan_.addressTable()->binding).var;
-            translate_fn_ = allocId();
-            emitName(translate_fn_, "translate_guest_address");
-
-            std::vector<uint32_t> main_body;
-            std::swap(main_body, body_);
-            const uint32_t addr = allocId();
-            pushInst(body_, spv::OpFunction, {u64, translate_fn_, spv::FunctionControlMaskNone, fn_ty});
-            translate_control_word_ = body_.size() - 2u;
-            const uint32_t span = allocId();
-            pushInst(body_, spv::OpFunctionParameter, {u64, addr});
-            pushInst(body_, spv::OpFunctionParameter, {u64, span});
-            pushInst(body_, spv::OpLabel, {allocId()});
-            const uint32_t lo_var = allocId();
-            const uint32_t hi_var = allocId();
-            pushInst(body_, spv::OpVariable, {ty_ptr_fn_u32_, lo_var, spv::StorageClassFunction});
-            pushInst(body_, spv::OpVariable, {ty_ptr_fn_u32_, hi_var, spv::StorageClassFunction});
-            using namespace address_table_layout;
-            auto qword = [&](uint32_t entry, uint32_t field) {
-                const uint32_t w = emitBinop(spv::OpIAdd, ty_u32_,
-                                              emitBinop(spv::OpIMul, ty_u32_, entry, constU32(kEntryWords)),
-                                              constU32(kHeaderWords + 2u * field));
-                return makeU64(addressTableWord(table, w),
-                                addressTableWord(table, emitBinop(spv::OpIAdd, ty_u32_, w, constU32(1u))));
-            };
-            emitStore(lo_var, constU32(0u));
-            emitStore(hi_var, addressTableWord(table, constU32(0u)));
-            const uint32_t header = allocId();
-            const uint32_t body = allocId();
-            const uint32_t cont = allocId();
-            const uint32_t merge = allocId();
-            pushInst(body_, spv::OpBranch, {header});
-            pushInst(body_, spv::OpLabel, {header});
-            const uint32_t lo = emitLoad(ty_u32_, lo_var);
-            const uint32_t hi = emitLoad(ty_u32_, hi_var);
-            const uint32_t more = emitBinop(spv::OpULessThan, ty_bool_, lo, hi);
-            pushInst(body_, spv::OpLoopMerge, {merge, cont, 0u});
-            pushInst(body_, spv::OpBranchConditional, {more, body, merge});
-            pushInst(body_, spv::OpLabel, {body});
-            // Find the last entry whose base is <= va.
-            const uint32_t mid = emitBinop(spv::OpShiftRightLogical, ty_u32_, emitBinop(spv::OpIAdd, ty_u32_, lo, hi),
-                                            constU32(1u));
-            const uint32_t le = emitBinop(spv::OpULessThanEqual, ty_bool_, qword(mid, 0u), addr);
-            emitStore(lo_var, emitSelect(ty_u32_, le, emitBinop(spv::OpIAdd, ty_u32_, mid, constU32(1u)), lo));
-            emitStore(hi_var, emitSelect(ty_u32_, le, hi, mid));
-            pushInst(body_, spv::OpBranch, {cont});
-            pushInst(body_, spv::OpLabel, {cont});
-            pushInst(body_, spv::OpBranch, {header});
-            pushInst(body_, spv::OpLabel, {merge});
-            const uint32_t found = emitLoad(ty_u32_, lo_var);
-            const uint32_t any = emitBinop(spv::OpINotEqual, ty_bool_, found, constU32(0u));
-            // The runtime sizes the table for at least one entry, so entry 0 is readable when it is empty.
-            const uint32_t idx = emitSelect(ty_u32_, any, emitBinop(spv::OpISub, ty_u32_, found, constU32(1u)),
-                                             constU32(0u));
-            const uint32_t inside =
-                emitBinop(spv::OpLogicalAnd, ty_bool_, any,
-                          emitBinop(spv::OpULessThanEqual, ty_bool_, emitBinop(spv::OpIAdd, u64, addr, span),
-                                    qword(idx, 1u)));
-            const uint32_t result = emitSelect(u64, inside, emitBinop(spv::OpIAdd, u64, addr, qword(idx, 2u)),
-                                                constU64(0u));
-            pushInst(body_, spv::OpReturnValue, {result});
-            pushInst(body_, spv::OpFunctionEnd, {});
-            translate_control_word_ += extra_functions_.size();
-            extra_functions_.insert(extra_functions_.end(), body_.begin(), body_.end());
-            std::swap(main_body, body_);
+            const bool count_misses = ame::config().shader.address_misses;
+            translate_fn_ = emitAddressLookup(plan_.addressTable()->binding, "translate_guest_address", count_misses,
+                                              true, &translate_control_word_);
         }
         ++translate_calls_;
         const uint32_t id = allocId();
         pushInst(body_, spv::OpFunctionCall, {u64Type(), id, translate_fn_, va, constU64(std::max(bytes, 1u))});
+        return id;
+    }
+
+    // The lookup function over a table binding in address_table_layout (translate_guest_address above), with the
+    // miss log when `count_misses`; `control_word` gets the index of its function control word in extra_functions_.
+    // `cached`: the invocation remembers the last two entries that held an address and tries them before the search.
+    // With the title's 8-10K ranges the search is about 13 dependent table loads, and code reads a few structures
+    // over and over (a ray query's any-hit code alternates between the TLAS and BLAS shadow tables per candidate).
+    // A table does not change during a dispatch and its entries are disjoint, so a cached entry that holds the
+    // span is the one the search finds.
+    uint32_t SpirvModule::emitAddressLookup(uint32_t binding, const char* name, bool count_misses, bool cached,
+                                            size_t* control_word)
+    {
+        const uint32_t u64 = u64Type();
+        if (lookup_fn_ty_ == 0u)
+        {
+            lookup_fn_ty_ = allocId();
+            pushInst(types_consts_, spv::OpTypeFunction, {lookup_fn_ty_, u64, u64, u64});
+        }
+        const uint32_t fn_ty = lookup_fn_ty_;
+        const uint32_t table = descriptors_.at(binding).var;
+        const uint32_t fn_id = allocId();
+        emitName(fn_id, name);
+
+        std::vector<uint32_t> main_body;
+        std::swap(main_body, body_);
+        const uint32_t addr = allocId();
+        pushInst(body_, spv::OpFunction, {u64, fn_id, spv::FunctionControlMaskNone, fn_ty});
+        size_t control = body_.size() - 2u;
+        const uint32_t span = allocId();
+        pushInst(body_, spv::OpFunctionParameter, {u64, addr});
+        pushInst(body_, spv::OpFunctionParameter, {u64, span});
+        pushInst(body_, spv::OpLabel, {allocId()});
+        const uint32_t lo_var = allocId();
+        const uint32_t hi_var = allocId();
+        pushInst(body_, spv::OpVariable, {ty_ptr_fn_u32_, lo_var, spv::StorageClassFunction});
+        pushInst(body_, spv::OpVariable, {ty_ptr_fn_u32_, hi_var, spv::StorageClassFunction});
+        const uint32_t probe_var = count_misses ? allocId() : 0u;
+        if (count_misses)
+        {
+            pushInst(body_, spv::OpVariable, {ty_ptr_fn_u32_, probe_var, spv::StorageClassFunction});
+        }
+        // The span's end; an address within it of 2^64 (a null pointer minus a little, sign-extended) wraps, and
+        // then no entry holds it.
+        const uint32_t span_end = emitBinop(spv::OpIAdd, u64, addr, span);
+        const uint32_t no_wrap = emitBinop(spv::OpULessThanEqual, ty_bool_, addr, span_end);
+        using namespace address_table_layout;
+        auto qword = [&](uint32_t entry, uint32_t field) {
+            const uint32_t w = emitBinop(spv::OpIAdd, ty_u32_,
+                                          emitBinop(spv::OpIMul, ty_u32_, entry, constU32(kEntryWords)),
+                                          constU32(kHeaderWords + 2u * field));
+            return makeU64(addressTableWord(table, w),
+                            addressTableWord(table, emitBinop(spv::OpIAdd, ty_u32_, w, constU32(1u))));
+        };
+        uint32_t cache[2] = {0u, 0u};
+        uint32_t cached_idx[2] = {0u, 0u};
+        if (cached)
+        {
+            for (uint32_t k = 0; k < 2u; ++k)
+            {
+                cache[k] = allocId();
+                declarePrivateZeroed(cache[k], ty_u32_, k == 0u ? "address_cache_mru" : "address_cache_lru");
+                addEntryInterface(cache[k]);
+            }
+        }
+        if (cached)
+        {
+            // Entry 0 stands in before anything was cached: it is always readable, and a real entry if it holds
+            // the span.
+            uint32_t hit[2] = {0u, 0u};
+            for (uint32_t k = 0; k < 2u; ++k)
+            {
+                cached_idx[k] = emitLoad(ty_u32_, cache[k]);
+                hit[k] = emitBinop(spv::OpLogicalAnd, ty_bool_,
+                                   emitBinop(spv::OpULessThanEqual, ty_bool_, qword(cached_idx[k], 0u), addr),
+                                   emitBinop(spv::OpULessThanEqual, ty_bool_, span_end, qword(cached_idx[k], 1u)));
+            }
+            // A hit starts the search with lo == hi == the entry + 1: it ends at once with that entry.
+            const uint32_t any_hit = emitBinop(spv::OpLogicalOr, ty_bool_, hit[0], hit[1]);
+            const uint32_t start = emitSelect(
+                ty_u32_, any_hit,
+                emitBinop(spv::OpIAdd, ty_u32_, emitSelect(ty_u32_, hit[0], cached_idx[0], cached_idx[1]), constU32(1u)),
+                constU32(0u));
+            emitStore(lo_var, start);
+            emitStore(hi_var, emitSelect(ty_u32_, any_hit, start, addressTableWord(table, constU32(0u))));
+        }
+        else
+        {
+            emitStore(lo_var, constU32(0u));
+            emitStore(hi_var, addressTableWord(table, constU32(0u)));
+        }
+        const uint32_t header = allocId();
+        const uint32_t body = allocId();
+        const uint32_t cont = allocId();
+        const uint32_t merge = allocId();
+        pushInst(body_, spv::OpBranch, {header});
+        pushInst(body_, spv::OpLabel, {header});
+        const uint32_t lo = emitLoad(ty_u32_, lo_var);
+        const uint32_t hi = emitLoad(ty_u32_, hi_var);
+        const uint32_t more = emitBinop(spv::OpULessThan, ty_bool_, lo, hi);
+        pushInst(body_, spv::OpLoopMerge, {merge, cont, 0u});
+        pushInst(body_, spv::OpBranchConditional, {more, body, merge});
+        pushInst(body_, spv::OpLabel, {body});
+        // Find the last entry whose base is <= va.
+        const uint32_t mid = emitBinop(spv::OpShiftRightLogical, ty_u32_, emitBinop(spv::OpIAdd, ty_u32_, lo, hi),
+                                        constU32(1u));
+        const uint32_t le = emitBinop(spv::OpULessThanEqual, ty_bool_, qword(mid, 0u), addr);
+        emitStore(lo_var, emitSelect(ty_u32_, le, emitBinop(spv::OpIAdd, ty_u32_, mid, constU32(1u)), lo));
+        emitStore(hi_var, emitSelect(ty_u32_, le, hi, mid));
+        pushInst(body_, spv::OpBranch, {cont});
+        pushInst(body_, spv::OpLabel, {cont});
+        pushInst(body_, spv::OpBranch, {header});
+        pushInst(body_, spv::OpLabel, {merge});
+        const uint32_t found = emitLoad(ty_u32_, lo_var);
+        const uint32_t any = emitBinop(spv::OpINotEqual, ty_bool_, found, constU32(0u));
+        // The runtime sizes the table for at least one entry, so entry 0 is readable when it is empty.
+        const uint32_t idx = emitSelect(ty_u32_, any, emitBinop(spv::OpISub, ty_u32_, found, constU32(1u)),
+                                         constU32(0u));
+        const uint32_t inside =
+            emitBinop(spv::OpLogicalAnd, ty_bool_, emitBinop(spv::OpLogicalAnd, ty_bool_, any, no_wrap),
+                      emitBinop(spv::OpULessThanEqual, ty_bool_, span_end, qword(idx, 1u)));
+        const uint32_t result = emitSelect(u64, inside, emitBinop(spv::OpIAdd, u64, addr, qword(idx, 2u)),
+                                            constU64(0u));
+        if (cached)
+        {
+            const uint32_t moved = emitBinop(spv::OpLogicalAnd, ty_bool_, inside,
+                                             emitBinop(spv::OpINotEqual, ty_bool_, idx, cached_idx[0]));
+            emitStore(cache[0], emitSelect(ty_u32_, inside, idx, cached_idx[0]));
+            emitStore(cache[1], emitSelect(ty_u32_, moved, cached_idx[0], cached_idx[1]));
+        }
+        if (count_misses)
+        {
+            // A miss counts itself in the log the table points at, in total and in its program's bucket. Only
+            // its first dword decides: a span across entries goes dword by dword next, and those lookups count
+            // the dwords outside every entry.
+            const uint32_t log = makeU64(addressTableWord(table, constU32(2u)), addressTableWord(table, constU32(3u)));
+            const uint32_t first_inside =
+                emitBinop(spv::OpLogicalAnd, ty_bool_, any,
+                          emitBinop(spv::OpULessThanEqual, ty_bool_, emitBinop(spv::OpIAdd, u64, addr, constU64(4u)),
+                                    qword(idx, 1u)));
+            const uint32_t miss = emitBinop(
+                spv::OpLogicalAnd, ty_bool_, emitUnop(spv::OpLogicalNot, ty_bool_, first_inside),
+                emitBinop(spv::OpLogicalAnd, ty_bool_, emitBinop(spv::OpINotEqual, ty_bool_, addr, constU64(0u)),
+                          emitBinop(spv::OpINotEqual, ty_bool_, log, constU64(0u))));
+            const uint32_t ptr_ty = typePtr(spv::StorageClassPhysicalStorageBuffer, ty_u32_);
+            auto word_at = [&](uint32_t base, uint32_t byte_offset) {
+                return emitUnop(spv::OpConvertUToPtr, ptr_ty,
+                                emitBinop(spv::OpIAdd, u64, base, byte_offset));
+            };
+            auto count = [&](uint32_t ptr) {
+                pushInst(body_, spv::OpAtomicIAdd,
+                         {ty_u32_, allocId(), ptr, constU32(spv::ScopeDevice), constU32(0u), constU32(1u)});
+            };
+            auto store = [&](uint32_t ptr, uint32_t value) {
+                pushInst(body_, spv::OpStore, {ptr, value, spv::MemoryAccessAlignedMask, 4u});
+            };
+            const uint64_t tag = opts_.program_tag;
+            const uint32_t key = missKey(tag);
+            const uint32_t then_lbl = allocId();
+            const uint32_t merge_lbl = allocId();
+            pushInst(body_, spv::OpSelectionMerge, {merge_lbl, 0u});
+            pushInst(body_, spv::OpBranchConditional, {miss, then_lbl, merge_lbl});
+            pushInst(body_, spv::OpLabel, {then_lbl});
+            const uint32_t null_base = emitBinop(spv::OpULessThan, ty_bool_, addr, constU64(0x10000u));
+            count(word_at(log, emitSelect(u64, null_base, constU64(4u), constU64(0u))));
+            emitStore(probe_var, constU32(0u));
+            // Probe for the bucket; probe_var ends at kMissProbes + 1 once one is taken.
+            const uint32_t loop_header = allocId();
+            const uint32_t loop_body = allocId();
+            const uint32_t loop_cont = allocId();
+            const uint32_t loop_merge = allocId();
+            pushInst(body_, spv::OpBranch, {loop_header});
+            pushInst(body_, spv::OpLabel, {loop_header});
+            const uint32_t probe = emitLoad(ty_u32_, probe_var);
+            const uint32_t probing = emitBinop(spv::OpULessThan, ty_bool_, probe, constU32(kMissProbes));
+            pushInst(body_, spv::OpLoopMerge, {loop_merge, loop_cont, 0u});
+            pushInst(body_, spv::OpBranchConditional, {probing, loop_body, loop_merge});
+            pushInst(body_, spv::OpLabel, {loop_body});
+            const uint32_t index =
+                emitBinop(spv::OpBitwiseAnd, ty_u32_, emitBinop(spv::OpIAdd, ty_u32_, constU32(key), probe),
+                          constU32(kMissPrograms - 1u));
+            const uint32_t bucket = emitBinop(
+                spv::OpIAdd, u64, log,
+                emitBinop(spv::OpIAdd, u64, constU64(16u),
+                          emitBinop(spv::OpIMul, u64, emitUnop(spv::OpUConvert, u64, index),
+                                    constU64(sizeof(MissBucket)))));
+            const uint32_t old = allocId();
+            pushInst(body_, spv::OpAtomicCompareExchange,
+                     {ty_u32_, old, word_at(bucket, constU64(offsetof(MissBucket, key))), constU32(spv::ScopeDevice),
+                      constU32(0u), constU32(0u), constU32(key), constU32(0u)});
+            const uint32_t mine =
+                emitBinop(spv::OpLogicalOr, ty_bool_, emitBinop(spv::OpIEqual, ty_bool_, old, constU32(0u)),
+                          emitBinop(spv::OpIEqual, ty_bool_, old, constU32(key)));
+            const uint32_t claim_lbl = allocId();
+            const uint32_t claim_merge = allocId();
+            pushInst(body_, spv::OpSelectionMerge, {claim_merge, 0u});
+            pushInst(body_, spv::OpBranchConditional, {mine, claim_lbl, claim_merge});
+            pushInst(body_, spv::OpLabel, {claim_lbl});
+            count(word_at(bucket, emitSelect(u64, null_base, constU64(offsetof(MissBucket, null_bases)),
+                                             constU64(offsetof(MissBucket, misses)))));
+            store(word_at(bucket, constU64(offsetof(MissBucket, program_lo))), constU32(static_cast<uint32_t>(tag)));
+            store(word_at(bucket, constU64(offsetof(MissBucket, program_hi))),
+                  constU32(static_cast<uint32_t>(tag >> 32)));
+            const uint32_t sample_lbl = allocId();
+            const uint32_t sample_merge = allocId();
+            pushInst(body_, spv::OpSelectionMerge, {sample_merge, 0u});
+            pushInst(body_, spv::OpBranchConditional, {null_base, sample_merge, sample_lbl});
+            pushInst(body_, spv::OpLabel, {sample_lbl});
+            store(word_at(bucket, constU64(offsetof(MissBucket, sample_lo))), emitUnop(spv::OpUConvert, ty_u32_, addr));
+            store(word_at(bucket, constU64(offsetof(MissBucket, sample_hi))),
+                  emitUnop(spv::OpUConvert, ty_u32_, emitBinop(spv::OpShiftRightLogical, u64, addr, constU64(32u))));
+            pushInst(body_, spv::OpBranch, {sample_merge});
+            pushInst(body_, spv::OpLabel, {sample_merge});
+            pushInst(body_, spv::OpBranch, {claim_merge});
+            pushInst(body_, spv::OpLabel, {claim_merge});
+            emitStore(probe_var, emitSelect(ty_u32_, mine, constU32(kMissProbes + 1u),
+                                            emitBinop(spv::OpIAdd, ty_u32_, probe, constU32(1u))));
+            pushInst(body_, spv::OpBranch, {loop_cont});
+            pushInst(body_, spv::OpLabel, {loop_cont});
+            pushInst(body_, spv::OpBranch, {loop_header});
+            pushInst(body_, spv::OpLabel, {loop_merge});
+            const uint32_t lost = emitBinop(spv::OpIEqual, ty_bool_, emitLoad(ty_u32_, probe_var), constU32(kMissProbes));
+            const uint32_t lost_lbl = allocId();
+            const uint32_t lost_merge = allocId();
+            pushInst(body_, spv::OpSelectionMerge, {lost_merge, 0u});
+            pushInst(body_, spv::OpBranchConditional, {lost, lost_lbl, lost_merge});
+            pushInst(body_, spv::OpLabel, {lost_lbl});
+            count(word_at(log, constU64(8u)));
+            pushInst(body_, spv::OpBranch, {lost_merge});
+            pushInst(body_, spv::OpLabel, {lost_merge});
+            pushInst(body_, spv::OpBranch, {merge_lbl});
+            pushInst(body_, spv::OpLabel, {merge_lbl});
+        }
+        pushInst(body_, spv::OpReturnValue, {result});
+        pushInst(body_, spv::OpFunctionEnd, {});
+        control += extra_functions_.size();
+        extra_functions_.insert(extra_functions_.end(), body_.begin(), body_.end());
+        std::swap(main_body, body_);
+        if (control_word != nullptr) *control_word = control;
+        return fn_id;
+    }
+
+    // as_lookup(u64 tlas_va, u64 1) -> u64: the device address of the acceleration structure whose XDXR header the
+    // guest keeps at `tlas_va`, through the plan's is_as_table binding (address_table_layout, the delta mapping the
+    // header address to the acceleration structure); 0 when no entry holds it.
+    uint32_t SpirvModule::emitAccelerationStructureAddress(uint32_t va)
+    {
+        if (as_lookup_fn_ == 0u)
+        {
+            as_lookup_fn_ = emitAddressLookup(plan_.asTable()->binding, "as_lookup", false, false, nullptr);
+        }
+        const uint32_t id = allocId();
+        pushInst(body_, spv::OpFunctionCall, {u64Type(), id, as_lookup_fn_, va, constU64(1u)});
+        return id;
+    }
+
+    // translate_guest_dword(u64 va) -> translate_guest_address(va, 4), as a function of its own that is never
+    // inlined (but in mesh shaders, as translate_guest_address). It serves the slow path of multi-dword accesses
+    // whose span missed the table as a whole: physical pages are entries of their own, so a span across the end of
+    // one entry may continue in the next somewhere else on the device. Such spans are rare, and a call per dword
+    // keeps their slow paths from adding a lookup loop each.
+    uint32_t SpirvModule::emitTranslateGuestDword(uint32_t va)
+    {
+        const uint32_t u64 = u64Type();
+        if (dword_fn_ == 0u)
+        {
+            const uint32_t fn_ty = allocId();
+            pushInst(types_consts_, spv::OpTypeFunction, {fn_ty, u64, u64});
+            dword_fn_ = allocId();
+            emitName(dword_fn_, "translate_guest_dword");
+            std::vector<uint32_t> main_body;
+            std::swap(main_body, body_);
+            pushInst(body_, spv::OpFunction, {u64, dword_fn_, spv::FunctionControlMaskNone, fn_ty});
+            const size_t control_word = body_.size() - 2u;
+            const uint32_t addr = allocId();
+            pushInst(body_, spv::OpFunctionParameter, {u64, addr});
+            pushInst(body_, spv::OpLabel, {allocId()});
+            pushInst(body_, spv::OpReturnValue, {emitTranslateGuestAddress(addr, 4u)});
+            pushInst(body_, spv::OpFunctionEnd, {});
+            dword_control_word_ = control_word + extra_functions_.size();
+            extra_functions_.insert(extra_functions_.end(), body_.begin(), body_.end());
+            std::swap(main_body, body_);
+        }
+        const uint32_t id = allocId();
+        pushInst(body_, spv::OpFunctionCall, {u64, id, dword_fn_, va});
+        return id;
+    }
+
+    // The functions, verified on the Radeon with MODE.IEEE clear, as the title runs (rdna2_oracle
+    // f32_nan_inf_semantics). NaN payloads and signs may differ from the hardware's where noted.
+    // - min / max: the other operand of a NaN, signalling or not, and -0 below +0: NMin / NMax, one instruction
+    //   inline (numbers order the zeros on the Radeon and the RTX). Two NaNs give a NaN (the hardware: src1).
+    // - med3: min3 when an operand is NaN, the middle value otherwise.
+    // - fract: below 1 (Fract of a tiny negative number rounds to 1); a NaN comes back unchanged, an infinity as -NaN.
+    // - cvt_flr / cvt_rpi: NaN becomes INT_MAX, or INT_MIN with the sign set; rpi rounds x + 0.5 down exactly (the f32
+    //   sum rounds 8388609.5 to even). Out-of-range numbers saturate in OpConvertFToS on both drivers.
+    // - mul_legacy / fma_legacy: a zero factor makes the product +0, even against an infinity or NaN (so fma_legacy
+    //   gives c + 0); otherwise fma_legacy returns a NaN operand unchanged, the first in operand order, where NVIDIA
+    //   would give its own 0x7FFFFFFF. mul_legacy leaves NaNs to the multiply: their payload and sign are the
+    //   driver's (NVIDIA 0x7FFFFFFF; RADV may commute the operands), which the title does not rely on, and selecting
+    //   the operand cost a sixth of the RTX code of heavy kernels. fma_legacy is fused (GFX10.3 has no unfused
+    //   v_mad_legacy / v_mac_legacy).
+    // The drivers inline them; a call is no larger than the instruction it replaces.
+    uint32_t SpirvModule::emitRdnaF32(RdnaF32 op, std::initializer_list<uint32_t> args)
+    {
+        static constexpr const char* kNames[] = {"rdna_min_f32",         "rdna_max_f32",         "rdna_med3_f32",
+                                                  "rdna_fract_f32",       "rdna_cvt_flr_i32_f32", "rdna_cvt_rpi_i32_f32",
+                                                  "rdna_mul_legacy_f32",  "rdna_fma_legacy_f32"};
+        if (op == RdnaF32::min || op == RdnaF32::max)
+        {
+            return emitGlsl2(op == RdnaF32::max ? GLSLstd450NMax : GLSLstd450NMin, ty_f32_, *args.begin(), *(args.begin() + 1));
+        }
+        const bool to_int = op == RdnaF32::cvt_flr_i32 || op == RdnaF32::cvt_rpi_i32;
+        const uint32_t ret = to_int ? ty_u32_ : ty_f32_;
+        uint32_t& fn = rdna_f32_fns_[static_cast<size_t>(op)];
+        if (fn == 0u)
+        {
+            std::vector<uint32_t> p;
+            std::vector<uint32_t> saved;
+            fn = beginHelperFunction(kNames[static_cast<size_t>(op)], ret, static_cast<uint32_t>(args.size()), p, saved,
+                                     ty_f32_);
+            auto is_nan = [&](uint32_t f) { return emitUnop(spv::OpIsNan, ty_bool_, f); };
+            uint32_t r = 0;
+            switch (op)
+            {
+            case RdnaF32::min:
+            case RdnaF32::max:
+                break;
+            case RdnaF32::med3:
+            {
+                const uint32_t any_nan = emitBinop(spv::OpLogicalOr, ty_bool_,
+                                                    emitBinop(spv::OpLogicalOr, ty_bool_, is_nan(p[0]), is_nan(p[1])),
+                                                    is_nan(p[2]));
+                const uint32_t lo = emitGlsl2(GLSLstd450FMin, ty_f32_, p[0], p[1]);
+                const uint32_t hi = emitGlsl2(GLSLstd450FMax, ty_f32_, p[0], p[1]);
+                const uint32_t mid = emitGlsl2(GLSLstd450FMax, ty_f32_, lo, emitGlsl2(GLSLstd450FMin, ty_f32_, hi, p[2]));
+                const uint32_t min3 = emitRdnaF32(RdnaF32::min, {emitRdnaF32(RdnaF32::min, {p[0], p[1]}), p[2]});
+                r = emitSelect(ty_f32_, any_nan, min3, mid);
+                break;
+            }
+            case RdnaF32::fract:
+            {
+                // NVIDIA's Fract caps a NaN to the largest value below 1 as well, so non-finite inputs are chosen by
+                // their bits: infinities give the negative default NaN.
+                const uint32_t below_one = constF32(std::bit_cast<float>(0x3F7FFFFFu));
+                r = emitGlsl1(GLSLstd450Fract, ty_f32_, p[0]);
+                r = emitSelect(ty_f32_, emitBinop(spv::OpFOrdGreaterThanEqual, ty_bool_, r, below_one), below_one, r);
+                const uint32_t bits = bitcastF32ToU32(p[0]);
+                const uint32_t mag = laneAnd(bits, 0x7FFFFFFFu);
+                const uint32_t special = emitSelect(ty_u32_, emitBinop(spv::OpIEqual, ty_bool_, mag, constU32(0x7F800000u)),
+                                                    constU32(0xFFC00000u), bits);
+                r = emitSelect(ty_f32_, emitBinop(spv::OpUGreaterThanEqual, ty_bool_, mag, constU32(0x7F800000u)),
+                               bitcastU32ToF32(special), r);
+                break;
+            }
+            case RdnaF32::cvt_flr_i32:
+            case RdnaF32::cvt_rpi_i32:
+            {
+                uint32_t t = emitGlsl1(GLSLstd450Floor, ty_f32_, p[0]);
+                if (op == RdnaF32::cvt_rpi_i32)
+                {
+                    const uint32_t up = emitBinop(spv::OpFOrdGreaterThanEqual, ty_bool_,
+                                                   emitBinop(spv::OpFSub, ty_f32_, p[0], t), constF32(0.5f));
+                    t = emitSelect(ty_f32_, up, emitBinop(spv::OpFAdd, ty_f32_, t, constF32(1.0f)), t);
+                }
+                const uint32_t negative = emitBinop(spv::OpUGreaterThanEqual, ty_bool_, bitcastF32ToU32(p[0]),
+                                                     constU32(0x80000000u));
+                const uint32_t nan_int = emitSelect(ty_u32_, negative, constU32(0x80000000u), constU32(0x7FFFFFFFu));
+                r = emitSelect(ty_u32_, is_nan(p[0]), nan_int, emitUnop(spv::OpConvertFToS, ty_u32_, t));
+                break;
+            }
+            case RdnaF32::mul_legacy:
+            case RdnaF32::fma_legacy:
+            {
+                const uint32_t zero = constF32(0.0f);
+                const uint32_t zero_factor =
+                    emitBinop(spv::OpLogicalOr, ty_bool_, emitBinop(spv::OpFOrdEqual, ty_bool_, p[0], zero),
+                               emitBinop(spv::OpFOrdEqual, ty_bool_, p[1], zero));
+                if (op == RdnaF32::mul_legacy)
+                {
+                    // NoContraction: v_mul_legacy_f32 rounds its product (a driver fusing it into an add moves
+                    // results by an ulp).
+                    const uint32_t product = emitBinop(spv::OpFMul, ty_f32_, p[0], p[1]);
+                    pushInst(annotations_, spv::OpDecorate, {product, spv::DecorationNoContraction});
+                    r = emitSelect(ty_f32_, zero_factor, zero, product);
+                    break;
+                }
+                // c + (+0): -0 becomes +0.
+                const uint32_t c_plus_zero =
+                    emitSelect(ty_f32_, emitBinop(spv::OpFOrdEqual, ty_bool_, p[2], zero), zero, p[2]);
+                // NoContraction: RADV splits an undecorated Fma into a multiply and an add.
+                const uint32_t fused = emitGlsl3(GLSLstd450Fma, ty_f32_, p[0], p[1], p[2]);
+                pushInst(annotations_, spv::OpDecorate, {fused, spv::DecorationNoContraction});
+                r = emitSelect(ty_f32_, zero_factor, c_plus_zero, fused);
+                r = emitSelect(ty_f32_, is_nan(p[2]), p[2], r);
+                const uint32_t factors = emitUnop(spv::OpLogicalNot, ty_bool_, zero_factor);
+                for (const uint32_t k : {1u, 0u})
+                {
+                    r = emitSelect(ty_f32_, emitBinop(spv::OpLogicalAnd, ty_bool_, factors, is_nan(p[k])), p[k], r);
+                }
+                break;
+            }
+            }
+            pushInst(body_, spv::OpReturnValue, {r});
+            endHelperFunction(saved, true);
+        }
+        const uint32_t id = allocId();
+        std::vector<uint32_t> ops{ret, id, fn};
+        ops.insert(ops.end(), args.begin(), args.end());
+        body_.push_back((static_cast<uint32_t>(1u + ops.size()) << 16) | spv::OpFunctionCall);
+        body_.insert(body_.end(), ops.begin(), ops.end());
         return id;
     }
 
@@ -907,17 +1310,20 @@ namespace ame::shader
         return emitBinop(spv::OpINotEqual, ty_bool_, laneAnd(bit, 1u), constU32(0u));
     }
 
-    // Opens a function `name` returning `ret` with `params` u32 parameters (ids in `args`); body_ collects its
-    // code until endHelperFunction moves it to extra_functions_ and restores the caller's body.
+    // Opens a function `name` returning `ret` with `params` parameters of type `param_ty` (u32 when 0; ids in
+    // `args`); body_ collects its code until endHelperFunction moves it to extra_functions_ and restores the
+    // caller's body.
     uint32_t SpirvModule::beginHelperFunction(const char* name, uint32_t ret, uint32_t params, std::vector<uint32_t>& args,
-                                   std::vector<uint32_t>& saved_body)
+                                   std::vector<uint32_t>& saved_body, uint32_t param_ty)
     {
-        uint32_t& fn_ty = helper_fn_types_[(static_cast<uint64_t>(ret) << 32) | params];
+        if (param_ty == 0u) param_ty = ty_u32_;
+        uint32_t& fn_ty =
+            helper_fn_types_[(static_cast<uint64_t>(ret) << 32) | (static_cast<uint64_t>(param_ty) << 4) | params];
         if (fn_ty == 0u)
         {
             fn_ty = allocId();
             std::vector<uint32_t> fn_ty_ops{fn_ty, ret};
-            fn_ty_ops.insert(fn_ty_ops.end(), params, ty_u32_);
+            fn_ty_ops.insert(fn_ty_ops.end(), params, param_ty);
             types_consts_.push_back((static_cast<uint32_t>(1u + fn_ty_ops.size()) << 16) | spv::OpTypeFunction);
             types_consts_.insert(types_consts_.end(), fn_ty_ops.begin(), fn_ty_ops.end());
         }
@@ -929,15 +1335,15 @@ namespace ame::shader
         for (uint32_t i = 0; i < params; ++i)
         {
             args.push_back(allocId());
-            pushInst(body_, spv::OpFunctionParameter, {ty_u32_, args.back()});
+            pushInst(body_, spv::OpFunctionParameter, {param_ty, args.back()});
         }
         pushInst(body_, spv::OpLabel, {allocId()});
         return fn;
     }
 
-    void SpirvModule::endHelperFunction(std::vector<uint32_t>& saved_body)
+    void SpirvModule::endHelperFunction(std::vector<uint32_t>& saved_body, bool always_inline)
     {
-        helper_control_words_.push_back(extra_functions_.size() + 3u);
+        if (!always_inline) helper_control_words_.push_back(extra_functions_.size() + 3u);
         pushInst(body_, spv::OpFunctionEnd, {});
         extra_functions_.insert(extra_functions_.end(), body_.begin(), body_.end());
         std::swap(saved_body, body_);
@@ -1812,8 +2218,7 @@ namespace ame::shader
 
         bool SpirvModule::inlineTranslate() noexcept
     {
-        const char* v = std::getenv("AME_SHADER_INLINE");
-        return v != nullptr && v[0] == '1';
+        return ame::config().shader.inline_lookup;
     }
 
     void SpirvModule::emitSubdwordStore(uint32_t ptr, uint32_t scope, uint32_t byte_addr, uint32_t val, uint32_t bytes)
@@ -1828,6 +2233,85 @@ namespace ame::shader
         pushInst(body_, spv::OpAtomicAnd, {ty_u32_, r0, ptr, c_scope, c_sem, emitUnop(spv::OpNot, ty_u32_, mask)});
         const uint32_t r1 = allocId();
         pushInst(body_, spv::OpAtomicOr, {ty_u32_, r1, ptr, c_scope, c_sem, bits});
+    }
+
+    void SpirvModule::emitNarrowStore(uint32_t addr_ty, uint32_t addr, uint32_t val, uint32_t bytes,
+                                      const std::function<uint32_t(uint32_t, uint32_t)>& ptr)
+    {
+        // Storage-only types: StorageBuffer8BitAccess / StorageBuffer16BitAccess (which also cover
+        // PhysicalStorageBuffer) allow converting to them and storing them without Int8 / Int16.
+        if (ty_u8_ == 0u)
+        {
+            ty_u8_ = allocId();
+            pushInst(types_consts_, spv::OpTypeInt, {ty_u8_, 8u, 0u});
+        }
+        requireCap(spv::CapabilityStorageBuffer8BitAccess);
+        const auto store = [&](uint32_t ty, uint32_t at, uint32_t v, uint32_t align) {
+            pushInst(body_, spv::OpStore, {ptr(ty, at), emitUnop(spv::OpUConvert, ty, v), spv::MemoryAccessAlignedMask,
+                                           align});
+        };
+        if (bytes == 1u)
+        {
+            store(ty_u8_, addr, val, 1u);
+            return;
+        }
+        if (ty_u16_ == 0u)
+        {
+            ty_u16_ = allocId();
+            pushInst(types_consts_, spv::OpTypeInt, {ty_u16_, 16u, 0u});
+        }
+        requireCap(spv::CapabilityStorageBuffer16BitAccess);
+        const uint32_t one = constUint(addr_ty, 1u);
+        const uint32_t odd = emitBinop(spv::OpINotEqual, ty_bool_, emitBinop(spv::OpBitwiseAnd, addr_ty, addr, one),
+                                       constUint(addr_ty, 0u));
+        const uint32_t odd_lbl = allocId();
+        const uint32_t even_lbl = allocId();
+        const uint32_t merge = allocId();
+        pushInst(body_, spv::OpSelectionMerge, {merge, 0u});
+        pushInst(body_, spv::OpBranchConditional, {odd, odd_lbl, even_lbl});
+        pushInst(body_, spv::OpLabel, {odd_lbl});
+        store(ty_u8_, addr, val, 1u);
+        store(ty_u8_, emitBinop(spv::OpIAdd, addr_ty, addr, one), emitBinop(spv::OpShiftRightLogical, ty_u32_, val,
+                                                                             constU32(8u)), 1u);
+        pushInst(body_, spv::OpBranch, {merge});
+        pushInst(body_, spv::OpLabel, {even_lbl});
+        store(ty_u16_, addr, val, 2u);
+        pushInst(body_, spv::OpBranch, {merge});
+        pushInst(body_, spv::OpLabel, {merge});
+    }
+
+    void SpirvModule::emitBufferSubdwordStore(const BufRef& b, uint32_t byte_addr, uint32_t dword_idx, uint32_t val,
+                                              uint32_t bytes)
+    {
+        const auto d = descriptors_.find(b.binding);
+        const bool narrow = opts_.features.narrow_stores && d != descriptors_.end() && d->second.var == b.var &&
+                            d->second.storage == spv::StorageClassStorageBuffer &&
+                            d->second.is_array == (b.array_index != 0u);
+        if (!narrow)
+        {
+            emitSubdwordStore(bufPtr(b, dword_idx), spv::ScopeDevice, byte_addr, val, bytes);
+            return;
+        }
+        emitNarrowStore(ty_u32_, byte_addr, val, bytes, [&](uint32_t ty, uint32_t at) {
+            const uint32_t elem_bytes = ty == ty_u8_ ? 1u : 2u;
+            const uint32_t view = bufferView(b.binding, ty, elem_bytes);
+            const uint32_t idx = elem_bytes == 1u ? at : elemIndex(at, 1u);
+            const uint32_t p = allocId();
+            const uint32_t ptr_ty = typePtr(spv::StorageClassStorageBuffer, ty);
+            if (b.array_index != 0u)
+            {
+                pushInst(body_, spv::OpAccessChain, {ptr_ty, p, view, b.array_index, constU32(0u), idx});
+                if (b.non_uniform)
+                {
+                    decorateNonUniform(p);
+                }
+            }
+            else
+            {
+                pushInst(body_, spv::OpAccessChain, {ptr_ty, p, view, constU32(0u), idx});
+            }
+            return p;
+        });
     }
 
     uint32_t SpirvModule::openIf(uint32_t cond)
@@ -1894,7 +2378,7 @@ namespace ame::shader
         for (const uint32_t n : {1u, 2u})
         {
             const uint32_t mn = openIf(emitBinop(spv::OpIEqual, ty_bool_, bytes, constU32(n)));
-            emitSubdwordStore(bufPtr(buf, el.dw), spv::ScopeDevice, el.addr, w0, n);
+            emitBufferSubdwordStore(buf, el.addr, el.dw, w0, n);
             closeIf(mn);
         }
         for (uint32_t k = 0; k < 4u; ++k)
@@ -1912,8 +2396,7 @@ namespace ame::shader
 
     uint32_t SpirvModule::loopBudget() noexcept
     {
-        const char* v = std::getenv("AME_SHADER_LOOP_BUDGET");
-        return (v != nullptr && v[0] != '\0') ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : (1u << 20);
+        return ame::config().shader.loop_budget;
     }
 
     // After the body: raw addresses switch the addressing model, and helper functions called often enough are kept
@@ -1944,453 +2427,10 @@ namespace ame::shader
             {
                 extra_functions_[translate_control_word_] = spv::FunctionControlDontInlineMask;
             }
-    }
-
-    // The intersection unit's arithmetic as measured on the Radeon (tests/bvh_reference.hpp is the CPU model
-    // and the record of what the sweeps found): every f32 operation rounds toward zero and flushes denormal
-    // results, so each one is an RNE operation plus its exact error (TwoSum, FMA residual), stepped one ulp
-    // toward zero when the error points that way.
-    uint32_t SpirvModule::bvhNc(uint32_t id)
-    {
-        pushInst(annotations_, spv::OpDecorate, {id, spv::DecorationNoContraction});
-        return id;
-    }
-
-    // Comparisons are exact too, so no driver reorders them around the error terms.
-    uint32_t SpirvModule::bvhCmp(uint16_t op, uint32_t a, uint32_t b) { return bvhNc(emitBinop(op, ty_bool_, a, b)); }
-
-    uint32_t SpirvModule::bvhBits(uint32_t f) { return bitcastF32ToU32(f); }
-
-    uint32_t SpirvModule::bvhFlush(uint32_t f)
-    {
-        const uint32_t b = bvhBits(f);
-        const uint32_t denorm = emitBinop(spv::OpIEqual, ty_bool_, laneAnd(b, 0x7F800000u), constU32(0u));
-        return bitcastU32ToF32(emitSelect(ty_u32_, denorm, laneAnd(b, 0x80000000u), b));
-    }
-
-    uint32_t SpirvModule::bvhTowardZero(uint32_t rne, uint32_t err, uint32_t a, uint32_t b)
-    {
-        const uint32_t bits = bvhBits(rne);
-        const uint32_t opposite =
-            emitBinop(spv::OpINotEqual, ty_bool_, emitBinop(spv::OpShiftRightLogical, ty_u32_, bvhBits(err), constU32(31u)),
-                       emitBinop(spv::OpShiftRightLogical, ty_u32_, bits, constU32(31u)));
-        const uint32_t inf = emitUnop(spv::OpIsInf, ty_bool_, rne);
-        uint32_t adj = emitBinop(spv::OpLogicalAnd, ty_bool_, bvhCmp(spv::OpFOrdNotEqual, err, constF32(0.0f)),
-                                  opposite);
-        adj = emitBinop(spv::OpLogicalAnd, ty_bool_, adj, bvhCmp(spv::OpFOrdNotEqual, rne, constF32(0.0f)));
-        adj = emitBinop(spv::OpLogicalAnd, ty_bool_, adj, emitUnop(spv::OpLogicalNot, ty_bool_, inf));
-        uint32_t r = emitSelect(ty_u32_, adj, emitBinop(spv::OpISub, ty_u32_, bits, constU32(1u)), bits);
-        // Overflow of finite operands saturates at the largest finite value.
-        const uint32_t finite_in = emitUnop(spv::OpLogicalNot, ty_bool_,
-                                             emitBinop(spv::OpLogicalOr, ty_bool_, emitUnop(spv::OpIsInf, ty_bool_, a),
-                                                        emitUnop(spv::OpIsInf, ty_bool_, b)));
-        const uint32_t ovf = emitBinop(spv::OpLogicalAnd, ty_bool_, inf, finite_in);
-        r = emitSelect(ty_u32_, ovf, emitBinop(spv::OpBitwiseOr, ty_u32_, laneAnd(bits, 0x80000000u), constU32(0x7F7FFFFFu)), r);
-        return bvhFlush(bitcastU32ToF32(r));
-    }
-
-    uint32_t SpirvModule::bvhAdd(uint32_t a, uint32_t b)
-    {
-        const uint32_t s = bvhNc(emitBinop(spv::OpFAdd, ty_f32_, a, b));
-        const uint32_t bb = bvhNc(emitBinop(spv::OpFSub, ty_f32_, s, a));
-        const uint32_t ea = bvhNc(emitBinop(spv::OpFSub, ty_f32_, a, bvhNc(emitBinop(spv::OpFSub, ty_f32_, s, bb))));
-        const uint32_t eb = bvhNc(emitBinop(spv::OpFSub, ty_f32_, b, bb));
-        return bvhTowardZero(s, bvhNc(emitBinop(spv::OpFAdd, ty_f32_, ea, eb)), a, b);
-    }
-
-    uint32_t SpirvModule::bvhSub(uint32_t a, uint32_t b) { return bvhAdd(a, emitUnop(spv::OpFNegate, ty_f32_, b)); }
-
-    uint32_t SpirvModule::bvhMul(uint32_t a, uint32_t b)
-    {
-        const uint32_t p = bvhNc(emitBinop(spv::OpFMul, ty_f32_, a, b));
-        const uint32_t err = bvhNc(emitGlsl3(GLSLstd450Fma, ty_f32_, a, b, emitUnop(spv::OpFNegate, ty_f32_, p)));
-        return bvhTowardZero(p, err, a, b);
-    }
-
-    // IEEE minNum / maxNum (a NaN operand gives the other one); the sign of a zero result does not matter
-    // where these are used.
-    uint32_t SpirvModule::bvhMin(uint32_t a, uint32_t b)
-    {
-        const uint32_t pick_b = emitBinop(spv::OpLogicalOr, ty_bool_, emitUnop(spv::OpIsNan, ty_bool_, a),
-                                           bvhCmp(spv::OpFOrdLessThan, b, a));
-        return emitSelect(ty_f32_, pick_b, b, a);
-    }
-
-    uint32_t SpirvModule::bvhMax(uint32_t a, uint32_t b)
-    {
-        const uint32_t pick_b = emitBinop(spv::OpLogicalOr, ty_bool_, emitUnop(spv::OpIsNan, ty_bool_, a),
-                                           bvhCmp(spv::OpFOrdGreaterThan, b, a));
-        return emitSelect(ty_f32_, pick_b, b, a);
-    }
-
-    // x grown by `ulps` units in the last place, saturating at +inf; negative x is returned unchanged.
-    uint32_t SpirvModule::bvhGrow(uint32_t x, uint32_t ulps)
-    {
-        const uint32_t mag = laneAnd(bvhBits(x), 0x7FFFFFFFu);
-        const uint32_t grown = emitGlsl2(GLSLstd450UMin, ty_u32_, emitBinop(spv::OpIAdd, ty_u32_, mag, ulps),
-                                          constU32(0x7F800000u));
-        return emitSelect(ty_f32_, bvhCmp(spv::OpFOrdLessThan, x, constF32(0.0f)), x,
-                           bitcastU32ToF32(grown));
-    }
-
-    // A triangle result word: zeros are +0 and NaNs the negative default NaN.
-    uint32_t SpirvModule::bvhOutBits(uint32_t f)
-    {
-        const uint32_t b = emitSelect(ty_u32_, bvhCmp(spv::OpFOrdEqual, f, constF32(0.0f)),
-                                       constU32(0u), bvhBits(f));
-        return emitSelect(ty_u32_, emitUnop(spv::OpIsNan, ty_bool_, f), constU32(0xFFC00000u), b);
-    }
-
-    uint32_t SpirvModule::bvhAnd(uint32_t a, uint32_t b) { return emitBinop(spv::OpLogicalAnd, ty_bool_, a, b); }
-    uint32_t SpirvModule::bvhOr(uint32_t a, uint32_t b) { return emitBinop(spv::OpLogicalOr, ty_bool_, a, b); }
-    uint32_t SpirvModule::bvhNot(uint32_t a) { return emitUnop(spv::OpLogicalNot, ty_bool_, a); }
-
-    // Box node: four slab tests, children sorted by entry distance when the T# asks for it.
-    std::array<uint32_t, 4> SpirvModule::bvhBox(const std::array<uint32_t, 32>& w, uint32_t box32, uint32_t valid,
-                                    uint32_t extent, const std::array<uint32_t, 3>& org,
-                                    const std::array<uint32_t, 3>& inv, uint32_t grow_ulps, uint32_t sort)
-    {
-        std::array<uint32_t, 4> child{}, dist{};
-        const uint32_t ext_grown = bvhGrow(extent, grow_ulps);
-        for (uint32_t c = 0; c < 4; ++c)
-        {
-            std::array<uint32_t, 6> h{};
-            for (uint32_t p = 0; p < 3; ++p)
+            if (dword_fn_ != 0u && !inlineTranslate() && opts_.stage != ShaderStage::mesh)
             {
-                const auto [x, y] = emitUnpackHalf2x16(w[4u + 3u * c + p]);
-                h[2u * p] = x;
-                h[2u * p + 1u] = y;
+                extra_functions_[dword_control_word_] = spv::FunctionControlDontInlineMask;
             }
-            std::array<uint32_t, 3> tn{}, tf{};
-            for (uint32_t k = 0; k < 3; ++k)
-            {
-                const uint32_t lo = emitSelect(ty_f32_, box32, bitcastU32ToF32(w[4u + 6u * c + k]), h[k]);
-                const uint32_t hi = emitSelect(ty_f32_, box32, bitcastU32ToF32(w[4u + 6u * c + 3u + k]), h[3u + k]);
-                const uint32_t a = bvhMul(bvhSub(bvhFlush(lo), org[k]), inv[k]);
-                const uint32_t b = bvhMul(bvhSub(bvhFlush(hi), org[k]), inv[k]);
-                const uint32_t fwd = bvhCmp(spv::OpFOrdGreaterThanEqual, inv[k], constF32(0.0f));
-                tn[k] = emitSelect(ty_f32_, fwd, a, b);
-                tf[k] = emitSelect(ty_f32_, fwd, b, a);
-            }
-            const uint32_t near_t = bvhMax(bvhMax(tn[0], tn[1]), tn[2]);
-            const uint32_t far_t = bvhMin(bvhMin(tf[0], tf[1]), tf[2]);
-            const uint32_t entry = emitSelect(ty_f32_, bvhCmp(spv::OpFOrdGreaterThan, near_t, constF32(0.0f)),
-                                               near_t, constF32(0.0f));
-            uint32_t hit = bvhAnd(valid, emitBinop(spv::OpINotEqual, ty_bool_, w[c], constU32(0xFFFFFFFFu)));
-            hit = bvhAnd(hit, bvhCmp(spv::OpFOrdGreaterThanEqual, far_t, constF32(0.0f)));
-            hit = bvhAnd(hit, bvhCmp(spv::OpFOrdLessThanEqual, entry, ext_grown));
-            hit = bvhAnd(hit, bvhCmp(spv::OpFOrdLessThanEqual, near_t, bvhGrow(far_t, grow_ulps)));
-            child[c] = emitSelect(ty_u32_, hit, w[c], constU32(0xFFFFFFFFu));
-            dist[c] = emitSelect(ty_f32_, hit, entry, constF32(std::numeric_limits<float>::infinity()));
-        }
-        constexpr std::array<std::pair<uint32_t, uint32_t>, 5> net{{{0, 2}, {1, 3}, {0, 1}, {2, 3}, {1, 2}}};
-        for (const auto& [a, b] : net)
-        {
-            const uint32_t swap = bvhAnd(sort, bvhCmp(spv::OpFOrdLessThan, dist[b], dist[a]));
-            const uint32_t da = dist[a], ca = child[a];
-            dist[a] = emitSelect(ty_f32_, swap, dist[b], da);
-            dist[b] = emitSelect(ty_f32_, swap, da, dist[b]);
-            child[a] = emitSelect(ty_u32_, swap, child[b], ca);
-            child[b] = emitSelect(ty_u32_, swap, ca, child[b]);
-        }
-        return child;
-    }
-
-    // Triangle node: one of the four triangles over its five vertices, a watertight test in a frame whose
-    // z is the largest direction axis.
-    std::array<uint32_t, 4> SpirvModule::bvhTriangle(const std::array<uint32_t, 32>& w, uint32_t kind, uint32_t valid,
-                                         const std::array<uint32_t, 3>& org_in, const std::array<uint32_t, 3>& dir_in,
-                                         uint32_t return_ij)
-    {
-        constexpr uint32_t tri[4][3] = {{0, 1, 2}, {1, 3, 2}, {2, 3, 4}, {2, 4, 0}};
-        std::array<std::array<uint32_t, 3>, 3> p{};
-        for (uint32_t v = 0; v < 3; ++v)
-        {
-            for (uint32_t k = 0; k < 3; ++k)
-            {
-                uint32_t word = w[tri[0][v] * 3u + k];
-                for (uint32_t kk = 1; kk < 4; ++kk)
-                {
-                    word = emitSelect(ty_u32_, emitBinop(spv::OpIEqual, ty_bool_, kind, constU32(kk)),
-                                       w[tri[kk][v] * 3u + k], word);
-                }
-                p[v][k] = bvhFlush(bitcastU32ToF32(word));
-            }
-        }
-        std::array<uint32_t, 3> o0{}, d0{}, ad{};
-        for (uint32_t k = 0; k < 3; ++k)
-        {
-            o0[k] = bvhFlush(org_in[k]);
-            d0[k] = bvhFlush(dir_in[k]);
-            ad[k] = emitGlsl1(GLSLstd450FAbs, ty_f32_, d0[k]);
-        }
-        const uint32_t y_largest = bvhCmp(spv::OpFOrdLessThan, ad[0], ad[1]);
-        const uint32_t z_largest =
-            bvhCmp(spv::OpFOrdLessThan, emitSelect(ty_f32_, y_largest, ad[1], ad[0]), ad[2]);
-        auto rotate = [&](const std::array<uint32_t, 3>& v) {
-            std::array<uint32_t, 3> o{};
-            for (uint32_t i = 0; i < 3; ++i)
-            {
-                o[i] = emitSelect(ty_f32_, z_largest, v[i],
-                                   emitSelect(ty_f32_, y_largest, v[(i + 2u) % 3u], v[(i + 1u) % 3u]));
-            }
-            return o;
-        };
-        const auto org = rotate(o0);
-        const auto dir = rotate(d0);
-        std::array<std::array<uint32_t, 3>, 3> proj{};
-        for (uint32_t v = 0; v < 3; ++v)
-        {
-            const auto pos = rotate(p[v]);
-            std::array<uint32_t, 3> rel{};
-            for (uint32_t k = 0; k < 3; ++k)
-            {
-                rel[k] = bvhSub(pos[k], org[k]);
-            }
-            proj[v] = {bvhSub(bvhMul(rel[0], dir[2]), bvhMul(dir[0], rel[2])),
-                       bvhSub(bvhMul(rel[1], dir[2]), bvhMul(dir[1], rel[2])), rel[2]};
-        }
-        std::array<uint32_t, 3> edge{}, weighted{};
-        for (uint32_t i = 0; i < 3; ++i)
-        {
-            const auto& a = proj[(i + 1u) % 3u];
-            const auto& b = proj[(i + 2u) % 3u];
-            edge[i] = bvhSub(bvhMul(b[0], a[1]), bvhMul(b[1], a[0]));
-            weighted[i] = bvhMul(edge[i], dir[2]);
-        }
-        const uint32_t num = bvhAdd(bvhAdd(bvhMul(edge[0], proj[0][2]), bvhMul(edge[1], proj[1][2])),
-                                     bvhMul(edge[2], proj[2][2]));
-        const uint32_t den = bvhAdd(bvhAdd(weighted[0], weighted[1]), weighted[2]);
-        const uint32_t zero = constF32(0.0f);
-        uint32_t neg = 0, pos = 0;
-        for (uint32_t i = 0; i < 3; ++i)
-        {
-            const uint32_t n = bvhCmp(spv::OpFOrdLessThan, edge[i], zero);
-            const uint32_t g = bvhCmp(spv::OpFOrdGreaterThan, edge[i], zero);
-            neg = (i == 0u) ? n : bvhOr(neg, n);
-            pos = (i == 0u) ? g : bvhOr(pos, g);
-        }
-        const uint32_t winding = bvhCmp(spv::OpFOrdGreaterThan, den, zero);
-        uint32_t missed = bvhOr(bvhAnd(neg, pos), bvhCmp(spv::OpFOrdEqual, den, zero));
-        missed = bvhOr(missed, emitUnop(spv::OpIsNan, ty_bool_, num));
-        missed = bvhOr(missed, emitBinop(spv::OpFOrdLessThan, ty_bool_,
-                                           emitSelect(ty_f32_, winding, num, emitUnop(spv::OpFNegate, ty_f32_, num)), zero));
-        // An edge through the ray belongs to the triangle on its left (by sheared y, horizontal edges by the
-        // opposite vertex).
-        for (uint32_t i = 0; i < 3; ++i)
-        {
-            const uint32_t f = proj[(i + 1u) % 3u][1], s = proj[(i + 2u) % 3u][1];
-            const uint32_t f0 = bvhCmp(spv::OpFOrdEqual, f, zero);
-            const uint32_t horizontal = bvhAnd(f0, bvhCmp(spv::OpFOrdEqual, s, zero));
-            const uint32_t below = bvhOr(bvhCmp(spv::OpFOrdLessThan, f, zero),
-                                          bvhAnd(f0, bvhCmp(spv::OpFOrdGreaterThan, s, zero)));
-            const uint32_t excluded =
-                emitSelect(ty_bool_, horizontal, bvhCmp(spv::OpFOrdGreaterThan, proj[i][1], zero),
-                            emitBinop(spv::OpLogicalNotEqual, ty_bool_, below, winding));
-            missed = bvhOr(missed, bvhAnd(bvhCmp(spv::OpFOrdEqual, edge[i], zero), excluded));
-        }
-        const uint32_t id_word = w[15];
-        const uint32_t remap = emitBinop(spv::OpShiftRightLogical, ty_u32_, id_word,
-                                          emitBinop(spv::OpShiftLeftLogical, ty_u32_, kind, constU32(3u)));
-        auto coord = [&](uint32_t shift) {
-            const uint32_t idx = laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, remap, constU32(shift)), 3u);
-            const uint32_t f = emitSelect(ty_f32_, emitBinop(spv::OpIEqual, ty_bool_, idx, constU32(1u)), weighted[1],
-                                           emitSelect(ty_f32_, emitBinop(spv::OpIEqual, ty_bool_, idx, constU32(2u)),
-                                                       weighted[2], weighted[0]));
-            return bvhOutBits(f);
-        };
-        const uint32_t num_bits = bvhOutBits(num);
-        const uint32_t den_bits = bvhOutBits(den);
-        const uint32_t inf_bits = constU32(0x7F800000u);
-        const uint32_t one_bits = constU32(0x3F800000u);
-        // IJ mode: a miss keeps den and gets t_num = inf with den's sign. Otherwise (inf, 1.0, id, status).
-        const uint32_t ij_miss_num = emitBinop(spv::OpBitwiseOr, ty_u32_, laneAnd(den_bits, 0x80000000u), inf_bits);
-        std::array<uint32_t, 4> ij{emitSelect(ty_u32_, missed, ij_miss_num, num_bits), den_bits, coord(0u), coord(2u)};
-        std::array<uint32_t, 4> id{emitSelect(ty_u32_, missed, inf_bits, num_bits),
-                                   emitSelect(ty_u32_, missed, one_bits, den_bits),
-                                   emitBinop(spv::OpIAdd, ty_u32_, id_word, kind),
-                                   emitSelect(ty_u32_, missed, constU32(0u), constU32(1u))};
-        std::array<uint32_t, 4> out{};
-        for (uint32_t i = 0; i < 4; ++i)
-        {
-            out[i] = emitSelect(ty_u32_, return_ij, ij[i], id[i]);
-        }
-        // An invalid ray (NaN anywhere, infinite origin) misses.
-        const std::array<uint32_t, 4> invalid{inf_bits, one_bits,
-                                              emitSelect(ty_u32_, return_ij, constU32(0u), constU32(0xFFFFFFFFu)),
-                                              constU32(0u)};
-        for (uint32_t i = 0; i < 4; ++i)
-        {
-            out[i] = emitSelect(ty_u32_, valid, out[i], invalid[i]);
-        }
-        return out;
-    }
-
-    // bvh_intersect(uvec4 T#, u64 node, f32 extent, vec3 origin, vec3 dir, vec3 inv_dir) -> uvec4, emitted
-    // once per module. Nodes are fetched through the guest address table; an address outside it reads 0.
-    uint32_t SpirvModule::emitBvhFunction()
-    {
-        if (bvh_fn_ != 0u)
-        {
-            return bvh_fn_;
-        }
-        const uint32_t u64 = u64Type();
-        const uint32_t fn_ty = allocId();
-        pushInst(types_consts_, spv::OpTypeFunction,
-                  {fn_ty, ty_uvec4_, ty_uvec4_, u64, ty_f32_, ty_vec3_f32_, ty_vec3_f32_, ty_vec3_f32_});
-        bvh_fn_ = allocId();
-        emitName(bvh_fn_, "bvh_intersect");
-        // The emulation computes with infinities and NaNs; without this RADV may fold comparisons and
-        // selects assuming there are none (shaderSignedZeroInfNanPreserveFloat32 holds on RADV and NVIDIA).
-        requireCap(spv::CapabilitySignedZeroInfNanPreserve);
-        pushInst(entry_sec_, spv::OpExecutionMode, {main_fn_, spv::ExecutionModeSignedZeroInfNanPreserve, 32u});
-
-        std::vector<uint32_t> main_body;
-        std::swap(main_body, body_);
-        const uint32_t p_t = allocId(), p_node = allocId(), p_ext = allocId(), p_org = allocId(),
-                       p_dir = allocId(), p_inv = allocId();
-        pushInst(body_, spv::OpFunction, {ty_uvec4_, bvh_fn_, spv::FunctionControlMaskNone, fn_ty});
-        bvh_control_word_ = body_.size() - 2u;
-        pushInst(body_, spv::OpFunctionParameter, {ty_uvec4_, p_t});
-        pushInst(body_, spv::OpFunctionParameter, {u64, p_node});
-        pushInst(body_, spv::OpFunctionParameter, {ty_f32_, p_ext});
-        pushInst(body_, spv::OpFunctionParameter, {ty_vec3_f32_, p_org});
-        pushInst(body_, spv::OpFunctionParameter, {ty_vec3_f32_, p_dir});
-        pushInst(body_, spv::OpFunctionParameter, {ty_vec3_f32_, p_inv});
-        pushInst(body_, spv::OpLabel, {allocId()});
-        std::array<uint32_t, 32> word_vars{};
-        for (auto& v : word_vars)
-        {
-            v = allocId();
-            pushInst(body_, spv::OpVariable, {ty_ptr_fn_u32_, v, spv::StorageClassFunction});
-        }
-        std::array<uint32_t, 4> out_vars{};
-        for (auto& v : out_vars)
-        {
-            v = allocId();
-            pushInst(body_, spv::OpVariable, {ty_ptr_fn_u32_, v, spv::StorageClassFunction});
-        }
-
-        std::array<uint32_t, 4> t{};
-        for (uint32_t i = 0; i < 4; ++i)
-        {
-            t[i] = extract(ty_u32_, p_t, i);
-        }
-        std::array<uint32_t, 3> org{}, dir{}, inv{};
-        for (uint32_t k = 0; k < 3; ++k)
-        {
-            org[k] = extract(ty_f32_, p_org, k);
-            dir[k] = extract(ty_f32_, p_dir, k);
-            inv[k] = extract(ty_f32_, p_inv, k);
-        }
-        // T#: base [39:0] in 256-byte units, box growing ulps [62:55], sort [63], size [105:64] (nodes - 1),
-        // triangle return mode [120].
-        const uint32_t base = emitBinop(spv::OpShiftLeftLogical, u64, makeU64(t[0], laneAnd(t[1], 0xFFu)), constU32(8u));
-        const uint32_t grow_ulps = laneAnd(emitBinop(spv::OpShiftRightLogical, ty_u32_, t[1], constU32(23u)), 0xFFu);
-        const uint32_t sort = emitBinop(spv::OpINotEqual, ty_bool_, laneAnd(t[1], 0x80000000u), constU32(0u));
-        const uint32_t size = makeU64(t[2], laneAnd(t[3], 0x3FFu));
-        const uint32_t return_ij = emitBinop(spv::OpINotEqual, ty_bool_, laneAnd(t[3], 1u << 24), constU32(0u));
-        const uint32_t kind = laneAnd(emitUnop(spv::OpUConvert, ty_u32_, p_node), 7u);
-        const uint32_t index = emitBinop(spv::OpShiftRightLogical, u64, p_node, constU32(3u));
-        // The node address is a 48-bit GPU VA (RADV's own BVH pointers use the canonical upper half).
-        const uint32_t addr = emitSext48(
-            emitBinop(spv::OpIAdd, u64, base, emitBinop(spv::OpShiftLeftLogical, u64, index, constU32(6u))));
-        const uint32_t is_tri = emitBinop(spv::OpULessThan, ty_bool_, kind, constU32(4u));
-        const uint32_t box32 = emitBinop(spv::OpIEqual, ty_bool_, kind, constU32(5u));
-        const uint32_t last = emitBinop(spv::OpIAdd, u64, index, emitSelect(u64, box32, constU64(1u), constU64(0u)));
-        const uint32_t in_range = bvhAnd(emitBinop(spv::OpULessThanEqual, ty_bool_, kind, constU32(5u)),
-                                          emitBinop(spv::OpULessThanEqual, ty_bool_, last, size));
-        uint32_t valid = bvhNot(emitUnop(spv::OpIsNan, ty_bool_, p_ext));
-        for (uint32_t k = 0; k < 3; ++k)
-        {
-            valid = bvhAnd(valid, bvhNot(bvhOr(emitUnop(spv::OpIsNan, ty_bool_, org[k]), emitUnop(spv::OpIsInf, ty_bool_, org[k]))));
-            valid = bvhAnd(valid, bvhNot(bvhOr(emitUnop(spv::OpIsNan, ty_bool_, dir[k]), emitUnop(spv::OpIsNan, ty_bool_, inv[k]))));
-        }
-
-        // Out of range or node types 6 / 7: the miss result of the node kind.
-        const uint32_t tri_miss_id = emitSelect(ty_u32_, return_ij, constU32(0u), constU32(0xFFFFFFFFu));
-        const std::array<uint32_t, 4> miss{emitSelect(ty_u32_, is_tri, constU32(0x7F800000u), constU32(0xFFFFFFFFu)),
-                                           emitSelect(ty_u32_, is_tri, constU32(0x3F800000u), constU32(0xFFFFFFFFu)),
-                                           emitSelect(ty_u32_, is_tri, tri_miss_id, constU32(0xFFFFFFFFu)),
-                                           emitSelect(ty_u32_, is_tri, constU32(0u), constU32(0xFFFFFFFFu))};
-        for (uint32_t i = 0; i < 4; ++i)
-        {
-            emitStore(out_vars[i], miss[i]);
-        }
-        for (const uint32_t v : word_vars)
-        {
-            emitStore(v, constU32(0u));
-        }
-        auto selection = [&](uint32_t cond, auto&& body) {
-            const uint32_t then_lbl = allocId();
-            const uint32_t merge_lbl = allocId();
-            pushInst(body_, spv::OpSelectionMerge, {merge_lbl, 0u});
-            pushInst(body_, spv::OpBranchConditional, {cond, then_lbl, merge_lbl});
-            pushInst(body_, spv::OpLabel, {then_lbl});
-            body();
-            pushInst(body_, spv::OpBranch, {merge_lbl});
-            pushInst(body_, spv::OpLabel, {merge_lbl});
-        };
-        const uint32_t ptr_ty = typePtr(spv::StorageClassPhysicalStorageBuffer, ty_u32_);
-        auto fetch_half = [&](uint32_t va, uint32_t first) {
-            const uint32_t device = emitTranslateGuestAddress(va, 64u);
-            selection(emitBinop(spv::OpINotEqual, ty_bool_, device, constU64(0u)), [&] {
-                for (uint32_t i = 0; i < 16; ++i)
-                {
-                    const uint32_t at = (i == 0u) ? device : emitBinop(spv::OpIAdd, u64, device, constU64(4u * i));
-                    const uint32_t val = allocId();
-                    pushInst(body_, spv::OpLoad, {ty_u32_, val, emitUnop(spv::OpConvertUToPtr, ptr_ty, at),
-                                                   spv::MemoryAccessAlignedMask, 4u});
-                    emitStore(word_vars[first + i], val);
-                }
-            });
-        };
-        selection(in_range, [&] {
-            fetch_half(addr, 0u);
-            selection(box32, [&] { fetch_half(emitSext48(emitBinop(spv::OpIAdd, u64, addr, constU64(64u))), 16u); });
-            std::array<uint32_t, 32> w{};
-            for (uint32_t i = 0; i < 32; ++i)
-            {
-                w[i] = emitLoad(ty_u32_, word_vars[i]);
-            }
-            const uint32_t tri_lbl = allocId();
-            const uint32_t box_lbl = allocId();
-            const uint32_t merge_lbl = allocId();
-            pushInst(body_, spv::OpSelectionMerge, {merge_lbl, 0u});
-            pushInst(body_, spv::OpBranchConditional, {is_tri, tri_lbl, box_lbl});
-            pushInst(body_, spv::OpLabel, {tri_lbl});
-            const auto tri_out = bvhTriangle(w, kind, valid, org, dir, return_ij);
-            for (uint32_t i = 0; i < 4; ++i)
-            {
-                emitStore(out_vars[i], tri_out[i]);
-            }
-            pushInst(body_, spv::OpBranch, {merge_lbl});
-            pushInst(body_, spv::OpLabel, {box_lbl});
-            std::array<uint32_t, 3> org_f{}, inv_f{};
-            for (uint32_t k = 0; k < 3; ++k)
-            {
-                org_f[k] = bvhFlush(org[k]);
-                inv_f[k] = bvhFlush(inv[k]);
-            }
-            const auto box_out = bvhBox(w, box32, valid, bvhFlush(p_ext), org_f, inv_f, grow_ulps, sort);
-            for (uint32_t i = 0; i < 4; ++i)
-            {
-                emitStore(out_vars[i], box_out[i]);
-            }
-            pushInst(body_, spv::OpBranch, {merge_lbl});
-            pushInst(body_, spv::OpLabel, {merge_lbl});
-        });
-        std::vector<uint32_t> res;
-        for (const uint32_t v : out_vars)
-        {
-            res.push_back(emitLoad(ty_u32_, v));
-        }
-        pushInst(body_, spv::OpReturnValue, {makeVector(ty_u32_, res)});
-        pushInst(body_, spv::OpFunctionEnd, {});
-        bvh_control_word_ += extra_functions_.size();
-        extra_functions_.insert(extra_functions_.end(), body_.begin(), body_.end());
-        std::swap(main_body, body_);
-        return bvh_fn_;
     }
 
     // A 48-bit GPU virtual address (V# / T# base) as a canonical 64-bit one: bit 47 extends upwards.

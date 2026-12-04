@@ -138,6 +138,33 @@ namespace ame::shader
     };
 
     // Optional device capabilities the emitter may use; the defaults suit any Vulkan 1.3 device.
+    // Ray tracing in a compute program (docs/native_raytracing.md): its image_bvh*_intersect_ray sites, and the
+    // XboxRayQuery traversal loops around them where the program went through TIR (tir::findTraversals).
+    struct RtCoverage
+    {
+        uint32_t sites{0};
+        uint32_t traversals{0};
+        uint32_t short_stack{0}; // traversals of the ShortStack header (the rest are HT)
+        uint32_t one_exit{0};    // traversals that leave to one block (tir::traversalExit)
+        uint32_t any_hit{0};     // traversals with buffer or image reads inside: any-hit code to keep
+        // Values the traversals export (tir::classifyLiveOuts, dead ones left out), those of no known kind, and the
+        // traversals whose exports are all of a known kind.
+        uint32_t live_outs{0};
+        uint32_t live_outs_unknown{0};
+        uint32_t classified{0};
+        // Intersect instructions in TIR, and those in no recognised traversal loop (each a lift work item).
+        uint32_t tir_sites{0};
+        uint32_t sites_outside{0};
+        // TargetFeatures::rt_native: traversals replaced by native ray queries (tir::liftTraversals; all of the
+        // program's or none), and why the program was not lifted (when lifted: the assumption the lift rests on,
+        // if any).
+        uint32_t lifted{0};
+        std::string lift_decline{};
+        // Lifted: the results follow the order in which the query presents candidates (tir::liftTraversals), so
+        // they may differ from the console's walk.
+        bool order_dependent{false};
+    };
+
     struct TargetFeatures
     {
         // 4 x 8-bit dot products as OpSDot/OpUDot(AccSat) (SPV_KHR_integer_dot_product, a required Vulkan 1.3
@@ -152,6 +179,9 @@ namespace ame::shader
         // fp32-denormal-flush mode (RADV); otherwise a compare-exchange loop reproduces the hardware semantics.
         bool atomic_float32_min_max{false};
         bool atomic_float64_min_max{false};
+        // 64-bit image atomics (image_atomic_* with DMASK 0x3, cmpswap 0xF) on R64ui images
+        // (VK_EXT_shader_image_atomic_int64 shaderImageInt64Atomics). Without it such programs fail to translate.
+        bool image_int64_atomics{false};
         // 64-wide subgroups (requiredSubgroupSize 64; AMD only). Without them a wave64 program runs on 32-wide
         // subgroups: compute and mesh invocations each carry two lanes of a wave (lane i in bank 0, lane i + 32
         // in bank 1, so a whole wave fits one subgroup and the workgroup has half as many invocations), and
@@ -179,6 +209,31 @@ namespace ame::shader
         // Without it they become storage buffers and the conversion is done in the shader, from the V# words the
         // runtime copies into the typed buffer table (lowerTypedBuffersToStorage, typed_buffer_table_layout).
         bool texel_buffers{true};
+        // 1- and 2-byte buffer stores (buffer / global_store_{byte,short}[_d16_hi], 8- and 16-bit typed buffer
+        // elements without texel buffers) as native 8- and 16-bit stores (storageBuffer8BitAccess and
+        // storageBuffer16BitAccess). Without it they are an OpAtomicAnd + OpAtomicOr pair on the containing dword,
+        // which in host memory over PCIe costs about four times a dword store.
+        bool narrow_stores{false};
+        // Measurement only (bench-shaders / validate-shaders --rt-cut): TIR replaces each XboxRayQuery traversal with
+        // a native ray query and placeholder results (tir::cutTraversalsForMeasurement). Never set by the runtime.
+        bool rt_cut_measure{false};
+        // Native ray tracing: programs whose XboxRayQuery traversals all lift (tir::liftTraversals) trace native
+        // acceleration structures through ray queries; the others keep the emulated walk. Off by default.
+        bool rt_native{false};
+        // Debugging only (ame-dev diff-rt): where TIR finds the world ray an XboxRayQuery traversal starts from, each
+        // invocation stores it at the loop head into the guest ray log (tir::logTraversalRays). Never set by the
+        // runtime.
+        bool rt_ray_log{false};
+        // For devices whose minStorageBufferOffsetAlignment is above 4 (NVIDIA: 16), where a storage buffer is bound
+        // from the aligned address at or below its V# base: every storage-buffer binding the runtime fills from a
+        // descriptor gets a typed buffer table entry whose word 3 holds the bytes between the two, and buffer
+        // addressing adds them (assignOffsetEntries). Off, only lowered typed buffers read that word, and other
+        // descriptor table and root bindings with such a base are left null.
+        bool ssbo_offset_entries{false};
+        // TIR keeps the selects that memory addresses are computed from where only the true side is read
+        // (tir::foldUnreadSelectSides folds the others). RADV: an LDS load whose address became a constant inside a
+        // large loop took NIR past 12 GiB (GenerateShadowMasksCheckerboard_SampleHairScreenSpace).
+        bool keep_address_selects{false};
     };
 
     constexpr uint8_t kShaderIrEnvironment = 0;
@@ -212,6 +267,8 @@ namespace ame::shader
         // Compute runtime ABI: mask initial EXEC with global_id < user_data[16..18] so DispatchX with
         // COMPUTE_DISPATCH_INITIATOR::USE_THREAD_DIMENSIONS (0x20) runs partial trailing waves accurately.
         bool compute_dispatch_thread_limits{false};
+        // programCodeHash of the program, recorded with each address-table miss (AME_ADDRESS_MISSES).
+        uint64_t program_tag{0};
     };
 
     struct CompiledSpirv
@@ -226,8 +283,12 @@ namespace ame::shader
         // Binding of the guest address table (ResourceBinding::is_address_table), UINT32_MAX when the program has
         // no raw global addresses.
         uint32_t address_table_binding{UINT32_MAX};
+        // Binding of the acceleration structure table (ResourceBinding::is_as_table), UINT32_MAX unless the program's
+        // traversals were lifted to native ray queries (rt.lifted).
+        uint32_t as_table_binding{UINT32_MAX};
         // Binding of the typed buffer table (ResourceBinding::is_typed_buffer_table), UINT32_MAX without one.
         uint32_t typed_buffer_table_binding{UINT32_MAX};
+        uint32_t typed_table_entries{0}; // entries of that table (ResourcePlan::typedTableEntries)
         // requiredSubgroupSize the module was written against (full subgroups when localSize[0] is a multiple),
         // and the LocalSize it declares (halved for dual-bank wave64).
         uint32_t subgroup_size{32};
@@ -244,7 +305,12 @@ namespace ame::shader
         bool simt{false};
         bool tir{false};           // translated through the typed per-thread IR (AME_SHADER_IR_CS)
         std::string tir_decline{}; // why the IR path was not taken (empty when it was, or was not tried)
+        RtCoverage rt{};
     };
+
+    // The plan transforms `features` call for (lowerTypedBuffersToStorage, assignOffsetEntries), in the order the
+    // emitter and the runtime both apply them; applying them again changes nothing.
+    void lowerPlanForTarget(ResourcePlan& plan, const TargetFeatures& features);
 
     std::optional<CompiledSpirv> compileGfx10Compute(std::span<const uint32_t> code,
                                                         const CompileOptions& opts = {},
@@ -260,12 +326,8 @@ namespace ame::shader
         CompiledSpirv spirv{};
         ResourcePlan plan{};
     };
+    // `image_classes`: bindings declared with another sampled type than inferImageClasses gives them.
     std::optional<CompiledCompute> compileXboxCompute(const NativeProgram& program, std::string* error = nullptr,
-                                                         const TargetFeatures& features = {});
-
-    // The environment variables the translator reads (every std::getenv under src/shader must be listed), and their
-    // current values as "NAME=value" lines ("NAME" alone when unset). Persistent translation results are keyed on
-    // the latter.
-    std::span<const std::string_view> translatorEnvironmentVariables() noexcept;
-    std::string translatorEnvironment();
+                                                         const TargetFeatures& features = {},
+                                                         const ImageClasses& image_classes = {});
 } // namespace ame::shader

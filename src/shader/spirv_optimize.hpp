@@ -24,9 +24,9 @@ namespace ame::shader
     std::optional<SpirvOptimizeOptions> parseSpirvOptimizeOptions(std::string_view spec,
                                                                        std::string* error = nullptr);
 
-    // The options compile_* apply, read once from AME_SPIRV_OPT; unset means off (an invalid value logs and also
-    // disables the pass).
-    const SpirvOptimizeOptions& driverSpirvOptimizeOptions();
+    // The options compile_* apply, from AME_SPIRV_OPT; unset means off (an invalid value logs and also disables the
+    // pass).
+    SpirvOptimizeOptions driverSpirvOptimizeOptions();
 
     // Runs the passes on a module. Float folding is disabled for the whole module, so results stay bit-exact
     // (see the .cpp). Returns nullopt, with the optimizer's diagnostics in `error`, if a pass fails.

@@ -4,6 +4,8 @@
 
 #include "xbox/hle_com.hpp"
 
+#include <string>
+
 namespace ame::xbox
 {
     constexpr Guid kGameSaveProvider{0x704c3f58, 0xe629, 0x4cc2, {0xb1, 0x97, 0x30, 0x51, 0x1b, 0x99, 0x6f, 0xe2}};
@@ -25,6 +27,17 @@ namespace ame::xbox
     HleObject* xdisplayHdrRuntimeObject();     // XDisplayTryEnableHdrMode
     HleObject* xdisplayTimeoutRuntimeObject(); // XDisplay{Acquire,Close}TimeoutDeferral*
 
+    constexpr Guid kStoreProvider{0x0dd112ac, 0x7c24, 0x448c, {0xb9, 0x2b, 0x39, 0x60, 0xfb, 0x5b, 0xd3, 0x0c}};
+    // As GTA 6 asks for them: the second serves only its XStoreAcquireLicenseForDurables* calls, through the same
+    // slots.
+    constexpr Guid kStoreIid2026{0xb09d803c, 0x2414, 0x4a05, {0x82, 0xc6, 0x66, 0xdf, 0xdc, 0x9e, 0x9a, 0x44}};
+    constexpr Guid kStoreDurablesIid{0x2d42fea5, 0xe71d, 0x4b76, {0x97, 0xcd, 0xc5, 0x0a, 0xfb, 0xb3, 0xae, 0x5d}};
+
+    HleObject* xstoreRuntimeObject(); // XStore*
+
     // True for an XUserHandle the XUser area handed out.
     bool xuserIsValidHandle(const void* user) noexcept;
+
+    // XPackageGetCurrentProcessPackageIdentifier's answer.
+    std::string xpackageCurrentIdentifier();
 } // namespace ame::xbox

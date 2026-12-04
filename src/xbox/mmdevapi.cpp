@@ -4,6 +4,8 @@
 #include "xbox/hle_modules.hpp"
 #include "xbox/wave_format.hpp"
 
+#include "common/config.hpp"
+#include "nt/guest_clock.hpp"
 #include "nt/nt_structs.hpp"
 #include "platform/host_audio.hpp"
 
@@ -485,8 +487,8 @@ namespace ame::xbox
             static EndpointCapture* get()
             {
                 static EndpointCapture* c = [] {
-                    const char* path = std::getenv("AME_AUDIO_CAPTURE");
-                    return path && *path ? new EndpointCapture(path) : nullptr;
+                    const std::string& path = ame::config().xbox.audio_capture;
+                    return path.empty() ? nullptr : new EndpointCapture(path.c_str());
                 }();
                 return c && c->file_ ? c : nullptr;
             }
@@ -676,6 +678,24 @@ namespace ame::xbox
             return table.data();
         }
 
+        // A pass of silence for the host output and the capture in place of the title's while guest time is paused:
+        // the device stays fed and the title renders no pass, so its audio does not advance.
+        void silentPass()
+        {
+            static const std::array<float, kFramesPerPass> silence{};
+            if (EndpointCapture* capture = EndpointCapture::get())
+            {
+                capture->write(silence.data(), silence.data(), kFramesPerPass);
+            }
+            platform::HostAudioOutput* out = environment().audio;
+            if (!out || out->queuedFrames() > 10 * kFramesPerPass)
+            {
+                return;
+            }
+            const std::vector<float> frames(size_t{kFramesPerPass} * out->format().channels, 0.0f);
+            out->write(frames.data(), kFramesPerPass);
+        }
+
         uint64_t AME_WINABI clockMainImpl()
         {
             auto& c = clock();
@@ -699,6 +719,13 @@ namespace ame::xbox
                 {
                     // Fell behind (debugger, host stall): skip the missed passes rather than bursting them.
                     next = now + kPassPeriod;
+                }
+                if (nt::guestTimeline().paused())
+                {
+                    lock.unlock();
+                    silentPass();
+                    lock.lock();
+                    continue;
                 }
                 std::vector<uint64_t> events;
                 events.reserve(c.streams.size());

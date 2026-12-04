@@ -6,3 +6,6 @@ EXPORTS
     XMemAllocatePhysicalPages
     XMemFreePhysicalPages
     XMemMapPhysicalPages
+    XMemAllocDefault
+    XMemFreeDefault
+    XMemSetAllocationHooks

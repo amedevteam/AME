@@ -1,6 +1,7 @@
 // Host input without a display: InputHub snapshots, SDL event translation from synthetic events, and the
 // host state -> GameInput mapping.
 
+#include "check.hpp"
 #include "platform/host_input.hpp"
 #include "platform/host_input_script.hpp"
 #include "xbox/gameinput.hpp"
@@ -22,18 +23,6 @@
 
 namespace
 {
-    int g_failures = 0;
-
-#define CHECK(expr)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(expr))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, __LINE__, #expr);                       \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
-
     using namespace ame;
     using platform::InputDeviceKind;
     using platform::inputKindBit;

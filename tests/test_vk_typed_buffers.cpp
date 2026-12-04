@@ -3,6 +3,7 @@
 // agree up to the V# swizzle. Lanes past NUM_RECORDS read 0 and drop stores; unaligned V# bases must work.
 // Skips (77) without Vulkan.
 
+#include "common/config.hpp"
 #include "shader/compiler.hpp"
 #include "shader/gfx10_isa.hpp"
 #include "shader/resource_tracker.hpp"
@@ -395,10 +396,7 @@ int main()
 {
     std::string err;
     xbox::d3d12::VkConfig config{};
-    if (const char* device = std::getenv("AME_VK_DEVICE"))
-    {
-        config.preferred_device = device;
-    }
+    config.preferred_device = ame::config().vk.device;
     auto vk = xbox::d3d12::VkBackend::create(config, &err);
     if (!vk)
     {

@@ -529,7 +529,7 @@ namespace ame::rdna2_oracle
                                (0u << 6) |           // SGPRS [9:6] (fixed allocation on GFX10)
                                (0xC0u << 12) |       // FLOAT_MODE [19:12] (IEEE RTE, fp16/64 denorm preserve)
                                (1u << 21) |          // DX10_CLAMP
-                               (1u << 23) |          // IEEE_MODE
+                               (params.ieee_mode ? (1u << 23) : 0u) | // IEEE_MODE
                                (1u << 29) |          // WGP_MODE (GFX10+)
                                (1u << 30) |          // MEM_ORDERED (GFX10+)
                                (1u << 31);           // FWD_PROGRESS (GFX10+)

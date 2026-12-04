@@ -76,6 +76,17 @@ namespace ame::xbox
         registerSystemDllExports(*this);
         registerUser32Exports(*this);
         registerFidelityfxExports(*this);
+        registerBvhBuilderExports(*this);
+    }
+
+    void HleRegistry::keepPackageOriginal(std::string_view dll, std::string_view alias)
+    {
+        auto& mod = exports_[lower(dll)];
+        if (mod.display_name.empty())
+        {
+            mod.display_name = std::string(dll);
+        }
+        mod.package_original_alias = std::string(alias);
     }
 
     void HleRegistry::registerExport(std::string_view dll, std::string_view symbol, uint64_t fn_addr,
@@ -360,6 +371,12 @@ namespace ame::xbox
                 const std::string pkg_path = pkg_dir + "\\" + mod.display_name;
                 if (auto existing = fs.resolve(pkg_path); existing && existing->exists && !existing->is_directory)
                 {
+                    if (!mod.package_original_alias.empty())
+                    {
+                        fs.mountPath(dir + "\\" + mod.package_original_alias, existing->host_path);
+                        AME_LOG_INFO("xbox", "Package DLL %s stays loadable as %s", pkg_path.c_str(),
+                                     mod.package_original_alias.c_str());
+                    }
                     fs.mountPath(pkg_path, host_path);
                     AME_LOG_INFO("xbox", "Shadowing package DLL %s with synthesized HLE image", pkg_path.c_str());
                 }

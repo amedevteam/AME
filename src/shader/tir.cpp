@@ -1,5 +1,7 @@
 #include "shader/tir.hpp"
 
+#include "common/config.hpp"
+
 #include <spirv/unified1/spirv.hpp>
 
 #include <algorithm>
@@ -45,6 +47,7 @@ namespace ame::shader::tir
             case Op::spv: return "spv";
             case Op::glsl: return "glsl";
             case Op::mul_legacy: return "mul_legacy";
+            case Op::rdna_f32: return "rdna_f32";
             case Op::user_data: return "user_data";
             case Op::vertex_id: return "vertex_id";
             case Op::instance_id: return "instance_id";
@@ -79,6 +82,12 @@ namespace ame::shader::tir
             case Op::guest_load: return "guest_load";
             case Op::guest_store: return "guest_store";
             case Op::bvh: return "bvh";
+            case Op::rq_trace: return "rq_trace";
+            case Op::rq_init: return "rq_init";
+            case Op::rq_proceed: return "rq_proceed";
+            case Op::rq_confirm: return "rq_confirm";
+            case Op::rq_terminate: return "rq_terminate";
+            case Op::rq_get: return "rq_get";
             case Op::lane_id: return "lane_id";
             case Op::ballot: return "ballot";
             case Op::any: return "any";
@@ -86,8 +95,61 @@ namespace ame::shader::tir
             case Op::first_lane: return "first_lane";
             case Op::shuffle: return "shuffle";
             case Op::reduce: return "reduce";
+            case Op::xchg: return "xchg";
             }
             return "?";
+        }
+
+        bool isRayQueryOp(Op op) noexcept
+        {
+            switch (op)
+            {
+            case Op::rq_trace:
+            case Op::rq_init:
+            case Op::rq_proceed:
+            case Op::rq_confirm:
+            case Op::rq_terminate:
+            case Op::rq_get:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        // Operand and result types of a ray query op (tir.hpp); nullptr when they fit.
+        const char* checkRayQuery(const Function& fn, const Inst& in)
+        {
+            auto type_of = [&](size_t i) { return fn.insts[in.operands[i]].type; };
+            const bool init = in.op == Op::rq_trace || in.op == Op::rq_init;
+            if (in.operands.size() != (init ? 13u : 1u)) return "operand count";
+            if (type_of(0) != kB1) return "predicate is not b1";
+            if (init)
+            {
+                for (size_t i = 1; i < 5; ++i)
+                {
+                    if (type_of(i) != kU32 && type_of(i) != kI32) return "TLAS address, flags or mask is not an integer";
+                }
+                for (size_t i = 5; i < 13; ++i)
+                {
+                    if (type_of(i) != kF32) return "ray component is not f32";
+                }
+            }
+            Type want = kVoid;
+            if (in.op == Op::rq_proceed) want = kB1;
+            if (in.op == Op::rq_get)
+            {
+                switch (static_cast<RqGet>(in.b))
+                {
+                case RqGet::t:
+                case RqGet::bary_u:
+                case RqGet::bary_v:
+                    want = kF32;
+                    break;
+                case RqGet::front_face: want = kB1; break;
+                default: want = kU32; break;
+                }
+            }
+            return in.type == want ? nullptr : "result type";
         }
     } // namespace
 
@@ -273,6 +335,80 @@ namespace ame::shader::tir
         }
     }
 
+    Dominators::Dominators(const Function& fn)
+    {
+        const auto n = static_cast<uint32_t>(fn.blocks.size());
+        rpo_index.assign(n, kNone);
+        idom.assign(n, kNone);
+        children.assign(n, {});
+        if (n == 0u) return;
+        std::vector<uint8_t> seen(n, 0u);
+        std::vector<std::pair<uint32_t, uint32_t>> stack{{0u, 0u}};
+        seen[0] = 1u;
+        std::vector<uint32_t> post;
+        while (!stack.empty())
+        {
+            auto& [u, i] = stack.back();
+            if (i < 2u)
+            {
+                const uint32_t s = fn.blocks[u].succ[i++];
+                if (s != kNone && seen[s] == 0u)
+                {
+                    seen[s] = 1u;
+                    stack.emplace_back(s, 0u);
+                }
+                continue;
+            }
+            post.push_back(u);
+            stack.pop_back();
+        }
+        rpo.assign(post.rbegin(), post.rend());
+        for (uint32_t i = 0; i < rpo.size(); ++i) rpo_index[rpo[i]] = i;
+        idom[0] = 0;
+        bool changed = true;
+        while (changed)
+        {
+            changed = false;
+            for (size_t k = 1; k < rpo.size(); ++k)
+            {
+                const uint32_t b = rpo[k];
+                uint32_t nd = kNone;
+                for (const uint32_t p : fn.blocks[b].preds)
+                {
+                    if (rpo_index[p] == kNone || idom[p] == kNone) continue;
+                    nd = (nd == kNone) ? p : intersect(p, nd);
+                }
+                if (nd != idom[b])
+                {
+                    idom[b] = nd;
+                    changed = true;
+                }
+            }
+        }
+        for (size_t k = 1; k < rpo.size(); ++k)
+        {
+            const uint32_t b = rpo[k];
+            if (idom[b] != kNone) children[idom[b]].push_back(b);
+        }
+    }
+
+    uint32_t Dominators::intersect(uint32_t a, uint32_t b) const
+    {
+        while (a != b)
+        {
+            while (rpo_index[a] > rpo_index[b]) a = idom[a];
+            while (rpo_index[b] > rpo_index[a]) b = idom[b];
+        }
+        return a;
+    }
+
+    bool Dominators::dominates(uint32_t a, uint32_t b) const
+    {
+        if (rpo_index[a] == kNone || rpo_index[b] == kNone) return false;
+        while (rpo_index[b] > rpo_index[a]) b = idom[b];
+        return a == b;
+    }
+
     bool hasSideEffects(const Inst& inst) noexcept
     {
         switch (inst.op)
@@ -288,7 +424,13 @@ namespace ame::shader::tir
         case Op::barrier:
         case Op::exit_unless:
         case Op::lds_sync:
+        case Op::xchg:
         case Op::guest_store:
+        case Op::rq_trace:
+        case Op::rq_init:
+        case Op::rq_proceed:
+        case Op::rq_confirm:
+        case Op::rq_terminate:
             return true;
         case Op::image:
             return (inst.d & kWritesMemory) != 0u;
@@ -348,13 +490,15 @@ namespace ame::shader::tir
                     out += scalarName(in.type.scalar);
                     if (in.type.lanes > 1u) out += "x" + std::to_string(in.type.lanes);
                 }
-                if (in.op == Op::spv || in.op == Op::glsl || in.op == Op::user_data || in.op == Op::output ||
+                if (in.op == Op::spv || in.op == Op::glsl || in.op == Op::rdna_f32 || in.op == Op::user_data ||
+                    in.op == Op::output ||
                     in.op == Op::buf_load || in.op == Op::buf_store || in.op == Op::typed_load ||
                     in.op == Op::typed_store || in.op == Op::attr ||
-                    in.op == Op::frag_coord)
+                    in.op == Op::frag_coord || isRayQueryOp(in.op))
                 {
                     out += " #" + std::to_string(in.a);
                 }
+                if (in.op == Op::rq_get) out += " " + std::to_string(in.b) + (in.c != 0u ? " committed" : " candidate");
                 for (const uint32_t o : in.operands) out += " " + val(o);
                 for (const uint32_t l : in.lits) out += " !" + std::to_string(l);
                 out += '\n';
@@ -382,11 +526,15 @@ namespace ame::shader::tir
         {
             const Block& b = fn.blocks[bi];
             if (!b.reachable) continue;
+            bool past_phis = false;
             for (const uint32_t v : b.insts)
             {
                 const Inst& in = fn.insts[v];
                 if (in.op == Op::nop) continue;
                 if (in.block != bi) return "%" + std::to_string(v) + " listed in the wrong block";
+                // Passes find a block's phis as its leading instructions.
+                if (in.op == Op::phi && past_phis) return "phi %" + std::to_string(v) + " after a non-phi";
+                past_phis = past_phis || in.op != Op::phi;
                 for (const uint32_t o : in.operands)
                 {
                     if (o == 0u || o >= n || fn.insts[o].op == Op::nop)
@@ -404,6 +552,13 @@ namespace ame::shader::tir
                     for (const uint32_t o : in.operands)
                     {
                         if (fn.insts[o].type != in.type) return "phi %" + std::to_string(v) + " operand type mismatch";
+                    }
+                }
+                if (isRayQueryOp(in.op))
+                {
+                    if (const char* bad = checkRayQuery(fn, in); bad != nullptr)
+                    {
+                        return std::string(opName(in.op)) + " %" + std::to_string(v) + ": " + bad;
                     }
                 }
                 if (in.op == Op::spv && in.a == spv::OpSelect && in.operands.size() == 3u &&
@@ -429,36 +584,40 @@ namespace ame::shader::tir
         case Op::first_lane:
         case Op::shuffle:
         case Op::reduce:
+        case Op::xchg:
             return true;
         default:
             return false;
         }
     }
 
+    uint32_t reduceIdentity(uint32_t op) noexcept
+    {
+        switch (op)
+        {
+        case spv::OpGroupNonUniformBitwiseAnd:
+        case spv::OpGroupNonUniformUMin: return 0xFFFFFFFFu;
+        case spv::OpGroupNonUniformSMin: return 0x7FFFFFFFu;
+        case spv::OpGroupNonUniformSMax:
+        case spv::OpGroupNonUniformFAdd: return 0x80000000u; // -0.0f
+        case spv::OpGroupNonUniformFMin: return 0x7F800000u;
+        case spv::OpGroupNonUniformFMax: return 0xFF800000u;
+        default: return 0u;
+        }
+    }
+
     bool computeByEnvironment()
     {
-        static const bool on = [] {
-            const char* v = std::getenv("AME_SHADER_IR_CS");
-            return v != nullptr && v[0] == '1';
-        }();
-        return on;
+        return ame::config().shader.ir_cs;
     }
 
     bool quadControlFlowByEnvironment()
     {
-        static const bool on = [] {
-            const char* v = std::getenv("AME_SHADER_IR_QUAD");
-            return v != nullptr && v[0] == '1';
-        }();
-        return on;
+        return ame::config().shader.ir_quad;
     }
 
     bool enabledByEnvironment()
     {
-        static const bool on = [] {
-            const char* v = std::getenv("AME_SHADER_IR");
-            return v != nullptr && std::strcmp(v, "0") != 0 && v[0] != '\0';
-        }();
-        return on;
+        return ame::config().shader.ir;
     }
 } // namespace ame::shader::tir

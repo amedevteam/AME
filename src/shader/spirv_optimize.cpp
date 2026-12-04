@@ -1,5 +1,6 @@
 #include "shader/spirv_optimize.hpp"
 
+#include "common/config.hpp"
 #include "common/log.hpp"
 
 #include <spirv-tools/optimizer.hpp>
@@ -7,6 +8,7 @@
 
 #include <array>
 #include <cstdlib>
+#include <mutex>
 
 namespace ame::shader
 {
@@ -82,24 +84,29 @@ namespace ame::shader
         return out;
     }
 
-    const SpirvOptimizeOptions& driverSpirvOptimizeOptions()
+    SpirvOptimizeOptions driverSpirvOptimizeOptions()
     {
-        static const SpirvOptimizeOptions opts = [] {
-            // Off unless asked for: RADV's compile cost barely depends on the words the passes remove (~4% fewer
-            // driver instructions), while the passes themselves cost about 40% of a large module's driver compile.
-            const char* v = std::getenv("AME_SPIRV_OPT");
-            if (v == nullptr || v[0] == '\0') v = "0";
+        // Off unless asked for: RADV's compile cost barely depends on the words the passes remove (~4% fewer driver
+        // instructions), while the passes themselves cost about 40% of a large module's driver compile. Parsed again
+        // only when the setting changes (a ConfigOverride in the offline tools and tests).
+        static std::mutex mutex;
+        static std::string parsed_text;
+        static std::optional<SpirvOptimizeOptions> parsed;
+        const std::string& text = ame::config().shader.spirv_opt;
+        std::lock_guard lock(mutex);
+        if (!parsed || text != parsed_text)
+        {
             std::string err;
-            auto parsed = parseSpirvOptimizeOptions(v, &err);
+            parsed = parseSpirvOptimizeOptions(text, &err);
             if (!parsed)
             {
                 AME_LOG_WARN("shader", "AME_SPIRV_OPT: %s; SPIR-V optimization disabled", err.c_str());
                 parsed = SpirvOptimizeOptions{};
                 parsed->enabled = false;
             }
-            return *parsed;
-        }();
-        return opts;
+            parsed_text = text;
+        }
+        return *parsed;
     }
 
     std::optional<std::vector<uint32_t>> optimizeSpirv(std::span<const uint32_t> words,

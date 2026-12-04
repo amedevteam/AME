@@ -2,6 +2,7 @@
 // streams from AME_OPUS_SAMPLES (a directory of .opusawc files: 2 KB blocks of u16 length-prefixed packets)
 // decode without bad packets (AME_OPUS_WAV_OUT writes their decodes as WAVs). Skips without libopus.
 
+#include "check.hpp"
 #include "xbox/wave_format.hpp"
 #include "xbox/xapu_opus.hpp"
 
@@ -25,18 +26,6 @@
 namespace
 {
     namespace xapu = ame::xbox::xapu;
-
-    int g_failures = 0;
-
-#define CHECK(cond)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(cond))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);                                     \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
 
     void testSineRoundTrip()
     {

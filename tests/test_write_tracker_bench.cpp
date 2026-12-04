@@ -1,8 +1,10 @@
 // platform::WriteTracker at the scale of a streaming title: tens of thousands of texture watches (4 KiB - 64 MiB,
 // some split into page lists, a third with an alias view) over two views of one section registered like xmem's.
 // Times watchBatch, watch, rearmBatch, harvest, markWritten, noteProducerWrites, takeWritten and unwatch, and how
-// long a loader thread waits in markWritten while another thread re-arms and harvests. Prints the numbers; fails
-// only when a watch cannot be made. Skips (77) without uffd_wp tracking. AME_WT_BENCH_WATCHES sets the count
+// long a loader thread waits in markWritten while another thread re-arms and harvests, and harvests that mostly find
+// nothing written (AME_HARVEST_FAULT_GATE=0 for the walk every time), and harvests with watches their consumer leaves
+// pending, handed out every time or once (the cursor). Prints the numbers; fails only when a watch
+// cannot be made. Skips (77) without uffd_wp tracking. AME_WT_BENCH_WATCHES sets the count
 // (default 40000).
 
 #include "platform/host_vm.hpp"
@@ -15,6 +17,7 @@
 #include <cstdlib>
 #include <random>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -197,6 +200,85 @@ int main()
         }
     }
     report("harvest (300 dirty textures)", harvest_ms, kRounds);
+
+    // As in a title's frame, most harvests find nothing written: one in ten follows a write to one texture.
+    constexpr int kQuietRounds = 200;
+    double quiet_ms = 0.0;
+    const uint64_t skipped_before = tracker.counters().harvests_skipped;
+    for (int round = 0; round < kQuietRounds; ++round)
+    {
+        if (round % 10 == 0)
+        {
+            dirtySome(1);
+        }
+        t0 = nowMs();
+        tracker.harvest(pending);
+        quiet_ms += nowMs() - t0;
+        for (const WriteTracker::WatchId id : pending)
+        {
+            tracker.takePending(id);
+        }
+    }
+    report("harvest (one in ten after a write)", quiet_ms, kQuietRounds);
+    std::printf("  %-34s %10llu of %d\n", "  of which skipped (fault gate)",
+                static_cast<unsigned long long>(tracker.counters().harvests_skipped - skipped_before), kQuietRounds);
+
+    // Watches their consumer leaves pending (images waiting for their upload, with reported writes kept as spans), as
+    // the image cache marks a harvest's watches: handed out on every harvest, or only once after they were written.
+    {
+        std::unordered_map<WriteTracker::WatchId, bool> stuck; // by_watch_'s lookup; true: left pending
+        for (size_t i = 0; i < count; ++i)
+        {
+            stuck.emplace(textures[i].id, false);
+        }
+        for (size_t i = 0; i < count / 5; ++i)
+        {
+            const Texture& t = textures[rng() % count];
+            tracker.keepWrittenSpans(t.id);
+            tracker.noteProducerWrites(std::span(&t.ranges[0], 1));
+            stuck[t.id] = true;
+        }
+        auto run = [&](bool with_cursor) {
+            uint64_t cursor = 0;
+            size_t handed = 0;
+            const double s = nowMs();
+            for (int round = 0; round < kQuietRounds; ++round)
+            {
+                if (round % 10 == 0)
+                {
+                    dirtySome(1);
+                }
+                tracker.harvest(pending, nullptr, with_cursor ? &cursor : nullptr);
+                handed += pending.size();
+                for (const WriteTracker::WatchId id : pending)
+                {
+                    const auto it = stuck.find(id);
+                    if (it == stuck.end() || (with_cursor && it->second))
+                    {
+                        continue;
+                    }
+                    tracker.takePending(id);
+                }
+            }
+            report(with_cursor ? "harvest + marking, cursor" : "harvest + marking, every pending", nowMs() - s,
+                   kQuietRounds);
+            std::printf("  %-34s %10.1f per harvest\n", "  watches handed out", double(handed) / kQuietRounds);
+        };
+        std::printf("  (%zu watches left pending)\n", std::count_if(stuck.begin(), stuck.end(),
+                                                                     [](const auto& e) { return e.second; }));
+        run(false);
+        run(true);
+        // Uploaded: the spans taken, then the flag.
+        std::vector<ame::CoveredSpan> spans;
+        for (const auto& [id, left] : stuck)
+        {
+            if (left)
+            {
+                tracker.takeWrittenSpans(id, tracker.writerVersion(), spans);
+                tracker.takePending(id);
+            }
+        }
+    }
 
     double rearm_ms = 0.0;
     for (int round = 0; round < kRounds; ++round)

@@ -1,5 +1,6 @@
 // d3d12_xs present overlay: PSO compile counters under concurrent creation and overlay show / hide timing.
 
+#include "check.hpp"
 #include "xbox/d3d12/overlay.hpp"
 
 #include <atomic>
@@ -9,18 +10,6 @@
 
 namespace
 {
-    int g_failures = 0;
-
-#define CHECK(expr)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(expr))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, __LINE__, #expr);                       \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
-
     namespace d3d = ame::xbox::d3d12;
     using Clock = std::chrono::steady_clock;
     using std::chrono::milliseconds;
@@ -120,17 +109,38 @@ namespace
         notifs.clear();
         CHECK(notifs.update(t0 + milliseconds(20001)).empty());
     }
+
+    // Which frames each AME_COMPILE_HOLD mode holds at PresentX.
+    void testHoldPolicy()
+    {
+        using d3d::CompileHoldMode;
+        // Loading screens draw 1-30 a frame, world frames thousands.
+        constexpr uint64_t kLoadingScreen = 7;
+        constexpr uint64_t kWorld = 5000;
+        CHECK(d3d::holdsAtPresent(CompileHoldMode::loading, 0)); // before the first frame is processed
+        CHECK(d3d::holdsAtPresent(CompileHoldMode::loading, kLoadingScreen));
+        CHECK(d3d::holdsAtPresent(CompileHoldMode::loading, d3d::kWorldFrameDraws - 1));
+        CHECK(!d3d::holdsAtPresent(CompileHoldMode::loading, d3d::kWorldFrameDraws));
+        CHECK(!d3d::holdsAtPresent(CompileHoldMode::loading, kWorld));
+        CHECK(!d3d::holdsAtPresent(CompileHoldMode::scene, kLoadingScreen));
+        CHECK(d3d::holdsAtPresent(CompileHoldMode::scene, kWorld));
+        CHECK(d3d::holdsAtPresent(CompileHoldMode::always, kLoadingScreen));
+        CHECK(d3d::holdsAtPresent(CompileHoldMode::always, kWorld));
+        CHECK(!d3d::holdsAtPresent(CompileHoldMode::off, kLoadingScreen));
+        CHECK(!d3d::holdsAtPresent(CompileHoldMode::off, kWorld));
+    }
 } // namespace
 
 int main()
 {
     testCounters();
     testOverlayTiming();
+    testHoldPolicy();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "[FAIL] %d overlay checks failed\n", g_failures);
         return 1;
     }
-    std::printf("[PASS] PSO compile counters and overlay timing\n");
+    std::printf("[PASS] PSO compile counters, overlay timing and the compile hold policy\n");
     return 0;
 }

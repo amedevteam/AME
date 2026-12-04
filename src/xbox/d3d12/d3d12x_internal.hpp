@@ -7,6 +7,7 @@
 #include "shader/xbox_container.hpp"
 #include "xbox/d3d12/bindless_heap.hpp"
 #include "xbox/d3d12/d3d12x_slots.hpp"
+#include "xbox/d3d12/raw_cells.hpp"
 #include "xbox/d3d12/d3d12x_types.hpp"
 #include "xbox/d3d12/translation_cache.hpp"
 #include "xbox/d3d12/vk_backend.hpp"
@@ -22,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -407,6 +409,17 @@ namespace ame::xbox::d3d12
     {
         void operator()(TextureBlitState* state) const noexcept;
     };
+    struct IndirectState; // command_indirect.cpp
+    struct IndirectStateDeleter
+    {
+        void operator()(IndirectState* state) const noexcept;
+    };
+
+    struct NativeRtState; // native_rt.cpp
+    struct NativeRtStateDeleter
+    {
+        void operator()(NativeRtState* state) const noexcept;
+    };
 
     struct Device : Object<DeviceFields>
     {
@@ -445,6 +458,9 @@ namespace ame::xbox::d3d12
         void releaseSpillChunks(std::vector<std::unique_ptr<SpillChunk>> chunks);
         std::unique_ptr<VkImageCache> images{}; // shadow images of textures / targets (vk_images.hpp)
         std::unique_ptr<TextureBlitState, TextureBlitStateDeleter> blit_state{}; // lazy compute blit fallback
+        // ExecuteIndirect as generated commands: the record expansion shader and the indirect commands layouts.
+        std::unique_ptr<IndirectState, IndirectStateDeleter> indirect_state{};
+        std::unique_ptr<NativeRtState, NativeRtStateDeleter> native_rt{}; // native acceleration structures
         std::unique_ptr<BindlessHeapSystem> bindless{}; // whole-heap bindless descriptor pools & indirection tables
         std::map<uint64_t, ResourceDesc> textures{}; // live texture resources by VA (mutex), for T# decoding
         // Live buffer resources by VA (mutex): what raw global addresses may reach, imported before a program with
@@ -455,9 +471,15 @@ namespace ame::xbox::d3d12
             bool import_failed{false};
         };
         std::map<uint64_t, BufferRange> buffers{};
+        // 64 MiB cells of guest memory raw addresses stored in memory reach (raw_cells.hpp; its own leaf lock):
+        // address-table writes cover their dirty parts.
+        raw_cells::CellSet raw_cells{};
+        uint64_t imported_raw_cells_generation{~uint64_t{0}};
+        std::mutex raw_cover_mutex{}; // one coverage pass at a time (outermost: taken with no other lock held)
         // Bumped (mutex) when buffers or descriptor_heaps change. Address-table writes import them only when this
-        // or the backend's import generation moved since the last time they did.
-        uint64_t memory_generation{0};
+        // or the backend's import generation moved since the last time they did. Atomic so that bindless syncs can
+        // check it without the device lock.
+        std::atomic<uint64_t> memory_generation{0};
         uint64_t imported_memory_generation{~uint64_t{0}};
         uint64_t imported_backend_generation{~uint64_t{0}};
         // The shape of the image at `va` for a view: the texture resource there, else what the T# implies.
@@ -483,8 +505,13 @@ namespace ame::xbox::d3d12
         bool isKnownTexture(uint64_t va);
         // True when [va, va + size) lies inside GPU-visible guest memory (XMem, live buffers, or descriptor heaps).
         bool isGpuAddressMapped(uint64_t va, uint64_t size);
+        // The longest prefix of [va, va + size) inside GPU-visible guest memory, in whole pages past the first
+        // (0 when `va` itself is not mapped).
+        uint64_t mappedPrefix(uint64_t va, uint64_t size);
         // Remaining bytes from `va` to the end of the live registered D3D12 buffer containing `va` (0 if none).
         uint64_t bufferTailAt(uint64_t va);
+        // The live registered D3D12 buffer containing `va`, as [base, base + size); false if none.
+        bool bufferRangeAt(uint64_t va, uint64_t& base, uint64_t& size);
         // Sorted, merged [start, end) byte ranges of live BUFFER resources overlapping [va, va + size), plus the
         // current memory_generation snapshot under `mutex`.
         uint64_t bufferSubrangesOverlapping(uint64_t va, uint64_t size,
@@ -498,6 +525,10 @@ namespace ame::xbox::d3d12
         SingleFlightCache<Md5Digest, std::shared_ptr<const TranslatedCompute>, Md5DigestHash>
             compute_program_translations{};
         TranslationCache translation_store{}; // translation results across runs (graphics and compute)
+        // The image class sets programs needed shader variants for, by the key of the program's default
+        // translation (knownImageVariants); kept in translation_store as well.
+        std::mutex image_variant_mutex{};
+        std::unordered_map<Md5Digest, std::vector<shader::ImageClasses>, Md5DigestHash> image_variants{};
         SingleFlightCache<uint64_t, std::shared_ptr<GraphicsShader>> shader_objects{};
         // Driver compiles of graphics stages, shared by every shader object with the same final code and create info.
         SingleFlightCache<uint64_t, std::shared_ptr<AsyncShader>> graphics_shader_code{};
@@ -518,6 +549,13 @@ namespace ame::xbox::d3d12
         std::atomic<VkPipelineLayout> shared_graphics_pipeline_layout{VK_NULL_HANDLE};
         VkQueryPool timestamps{VK_NULL_HANDLE}; // ring shared by all queues (timestampPool())
         std::atomic<uint32_t> next_timestamp{0};
+        // Query segments (command_queries.cpp): occlusion and pipeline statistics pools a submission takes and gives
+        // back once it completes, and query_sum.comp. Never destroyed.
+        std::mutex query_mutex{};
+        std::array<std::vector<VkQueryPool>, 2> query_segment_pools{};
+        VkPipelineLayout query_sum_layout{VK_NULL_HANDLE};
+        VkShaderEXT query_sum_shader{VK_NULL_HANDLE};
+        bool query_sum_tried{false};
         // Translation counters, logged with the PresentX rate.
         std::atomic<uint64_t> draws{0};
         std::atomic<uint64_t> draws_skipped{0};
@@ -619,6 +657,18 @@ namespace ame::xbox::d3d12
     constexpr uint32_t kGraphicsUserDataDwords = shader::kGraphicsUserDataDwords;
     constexpr uint32_t kGraphicsPushBytes = 2 * kGraphicsUserDataDwords * 4;
 
+    // A shader translated with the image bindings of an ImageClasses declared with that class (the views imageView
+    // chose for the formats bound to them). Its translation and driver compile run as one job on the backend's
+    // compile pool, counted in the compile counts the title is held at PresentX for (variantCompileBegin); recorded
+    // work that needs it parks its queue until `build` is ready (Translation::paused_compile) instead of waiting on
+    // the translating thread.
+    struct ShaderVariant
+    {
+        std::shared_ptr<AsyncShader> build{}; // ready once the object below is set and compiled
+        std::shared_ptr<ComputeShaderObject> compute{}; // null when the variant failed
+        std::shared_ptr<GraphicsShader> graphics{};
+    };
+
     struct GraphicsShader
     {
         VkShaderStageFlagBits stage{VK_SHADER_STAGE_VERTEX_BIT};
@@ -636,7 +686,19 @@ namespace ame::xbox::d3d12
         VkDeviceSize set_extent{0}; // bytes up to the end of the last binding the shader reads
         std::vector<VkDeviceSize> binding_offsets{}; // per plan.bindings entry
         std::vector<uint32_t> binding_counts{};
+        Md5Digest program_key{}; // of the stage's translation (knownImageVariants)
+        // shader::imageClassBindings(plan), and how to build this object's variant for bound images of the other
+        // class (graphicsShaderVariant): the same object from the stage translated with those bindings' classes.
+        uint64_t class_bindings{0};
+        std::function<std::shared_ptr<GraphicsShader>(const shader::ImageClasses&)> make_variant{};
+        mutable std::mutex variant_mutex{};
+        mutable std::map<shader::ImageClasses, std::shared_ptr<ShaderVariant>> variants{};
     };
+
+    // The variant of `sh` for the image classes imageView chose (non-empty `classes`), its build started on first
+    // request. Its `graphics` is null when the variant failed.
+    std::shared_ptr<ShaderVariant> graphicsShaderVariant(Device& dev, const GraphicsShader& sh,
+                                                         const shader::ImageClasses& classes, bool urgent = true);
 
     // A descriptor the first stage reads from a root table at `from_bytes`, which the PS (and the table the title
     // writes) has at `to_bytes` (see GraphicsPipeline::geo_table_remap).
@@ -708,8 +770,26 @@ namespace ame::xbox::d3d12
         bool has_bindless_storage_images{false};
         std::vector<VkDeviceSize> binding_offsets{}; // per plan.bindings entry
         std::vector<uint32_t> binding_counts{};
+        // compute: shader::imageClassBindings(plan), and the shader variants for bound images of the other class
+        // (computeShaderVariant), built from `translation`.
+        uint64_t class_bindings{0};
+        std::shared_ptr<const TranslatedCompute> translation{};
+        std::mutex variant_mutex{};
+        std::map<shader::ImageClasses, std::shared_ptr<ShaderVariant>> variants{};
         ~PipelineStateObj();
     };
+
+    // The image class sets the program whose default translation has `program_key` needed variants for, in this run
+    // or (through the translation store) an earlier one with the same translator: PSO creation starts them.
+    std::vector<shader::ImageClasses> knownImageVariants(Device& dev, const Md5Digest& program_key);
+    void noteImageVariant(Device& dev, const Md5Digest& program_key, const shader::ImageClasses& classes);
+
+    // The variant of `pso`'s compute shader for the image classes imageView chose (non-empty `classes`), its build
+    // started on first request. Its `compute` is null when the translation failed; its build's shader is
+    // VK_NULL_HANDLE when the translation or the driver compile failed.
+    // `urgent`: recorded work waits for it (else it is started ahead of use, at PSO creation).
+    std::shared_ptr<ShaderVariant> computeShaderVariant(Device& dev, PipelineStateObj& pso,
+                                                        const shader::ImageClasses& classes, bool urgent = true);
 
     // The title bound `pso` on a command list: its shaders that are still waiting to be compiled go to the front
     // of the compile queue, so they are usually ready by the time the list is executed.
@@ -757,12 +837,23 @@ namespace ame::xbox::d3d12
         ~CommandAllocatorObj();
     };
 
+    // The bytes of one resolved query: D3D12_QUERY_DATA_PIPELINE_STATISTICS's 11 counters, or one UINT64.
+    constexpr uint32_t queryResultBytes(uint32_t heap_type) noexcept
+    {
+        return heap_type == kQueryHeapTypePipelineStatistics ? 11u * 8u : 8u;
+    }
+
     struct QueryHeapObj : Object<PlainFields>
     {
         using Iface = slots::ID3D12QueryHeap;
         QueryHeapDesc desc{};
-        VkQueryPool pool{VK_NULL_HANDLE}; // occlusion / pipeline statistics (timestamps use the device pool)
-        std::vector<uint8_t> written{};   // non-zero once EndQuery has recorded a result for that slot (C7)
+        VkQueryPool pool{VK_NULL_HANDLE}; // timestamp heaps
+        std::vector<uint8_t> written{};   // timestamp heaps: non-zero once EndQuery has written that slot (C7)
+        // Occlusion and pipeline statistics heaps: the results, as the console's heap memory holds the counters.
+        // EndQuery writes a slot (command_queries.cpp) and ResolveQueryData copies what is there; slots start at 0.
+        VkBuffer results{VK_NULL_HANDLE};
+        VkDeviceMemory results_memory{VK_NULL_HANDLE};
+        VkDeviceAddress results_address{0};
         ~QueryHeapObj();
     };
 
@@ -771,6 +862,21 @@ namespace ame::xbox::d3d12
         using Iface = slots::ID3D12CommandSignature;
         uint32_t byte_stride{0};
         std::vector<IndirectArgumentDesc> arguments{};
+    };
+
+    // Bytes an argument occupies in a command record (command_indirect.cpp).
+    uint32_t indirectArgumentSize(const IndirectArgumentDesc& a) noexcept;
+
+    // Where in the pipeline a Write*BitValue*X lands (xgs12_pc_xs.dll): BottomOfPipe(2)X is a RELEASE_MEM end-of-pipe
+    // event (after all preceding work), TopOfPipeX a WRITE_DATA the command processor executes when it reaches the
+    // packet (preceding work may still run), BottomOfShaderX a RELEASE_MEM CS_DONE / PS_DONE end-of-shader event
+    // (preceding compute or pixel shader waves done, render back-end output not necessarily).
+    enum class WriteValuePoint : uint32_t
+    {
+        bottom_of_pipe,
+        top_of_pipe,
+        bottom_of_compute_shader,
+        bottom_of_pixel_shader,
     };
 
     // Recorded command stream. Descriptors and guest memory are resolved at ExecuteCommandLists time, as D3D12
@@ -808,12 +914,18 @@ namespace ame::xbox::d3d12
             dispatch_mesh,     // xyz
             execute_indirect,  // a = signature, b = argument VA, size = count VA, count = max commands
             write_value,       // a = dst VA, b = value, count = 4 / 8, index = D3D12XBOX_WRITE_VALUE_BOP_FLAGS
+                               // timestamp bits, xyz[0] = WriteValuePoint
             begin_query,       // a = heap, index = query, count = type
             end_query,
             resolve_query,     // a = heap, b = dst VA, index = first, count = number, xyz[0] = type
             copy_texture,      // TextureCopyPayload
             blit_texture,      // TextureBlitPayload
             wait_value,        // a = VA, b = reference, size = mask, count = 4 / 8, index = D3D12_COMPARISON_FUNC
+            set_predication,   // a = predicate VA (0 = off), index = D3D12_PREDICATION_OP
+            // Native acceleration structures (native_rt.hpp): count native_rt::AsBuildRecords, then index geometry
+            // descs and size postbuild descs.
+            build_as,
+            copy_as,           // a = dst VA, b = src VA, index = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE
         };
         Kind op{};
         bool graphics{false}; // root arguments: graphics (true) or compute bind point
@@ -934,6 +1046,9 @@ namespace ame::xbox::d3d12
         bool park_waiting{false};
         bool park_ready{false};
         std::optional<std::pair<VkSemaphore, uint64_t>> park_unpark_wait{};
+        // VkImageCache::harvestPoint() taken when a wait on this queue passed on a value guest memory held (which the
+        // CPU may have written): the work after it reads guest writes at least that new.
+        std::atomic<uint64_t> harvest_floor{0};
         bool executor_started{false};
         bool executor_stop{false};
         std::thread executor_thread{};
@@ -960,7 +1075,8 @@ namespace ame::xbox::d3d12
         bool rebound_descriptors{false};
     };
     TextureBlitResult executeTextureBlit(Device& dev, VkCommandBuffer cb, bool queue_has_graphics,
-                                         const TextureBlitPayload& p, std::vector<std::function<void()>>& completions);
+                                         const TextureBlitPayload& p, std::vector<std::function<void()>>& completions,
+                                         const QueuePoint& at);
     void executeCommandLists(CommandQueueObj& queue, uint32_t count, CommandListObj* const* lists);
     void flushOpenCommandList(CommandQueueObj& queue, CommandListObj& list);
     // Runs `fn` immediately on `queue` or queues it in FIFO order behind any CPU-parked memory/fence waits on `queue`.
@@ -1003,7 +1119,7 @@ namespace ame::xbox::d3d12
     Hresult AME_WINABI devGetFrameStatisticsX(Device* self, FramePipelineToken token, uint32_t type_set,
                                                   uint32_t* count, FrameStatistics* statistics);
 
-    // QueryPerformanceCounter-based times of one presented frame (the title's QPC: steady clock, 100 ns ticks).
+    // QueryPerformanceCounter-based times of one presented frame (the title's QPC: guest time, 100 ns ticks).
     struct FrameTimes
     {
         FramePipelineToken token{0};
@@ -1033,8 +1149,33 @@ namespace ame::xbox::d3d12
         uint32_t format{0}; // GFX10 BUF_FMT
     };
     BufferDescriptor decodeBufferDescriptor(const uint32_t* dwords) noexcept;
-    // Validates RDNA2 V# invariants (TYPE==0, non-zero DST_SEL/FORMAT, sane VA/size) to avoid type confusion when
-    // scanning mixed/sparse descriptor heaps.
+    // NUM_RECORDS of the V# `dwords` cut to `bytes` from its base (records when structured, bytes when raw), for a
+    // binding that covers less than the V# declares: shaders bound typed and offset-entry buffers by these records.
+    uint32_t boundNumRecords(const uint32_t* dwords, uint64_t bytes) noexcept;
+    // Why a buffer descriptor binds nothing (reads 0, drops writes), or `clamped` when it binds less than it declares.
+    enum class BufferDrop : uint8_t
+    {
+        not_buffer,     // TYPE [127:126] != 0: a T# or other data
+        invalid_format, // DST_SEL and FORMAT all zero (INVALID format: an unbound resource), or a reserved FORMAT
+        no_records,     // NUM_RECORDS 0
+        bad_va,         // base below 64 KiB
+        unmapped,       // no mapped guest memory at the base
+        unresolved,     // mapped, but no Vulkan buffer covers it
+        misaligned,     // base not at minStorageBufferOffsetAlignment where the binding cannot carry the offset
+        no_texel,       // typed view of a format with no texel buffer support
+        clamped,        // NUM_RECORDS reaches past the mapped memory: bound up to its end
+        // Not a loss: base not at minStorageBufferOffsetAlignment, bound from the aligned address below it with the
+        // offset in its typed buffer table entry (shader::ResourceBinding::offset_entry, bindless heap slots).
+        offset_bound,
+        count,
+    };
+    // Counts a buffer descriptor that binds less than it declares (or, for offset_bound, from below its base);
+    // every 10 s logs the counts by reason with a few sample base addresses.
+    void noteBufferDrop(BufferDrop why, uint64_t va) noexcept;
+    // Checks a V# as RDNA2 reads it for untyped MUBUF access (ISA 8.1.4, 8.1.8): format and DST_SEL come from the
+    // opcode, so they only matter when they say INVALID; NUM_RECORDS only bounds the range. Distinguishes V#s from
+    // T#s and non-descriptor data when scanning mixed/sparse descriptor heaps. `out.bytes` is capped at 16 GiB.
+    std::optional<BufferDrop> checkBufferDescriptor(const uint32_t* dwords, BufferDescriptor& out) noexcept;
     bool isPlausibleBufferDescriptor(const uint32_t* dwords, BufferDescriptor& out) noexcept;
     void encodeBufferDescriptor(uint32_t* dwords, uint64_t va, uint32_t num_records, uint32_t stride, uint32_t format,
                                   bool raw) noexcept;
@@ -1073,6 +1214,18 @@ namespace ame::xbox::d3d12
     VkFormat depthFormatFor(uint32_t dxgi) noexcept;
     // Same-size view format of `f` whose numeric class is `want` (the class the translated shader declared).
     VkFormat numericViewFormat(VkFormat f, FormatClass want) noexcept;
+    // The integer class of a format with 8-, 16- or 10:10:10:2-bit integer channels, whose texels no float view
+    // keeps (a shader must declare the integer type to read or store them); fp for every other format.
+    FormatClass narrowIntegerClass(VkFormat f) noexcept;
+    // The class a load or store view of `f` must have for the shader to see the texels the hardware converts them
+    // to: narrowIntegerClass for integer formats, fp for normalized, float, packed and compressed formats narrower
+    // than 32 bits a channel; nullopt for 32-bit channels, whose bits every class views unchanged.
+    std::optional<FormatClass> requiredViewClass(VkFormat f) noexcept;
+    // The clear value a D3D float clear colour (ClearRenderTargetView, ClearUnorderedAccessViewFloat) writes to a
+    // view of `f`: integer channels saturate to their range, truncated toward zero, NaN as 0
+    // (TinyD3DX::ConvertColorToNative, xgs12_pc_xs.dll 0x180119650); other formats take the floats, which Vulkan
+    // converts as the console does.
+    VkClearColorValue floatClearColorValue(VkFormat f, const float* color) noexcept;
 
     enum : uint32_t // SQ_RSRC_IMG_* (T# TYPE)
     {
@@ -1114,6 +1267,38 @@ namespace ame::xbox::d3d12
     // DEPTH only counts for volumes and arrays; custom linear pitches on 1D/2D T#s are not supported.
     ResourceDesc tsharpResourceDesc(const TextureDescriptor& t) noexcept;
     VkComponentMapping textureViewComponents(const TextureDescriptor& t) noexcept;
+    // A stencil SRV (X32_TYPELESS_G8X24_UINT, X24_TYPELESS_G8_UINT, X16_TYPELESS_G8_UINT): its T# carries the
+    // depth resource's address with the stencil plane's format. Over a depth/stencil image it reads the stencil
+    // aspect, which a Vulkan view returns in R, so the T#'s stencil channel selects R.
+    bool isStencilTextureView(const TextureDescriptor& t) noexcept;
+    VkComponentMapping stencilViewComponents(const TextureDescriptor& t) noexcept;
+
+    // Texel size of the colour formats the view code produces (0 = unknown / block compressed).
+    inline uint32_t vkFormatBytes(VkFormat f) noexcept
+    {
+        switch (f)
+        {
+        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8_SRGB: return 1;
+        case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8_SRGB: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_UINT:
+        case VK_FORMAT_R16_SINT: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R5G6B5_UNORM_PACK16:
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16: case VK_FORMAT_A4R4G4B4_UNORM_PACK16: case VK_FORMAT_D16_UNORM: return 2;
+        case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R16G16B16A16_UINT:
+        case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R64_UINT: return 8;
+        case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32_SFLOAT: return 12;
+        case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
+        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM:
+        case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R32_SINT: case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D24_UNORM_S8_UINT: return 4;
+        default: return 0;
+        }
+    }
 
     void encodeSamplerDescriptor(uint32_t* dwords, const SamplerDesc& s) noexcept;
     void encodeXboxSamplerDescriptor(uint32_t* dwords, const XboxSamplerDesc& s) noexcept;

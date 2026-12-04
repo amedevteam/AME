@@ -3,6 +3,7 @@
 // 64KB_D, 64KB_R_X, thick 3D, 1D wide-X, adversarial XOR patterns, non-zero mip tails, non-power-of-two extents,
 // all-zero detection, src_limit bounds handling, and multi-threaded CpuDetilePool batching.
 
+#include "check.hpp"
 #include "xbox/d3d12/cpu_detile.hpp"
 
 #include <algorithm>
@@ -17,18 +18,6 @@
 namespace
 {
     namespace d3d = ame::xbox::d3d12;
-
-    int g_failures = 0;
-
-#define CHECK(cond)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(cond))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);                                     \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
 
     constexpr uint64_t alignUp(uint64_t v, uint64_t a) noexcept
     {

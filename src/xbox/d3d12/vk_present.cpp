@@ -1,7 +1,10 @@
 #include "xbox/d3d12/vk_present.hpp"
 
+#include "common/config.hpp"
 #include "common/log.hpp"
+#include "common/text.hpp"
 #include "platform/host_display.hpp"
+#include "xbox/d3d12/gpu_profile.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -17,6 +20,40 @@ namespace ame::xbox::d3d12
         constexpr uint64_t kSecondNs = 1'000'000'000ull;
         constexpr uint64_t kSizeCheckInterval = 30; // frames between window-size checks
         constexpr size_t kRelayAlignment = 64 * 1024; // above every minImportedHostPointerAlignment seen
+
+        // AME_GPU_PROFILE: times one step of a present; the acquire and the present also count as running for the
+        // submits other threads make meanwhile.
+        class PresentStep
+        {
+          public:
+            explicit PresentStep(GpuProfileCpu part)
+                : part_(part), on_(gpuProfileEnabled()), wsi_(part != GpuProfileCpu::present_slot_wait)
+            {
+                if (on_ && wsi_)
+                {
+                    gpuProfileWsiCall(true);
+                }
+            }
+            ~PresentStep()
+            {
+                if (on_)
+                {
+                    gpuProfileAddCpu(part_, std::chrono::steady_clock::now() - start_);
+                    if (wsi_)
+                    {
+                        gpuProfileWsiCall(false);
+                    }
+                }
+            }
+            PresentStep(const PresentStep&) = delete;
+            PresentStep& operator=(const PresentStep&) = delete;
+
+          private:
+            GpuProfileCpu part_;
+            bool on_;
+            bool wsi_;
+            std::chrono::steady_clock::time_point start_{std::chrono::steady_clock::now()};
+        };
 
         uint32_t texelBytes(VkFormat f) noexcept
         {
@@ -169,15 +206,11 @@ namespace ame::xbox::d3d12
 
         VkPresentModeKHR wantedPresentMode()
         {
-            const char* v = std::getenv("AME_PRESENT_MODE");
-            const std::string_view mode = v ? v : "";
-            if (mode == "mailbox")
+            switch (ame::config().present.mode)
             {
-                return VK_PRESENT_MODE_MAILBOX_KHR;
-            }
-            if (mode == "immediate")
-            {
-                return VK_PRESENT_MODE_IMMEDIATE_KHR;
+            case PresentMode::mailbox: return VK_PRESENT_MODE_MAILBOX_KHR;
+            case PresentMode::immediate: return VK_PRESENT_MODE_IMMEDIATE_KHR;
+            case PresentMode::fifo: break;
             }
             return VK_PRESENT_MODE_FIFO_KHR;
         }
@@ -242,9 +275,9 @@ namespace ame::xbox::d3d12
             std::vector<VkPhysicalDevice> phys(count);
             vkEnumeratePhysicalDevices(vk.instance(), &count, phys.data());
 
-            if (const char* v = std::getenv("AME_PRESENT_DEVICE"))
+            if (const std::optional<std::string>& setting = ame::config().present.device)
             {
-                const std::string_view want = v;
+                const std::string_view want = *setting;
                 if (want == "render" || want.empty())
                 {
                     return vk.physicalDevice();
@@ -253,20 +286,13 @@ namespace ame::xbox::d3d12
                                                [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; });
                 for (uint32_t i = 0; i < count; ++i)
                 {
-                    std::string name = deviceName(phys[i]);
-                    std::string lower_name = name;
-                    std::string lower_want(want);
-                    for (auto* s : {&lower_name, &lower_want})
-                    {
-                        std::transform(s->begin(), s->end(), s->begin(),
-                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                    }
-                    if (index ? std::to_string(i) == want : lower_name.find(lower_want) != std::string::npos)
+                    if (index ? std::to_string(i) == want : containsIcase(deviceName(phys[i]), want))
                     {
                         return phys[i];
                     }
                 }
-                AME_LOG_WARN("d3d12_xs", "AME_PRESENT_DEVICE=%s matches no device; presenting from the render device", v);
+                AME_LOG_WARN("d3d12_xs", "AME_PRESENT_DEVICE=%s matches no device; presenting from the render device",
+                             setting->c_str());
                 return vk.physicalDevice();
             }
 
@@ -302,10 +328,30 @@ namespace ame::xbox::d3d12
             return std::nullopt;
         }
 
+        // Device memory of `device`: through `backend` (its memory-op lock) when `device` is the render device, which
+        // has one, else directly on the display device.
+        VkResult allocateOn(VkDevice device, VkBackend* backend, const VkMemoryAllocateInfo& mai, VkDeviceMemory* out)
+        {
+            return backend ? backend->allocateDeviceMemory(mai, out, "a present relay buffer")
+                           : vkAllocateMemory(device, &mai, nullptr, out);
+        }
+
+        void freeOn(VkDevice device, VkBackend* backend, VkDeviceMemory memory)
+        {
+            if (backend)
+            {
+                backend->freeMemory(memory);
+            }
+            else
+            {
+                vkFreeMemory(device, memory, nullptr);
+            }
+        }
+
         // Wraps host memory in a VkBuffer of `device` (VK_EXT_external_memory_host).
-        bool importHostBuffer(VkPhysicalDevice physical, VkDevice device, PFN_vkGetMemoryHostPointerPropertiesEXT props_fn,
-                                void* host, size_t bytes, VkBufferUsageFlags usage, VkBuffer& buffer,
-                                VkDeviceMemory& memory)
+        bool importHostBuffer(VkPhysicalDevice physical, VkDevice device, VkBackend* backend,
+                              PFN_vkGetMemoryHostPointerPropertiesEXT props_fn, void* host, size_t bytes,
+                              VkBufferUsageFlags usage, VkBuffer& buffer, VkDeviceMemory& memory)
         {
             VkMemoryHostPointerPropertiesEXT hpp{};
             hpp.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
@@ -339,7 +385,7 @@ namespace ame::xbox::d3d12
             mai.pNext = &import;
             mai.allocationSize = bytes;
             mai.memoryTypeIndex = type.value_or(0);
-            if (!type || vkAllocateMemory(device, &mai, nullptr, &memory) != VK_SUCCESS)
+            if (!type || allocateOn(device, backend, mai, &memory) != VK_SUCCESS)
             {
                 vkDestroyBuffer(device, buffer, nullptr);
                 buffer = VK_NULL_HANDLE;
@@ -352,8 +398,8 @@ namespace ame::xbox::d3d12
 
         // A mapped host-visible buffer of `device`: the relay's fallback when the device cannot import host memory
         // (e.g. under a capture layer that filters VK_EXT_external_memory_host); the frame is then memcpy'd.
-        bool mappedBuffer(VkPhysicalDevice physical, VkDevice device, size_t bytes, VkBufferUsageFlags usage,
-                           VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped)
+        bool mappedBuffer(VkPhysicalDevice physical, VkDevice device, VkBackend* backend, size_t bytes,
+                          VkBufferUsageFlags usage, VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped)
         {
             VkBufferCreateInfo bci{};
             bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -378,12 +424,12 @@ namespace ame::xbox::d3d12
             mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
             mai.allocationSize = req.size;
             mai.memoryTypeIndex = type.value_or(0);
-            if (!type || vkAllocateMemory(device, &mai, nullptr, &memory) != VK_SUCCESS ||
+            if (!type || allocateOn(device, backend, mai, &memory) != VK_SUCCESS ||
                 vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
             {
                 if (memory != VK_NULL_HANDLE)
                 {
-                    vkFreeMemory(device, memory, nullptr);
+                    freeOn(device, backend, memory);
                 }
                 vkDestroyBuffer(device, buffer, nullptr);
                 buffer = VK_NULL_HANDLE;
@@ -670,7 +716,13 @@ namespace ame::xbox::d3d12
 
     VkPresenter::~VkPresenter()
     {
-        waitDisplayIdle();
+        for (uint32_t seconds = 1; !waitDisplayIdle() && !vk_.deviceLost() && !display_lost_; ++seconds)
+        {
+            if (seconds == 10)
+            {
+                AME_LOG_WARN("d3d12_xs", "present: frames still in flight after 10 s at shutdown");
+            }
+        }
         // Presents hold their semaphores and swapchain images until the queue has processed them, which no
         // timeline value covers.
         if (disp_.owned)
@@ -711,30 +763,57 @@ namespace ame::xbox::d3d12
         }
     }
 
-    void VkPresenter::waitSlot(const FrameSlot& slot)
+    // Direct: the slot's last frame, one universal-queue submission. Relay: every composition, and every display
+    // submission, since they share the relay buffer.
+    bool VkPresenter::waitSlot(const FrameSlot& slot)
     {
         if (!disp_.owned)
         {
-            vk_.waitValue(vk_.universalQueue(), slot.used_by, kSecondNs);
-            return;
+            return vk_.waitValue(vk_.universalQueue(), slot.used_by, kSecondNs);
+        }
+        return vk_.waitValue(vk_.universalQueue(), relay_composed_, kSecondNs) && waitDisplayValue(disp_.submitted);
+    }
+
+    bool VkPresenter::waitDisplayValue(uint64_t value)
+    {
+        if (display_lost_)
+        {
+            return false;
         }
         VkSemaphoreWaitInfo wi{};
         wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
         wi.semaphoreCount = 1;
         wi.pSemaphores = &disp_.timeline;
-        wi.pValues = &slot.used_by;
-        vkWaitSemaphores(disp_.device, &wi, kSecondNs);
+        wi.pValues = &value;
+        const VkResult r = vkWaitSemaphores(disp_.device, &wi, kSecondNs);
+        if (r == VK_ERROR_DEVICE_LOST)
+        {
+            AME_LOG_WARN("d3d12_xs", "present: the display device was lost");
+            display_lost_ = true;
+        }
+        return r == VK_SUCCESS;
     }
 
-    void VkPresenter::waitDisplayIdle()
+    bool VkPresenter::waitDisplayIdle()
     {
-        vk_.waitSubmitted(vk_.universalQueue(), kSecondNs);
         if (disp_.owned)
         {
-            FrameSlot all{};
-            all.used_by = disp_.submitted;
-            waitSlot(all);
+            return waitSlot(slots_[0]);
         }
+        return waitSlot(slots_[0]) && waitSlot(slots_[1]);
+    }
+
+    void VkPresenter::retireImage(Image& img, VkImageView view)
+    {
+        if (img.image != VK_NULL_HANDLE || img.memory != VK_NULL_HANDLE || view != VK_NULL_HANDLE)
+        {
+            vk_.retireAfterQueues([vk = &vk_, dev = vk_.device(), image = img.image, memory = img.memory, view] {
+                vkDestroyImageView(dev, view, nullptr);
+                vkDestroyImage(dev, image, nullptr);
+                vk->freeMemory(memory);
+            });
+        }
+        img = {};
     }
 
     VkExtent2D VkPresenter::wantedExtent() const
@@ -754,8 +833,13 @@ namespace ame::xbox::d3d12
 
     bool VkPresenter::createSwapchain()
     {
-        // The old swapchain's images (and the relay buffers sized for them) may still be in flight.
-        waitDisplayIdle();
+        // The old swapchain's images (and the relay buffers sized for them) may still be in flight: try again at
+        // the next present if they still are.
+        if (!waitDisplayIdle())
+        {
+            stale_ = true;
+            return false;
+        }
         VkSurfaceCapabilitiesKHR caps{};
         vkGetPhysicalDeviceSurfaceCapabilitiesKHR(disp_.physical, vk_.surface(), &caps);
         const VkExtent2D extent = wantedExtent();
@@ -864,16 +948,18 @@ namespace ame::xbox::d3d12
                              kRelayAlignment;
         relay_.host = std::aligned_alloc(kRelayAlignment, bytes);
         relay_.bytes = bytes;
-        auto side = [&](VkPhysicalDevice physical, VkDevice device, PFN_vkGetMemoryHostPointerPropertiesEXT props,
-                        VkBufferUsageFlags usage, VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped) {
-            return importHostBuffer(physical, device, props, relay_.host, bytes, usage, buffer, memory) ||
-                   mappedBuffer(physical, device, bytes, usage, buffer, memory, mapped);
+        auto side = [&](VkPhysicalDevice physical, VkDevice device, VkBackend* backend,
+                        PFN_vkGetMemoryHostPointerPropertiesEXT props, VkBufferUsageFlags usage, VkBuffer& buffer,
+                        VkDeviceMemory& memory, void*& mapped) {
+            return importHostBuffer(physical, device, backend, props, relay_.host, bytes, usage, buffer, memory) ||
+                   mappedBuffer(physical, device, backend, bytes, usage, buffer, memory, mapped);
         };
         if (!relay_.host ||
-            !side(vk_.physicalDevice(), vk_.device(), vk_.vkGetMemoryHostPointerPropertiesEXT,
+            !side(vk_.physicalDevice(), vk_.device(), &vk_, vk_.vkGetMemoryHostPointerPropertiesEXT,
                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, relay_.render_buffer, relay_.render_memory, relay_.render_mapped) ||
-            !side(disp_.physical, disp_.device, disp_.get_host_pointer_properties, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                  relay_.display_buffer, relay_.display_memory, relay_.display_mapped) ||
+            !side(disp_.physical, disp_.device, disp_.owned ? nullptr : &vk_, disp_.get_host_pointer_properties,
+                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT, relay_.display_buffer, relay_.display_memory,
+                  relay_.display_mapped) ||
             !makeImage(relay_.composed, surface_format_.format, extent_.width, extent_.height))
         {
             AME_LOG_WARN("d3d12_xs", "present: cannot set up the %zu-byte relay buffer", bytes);
@@ -887,7 +973,7 @@ namespace ame::xbox::d3d12
     {
         destroyImage(relay_.composed);
         vkDestroyBuffer(vk_.device(), relay_.render_buffer, nullptr);
-        vkFreeMemory(vk_.device(), relay_.render_memory, nullptr);
+        vk_.freeMemory(relay_.render_memory);
         if (disp_.owned)
         {
             vkDestroyBuffer(disp_.device, relay_.display_buffer, nullptr);
@@ -945,7 +1031,7 @@ namespace ame::xbox::d3d12
         }
         if (img.memory != VK_NULL_HANDLE)
         {
-            vkFreeMemory(vk_.device(), img.memory, nullptr);
+            vk_.freeMemory(img.memory);
         }
         img = {};
     }
@@ -1253,8 +1339,7 @@ namespace ame::xbox::d3d12
         if (range && (staging.format != source->format || staging.width != source->width ||
                       staging.height != source->height))
         {
-            vk_.waitSubmitted(vk_.universalQueue(), kSecondNs);
-            destroyImage(staging);
+            retireImage(staging);
             if (!makeImage(staging, source->format, source->width, source->height,
                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                VK_IMAGE_USAGE_SAMPLED_BIT))
@@ -1375,6 +1460,34 @@ namespace ame::xbox::d3d12
         clear(cb, target, 0.0f, 0.0f, 0.0f);
     }
 
+    bool VkPresenter::acquireImage(FrameSlot& slot, uint32_t& index)
+    {
+        VkResult acquired = VK_SUCCESS;
+        {
+            const PresentStep step(GpuProfileCpu::present_acquire);
+            acquired = vkAcquireNextImageKHR(disp_.device, swapchain_, kSecondNs, slot.acquired, VK_NULL_HANDLE, &index);
+        }
+        if (acquired == VK_ERROR_OUT_OF_DATE_KHR)
+        {
+            // Relay mode recreates the relay buffer with the swapchain, so the frame composed for the old one is
+            // dropped.
+            if (!createSwapchain() || disp_.owned)
+            {
+                return false;
+            }
+            const PresentStep step(GpuProfileCpu::present_acquire);
+            acquired = vkAcquireNextImageKHR(disp_.device, swapchain_, kSecondNs, slot.acquired, VK_NULL_HANDLE, &index);
+        }
+        if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR)
+        {
+            AME_LOG_WARN("d3d12_xs", "present: vkAcquireNextImageKHR failed (%d)", acquired);
+            return false;
+        }
+        stale_ = acquired == VK_SUBOPTIMAL_KHR;
+        skip_logged_ = false;
+        return true;
+    }
+
     bool VkPresenter::present(const PresentSource* source, VkQueueState& after, const PresentOverlays& overlays,
                               const PresentSource* overlay)
     {
@@ -1401,26 +1514,29 @@ namespace ame::xbox::d3d12
 
         const uint32_t slot_index = next_slot_;
         FrameSlot& slot = slots_[slot_index];
-        next_slot_ = (next_slot_ + 1) % 2;
-        waitSlot(slot);
-
-        uint32_t index = 0;
-        VkResult acquired = vkAcquireNextImageKHR(disp_.device, swapchain_, kSecondNs, slot.acquired, VK_NULL_HANDLE,
-                                                  &index);
-        if (acquired == VK_ERROR_OUT_OF_DATE_KHR)
         {
-            if (!createSwapchain())
+            const PresentStep step(GpuProfileCpu::present_slot_wait);
+            // Until the slot's last frame has completed, its acquire semaphore, descriptor sets, source views and
+            // display command buffer (and in relay mode the relay buffer) are still in use: skip this frame.
+            if (!waitSlot(slot))
             {
+                if (!skip_logged_ && !vk_.deviceLost() && !display_lost_)
+                {
+                    AME_LOG_WARN("d3d12_xs", "present: an earlier frame has not completed after 1 s; skipping frames "
+                                             "until it has");
+                    skip_logged_ = true;
+                }
                 return false;
             }
-            acquired = vkAcquireNextImageKHR(disp_.device, swapchain_, kSecondNs, slot.acquired, VK_NULL_HANDLE, &index);
         }
-        if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR)
+        next_slot_ = (next_slot_ + 1) % 2;
+
+        // Relay mode composes into its own image and acquires once the frame is in host memory.
+        uint32_t index = 0;
+        if (!disp_.owned && !acquireImage(slot, index))
         {
-            AME_LOG_WARN("d3d12_xs", "present: vkAcquireNextImageKHR failed (%d)", acquired);
             return false;
         }
-        stale_ = acquired == VK_SUBOPTIMAL_KHR;
 
         const std::optional<VkGpuRange> range = prepareStaging(source, staging_);
         const std::optional<VkGpuRange> overlay_range = prepareStaging(overlay, staging_overlay_);
@@ -1431,8 +1547,8 @@ namespace ame::xbox::d3d12
             ((has_overlay && floatSampledFormat(unormViewFormat(overlay->format))) ||
              encodingOfDxgiColorSpace(source->color_space).value_or(encodingOfTarget(PresentTarget::sdr)) !=
                  encodingOfTarget(target_));
-        // The conversion/compositing pass writes into converted_, sized here because a resize waits for the queue
-        // (compose runs under its submit lock).
+        // The conversion/compositing pass writes into converted_, sized here, before compose takes the queue's submit
+        // lock. The old image goes once the frames using it have completed.
         if (need_convert)
         {
             VkExtent2D e = sourceRect(*source).extent;
@@ -1444,10 +1560,8 @@ namespace ame::xbox::d3d12
             }
             if (converted_.width != e.width || converted_.height != e.height)
             {
-                vk_.waitSubmitted(vk_.universalQueue(), kSecondNs);
-                vkDestroyImageView(vk_.device(), convert_.output_view, nullptr);
+                retireImage(converted_, convert_.output_view);
                 convert_.output_view = VK_NULL_HANDLE;
-                destroyImage(converted_);
                 if (makeImage(converted_, VK_FORMAT_R16G16B16A16_SFLOAT, e.width, e.height,
                                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
                 {
@@ -1544,11 +1658,16 @@ namespace ame::xbox::d3d12
                 pi.swapchainCount = 1;
                 pi.pSwapchains = &swapchain_;
                 pi.pImageIndices = &index;
-                const VkResult presented = vkQueuePresentKHR(q.queue, &pi);
+                VkResult presented = VK_SUCCESS;
+                {
+                    const PresentStep step(GpuProfileCpu::present_queue);
+                    presented = vkQueuePresentKHR(q.queue, &pi);
+                }
                 stale_ = stale_ || presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR;
                 return presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR || presented == VK_ERROR_OUT_OF_DATE_KHR;
             }
-            // Relay: the composed frame goes to host memory, which the display device reads.
+            // Relay: the composed frame goes to host memory, which the display device reads. The previous frame's
+            // display copy out of it has completed (waitSlot).
             toTransferSrc(cb, target);
             VkBufferImageCopy copy{};
             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1573,11 +1692,22 @@ namespace ame::xbox::d3d12
                 stale_ = true;
                 return false;
             }
+            relay_composed_ = composed;
         }
-        // Two devices share no semaphores here, so the hand-off is a CPU wait.
+        // Two devices share no semaphores here, so the hand-off is a CPU wait. Nothing is acquired yet: a frame
+        // that is not done in time is dropped, and the next one waits for it (waitSlot).
         if (!vk_.waitValue(q, composed, kSecondNs))
         {
-            AME_LOG_WARN("d3d12_xs", "present: the render device did not finish the frame within 1 s");
+            if (!skip_logged_ && !vk_.deviceLost())
+            {
+                AME_LOG_WARN("d3d12_xs", "present: the render device did not finish the frame within 1 s; skipped");
+                skip_logged_ = true;
+            }
+            return false;
+        }
+        if (!acquireImage(slot, index))
+        {
+            return false;
         }
         if (relay_.render_mapped)
         {
@@ -1638,7 +1768,11 @@ namespace ame::xbox::d3d12
         pi.swapchainCount = 1;
         pi.pSwapchains = &swapchain_;
         pi.pImageIndices = &index;
-        const VkResult presented = vkQueuePresentKHR(disp_.queue, &pi);
+        VkResult presented = VK_SUCCESS;
+        {
+            const PresentStep step(GpuProfileCpu::present_queue);
+            presented = vkQueuePresentKHR(disp_.queue, &pi);
+        }
         stale_ = stale_ || presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR;
         return presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR || presented == VK_ERROR_OUT_OF_DATE_KHR;
     }

@@ -158,6 +158,7 @@ int main()
     env.memory = &rt.memory();
     env.save_root = scratch / "saves";
     env.title_id = 0x7952987A;
+    env.store_id = "9NL3WWNZLZZN";
     env.pls_path = "S:\\";
     env.pls_size_bytes = 64ull << 20;
     env.title_image_base = mod->base_va;
@@ -242,7 +243,7 @@ int main()
     std::filesystem::remove_all(scratch, ec);
 
     std::printf("[PASS] dummy_win64.exe loaded at 0x%016" PRIX64
-                " (relocs=%zu), executed natively (XMem, XAsync/XTaskQueue, XUser, XPackage, XGameSave, PLS, DStorage, GameInput, AcpHal, xapu, XDSP), "
+                " (relocs=%zu), executed natively (XMem, XAsync/XTaskQueue, XUser, XPackage, XGameSave, PLS, XStore, DStorage, GameInput, AcpHal, xapu, XDSP), "
                 "returned 0x%" PRIX64 "\n",
                 mod->base_va, mod->parsed.relocations.size(), ret);
     return 0;

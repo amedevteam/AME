@@ -4,6 +4,8 @@
 // Controlled by AME_UPSCALER=native|noop|passthrough (default: native, where no exports are registered
 // and the title loads amd_fidelityfx_loader_xbox.dll from disk unchanged).
 
+#include "common/config.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -12,14 +14,8 @@
 
 namespace ame::xbox::fidelityfx
 {
-    enum class UpscalerMode : uint8_t
-    {
-        native = 0,
-        noop = 1,
-        passthrough = 2,
-    };
+    using ame::UpscalerMode;
 
-    std::optional<UpscalerMode> parseUpscalerMode(std::string_view value) noexcept;
     UpscalerMode upscalerModeFromEnv() noexcept;
     const char* upscalerModeName(UpscalerMode mode) noexcept;
 

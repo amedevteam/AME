@@ -1,6 +1,7 @@
 #include "nt/syscalls/syscalls_internal.hpp"
 #include "common/log.hpp"
 #include "common/types.hpp"
+#include "nt/guest_clock.hpp"
 #include "nt/guest_info.hpp"
 
 #include <algorithm>
@@ -36,9 +37,8 @@ Ntstatus sysNtQueryPerformanceCounter(WindowsRuntime&, platform::SyscallFrame& f
     {
         return kStatusInvalidParameter;
     }
-    const auto now = std::chrono::steady_clock::now().time_since_epoch();
-    // 10 MHz Windows QPC tick rate (100 ns units).
-    *counter = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() / 100;
+    // 10 MHz Windows QPC tick rate (100 ns units), in guest time.
+    *counter = guestTimeline().now() / 100;
     if (freq)
     {
         *freq = Kusd::kQpcFrequencyHz;
@@ -158,15 +158,9 @@ Ntstatus sysNtQuerySystemInformation(WindowsRuntime& rt, platform::SyscallFrame&
             return kStatusInfoLengthMismatch;
         }
         SystemTimeofdayInformation info{};
-        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::system_clock::now().time_since_epoch())
-                                .count();
-        const int64_t current_ft = unixTimeToFiletime(now_ns / 1'000'000'000LL, now_ns % 1'000'000'000LL);
-        const auto up_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::steady_clock::now().time_since_epoch())
-                               .count();
+        const int64_t current_ft = guestSystemTime100ns();
         info.current_time = current_ft;
-        info.boot_time = current_ft - (up_ns / 100LL);
+        info.boot_time = current_ft - guestTimeline().now() / 100LL;
         info.time_zone_bias = 0;
         info.time_zone_id = 0;
         std::memcpy(buffer, &info, sizeof(info));

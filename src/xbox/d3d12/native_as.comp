@@ -1,0 +1,351 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// The two passes of the native acceleration structure builds (native_rt.cpp, docs/native_raytracing.md "Guest-side
+// shadow tables"), on guest memory through device addresses only. Compiled to native_as.spv by
+// tools/shaders/compile_spirv.py.
+//
+// Mode 0, one invocation per triangle of one geometry: reads the triangle as the BLAS build input (index and vertex
+// formats of DXR, the optional 3x4 transform), writes it as an XboxBvh4Leaf into the guest shadow table and as three
+// transformed float3 vertices into the Vulkan build input.
+// Mode 1, one invocation per TLAS instance: reads the guest D3D12_RAYTRACING_INSTANCE_DESC, writes the
+// VkAccelerationStructureInstanceKHR (BLAS guest VA looked up in a sorted table of native BLAS device addresses) and
+// the XboxBvh4Instance shadow node, and marks the shadow header rooted when the instance can be hit.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Floats { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Quads { uvec4 q[]; };
+
+layout(push_constant, std430) uniform Params
+{
+    // Mode 0: index buffer, vertex buffer, transform (0: none), first leaf, build vertices.
+    // Mode 1: guest instance descs, Vulkan instances, first shadow instance node, shadow header rootNodePtr,
+    //         BLAS table ((guest VA, device address, shadow tables VA, 0) sorted by VA).
+    uint64_t addr[5];
+    // Mode 0: StrideInBytes (bits 0-14 the stride, bit 15 the packed winding flip), index encoding
+    //         (native_rt::IndexEncoding), DXGI vertex format, triangle count, GeometryIndexAndFlags, vertex count
+    //         (the vertex buffer range resolved).
+    // Mode 1: instance count, BLAS table entries.
+    uint u[6];
+    uint mode;
+} pc;
+
+const uint kInvalidNodePtr = 0xFFFFFFFFu;
+const uint kTlasRootNodePointer = 14u; // xdxr_shadow::instanceNodePointer(0)
+const uint kInstanceInternalIdentityRotation = 0x80000000u;
+const uint kUnscaledPackedExponents = 0x007F7F7Fu;
+const uint kSingleTriangleBaryRemap = 9u;
+const uint kIndexNone = 0u; // native_rt::IndexEncoding
+const uint kIndexPacked = 1u;
+const uint kIndexU16 = 16u;
+
+uint loadWord(uint64_t a)
+{
+    return Words(a).w[0];
+}
+
+// `bytes` (at most 4) at any byte address, in the low bits (guest vertex and index data need not be dword-aligned).
+// The next dword is read only when the value reaches into it: the resolved ranges end at the value's last byte.
+uint loadUnaligned(uint64_t a, uint bytes)
+{
+    const uint shift = uint(a & 3ul) * 8u;
+    const uint64_t base = a & ~uint64_t(3);
+    const uint lo = loadWord(base);
+    if (shift == 0u)
+    {
+        return lo;
+    }
+    if (shift + bytes * 8u <= 32u)
+    {
+        return lo >> shift;
+    }
+    return (lo >> shift) | (loadWord(base + 4ul) << (32u - shift));
+}
+
+uint loadUnaligned(uint64_t a)
+{
+    return loadUnaligned(a, 4u);
+}
+
+uint vertexIndex(uint corner)
+{
+    if (pc.u[1] == kIndexNone)
+    {
+        return corner;
+    }
+    if (pc.u[1] == kIndexU16)
+    {
+        return loadUnaligned(pc.addr[0] + uint64_t(corner) * 2ul, 2u) & 0xFFFFu;
+    }
+    return loadUnaligned(pc.addr[0] + uint64_t(corner) * 4ul);
+}
+
+// The title's packed index stream (IndexFormat R16_TYPELESS) as XboxBvhBuilder.dll's LoadTriangles reads it, from
+// IndexBuffer rounded down to a dword (native_rt.cpp walkPacked has the layout): the triangle's record names its
+// meshlet and three 7-bit corners into the meshlet's run of 16-bit vertex indices. Offsets wrap at 32 bits as there.
+uvec3 packedIndices(uint tri)
+{
+    const uint64_t s = pc.addr[0];
+    const uint records = ((loadWord(s) << 4u) & 0x1FFFF0u) | 12u;
+    const uint rec = loadWord(s + uint64_t(records + tri * 4u));
+    const uint64_t meshlet = s + uint64_t(((rec >> 21u) << 4u) | 12u);
+    const uint first = (loadWord(meshlet + 4ul) & 0xFFFFu) | ((loadWord(meshlet) << 2u) & 0x10000u);
+    const uint table = records + (loadWord(s + 4ul) << 2u) + (first << 1u);
+    const uvec3 at = uvec3(table) + uvec3((rec << 1u) & 0xFEu, (rec >> 6u) & 0xFEu, (rec >> 13u) & 0xFEu);
+    uvec3 v;
+    for (uint k = 0u; k < 3u; ++k)
+    {
+        v[k] = loadUnaligned(s + uint64_t(at[k]), 2u) & 0xFFFFu;
+    }
+    // StrideInBytes bit 15 reverses the winding.
+    return (pc.u[0] & 0x8000u) != 0u ? v.zyx : v;
+}
+
+vec3 loadVertex(uint index)
+{
+    const uint64_t a = pc.addr[1] + uint64_t(index) * uint64_t(pc.u[0] & 0x7FFFu);
+    switch (pc.u[2])
+    {
+    case 6u: // R32G32B32_FLOAT
+        return uintBitsToFloat(uvec3(loadUnaligned(a), loadUnaligned(a + 4ul), loadUnaligned(a + 8ul)));
+    case 16u: // R32G32_FLOAT: LoadTriangles' quantized positions (vertex mode 0)
+    {
+        // 24, 24 and 16 bits, scaled and offset by the header 128 bytes before the vertices, then permuted.
+        const uvec2 q = uvec2(loadUnaligned(a), loadUnaligned(a + 4ul));
+        const vec3 n = vec3(float(q.x >> 8u), float((q.x & 0xFFu) | ((q.y & 0xFFFFu) << 8u)), float(q.y >> 16u));
+        const uint64_t h = pc.addr[1] - 128ul;
+        const vec3 offset = uintBitsToFloat(uvec3(loadWord(h + 96ul), loadWord(h + 100ul), loadWord(h + 104ul)));
+        const vec3 scale = uintBitsToFloat(uvec3(loadWord(h + 112ul), loadWord(h + 116ul), loadWord(h + 120ul)));
+        precise vec3 scaled = scale * n;
+        precise vec3 p = offset + scaled;
+        switch (loadWord(h + 108ul))
+        {
+        case 0u: return p.zyx;
+        case 1u: return p.yzx;
+        default: return p;
+        }
+    }
+    case 10u: // R16G16B16A16_FLOAT
+        return vec3(unpackHalf2x16(loadUnaligned(a)), unpackHalf2x16(loadUnaligned(a + 4ul)).x);
+    case 34u: // R16G16_FLOAT
+        return vec3(unpackHalf2x16(loadUnaligned(a)), 0.0);
+    case 13u: // R16G16B16A16_SNORM
+        return vec3(unpackSnorm2x16(loadUnaligned(a)), unpackSnorm2x16(loadUnaligned(a + 4ul)).x);
+    case 37u: // R16G16_SNORM
+        return vec3(unpackSnorm2x16(loadUnaligned(a)), 0.0);
+    case 11u: // R16G16B16A16_UNORM
+        return vec3(unpackUnorm2x16(loadUnaligned(a)), unpackUnorm2x16(loadUnaligned(a + 4ul)).x);
+    case 35u: // R16G16_UNORM
+        return vec3(unpackUnorm2x16(loadUnaligned(a)), 0.0);
+    case 24u: // R10G10B10A2_UNORM
+    {
+        const uint v = loadUnaligned(a);
+        return vec3(uvec3(v, v >> 10, v >> 20) & 0x3FFu) / 1023.0;
+    }
+    case 28u: // R8G8B8A8_UNORM
+        return unpackUnorm4x8(loadUnaligned(a)).xyz;
+    case 49u: // R8G8_UNORM
+        return vec3(unpackUnorm4x8(loadUnaligned(a, 2u)).xy, 0.0);
+    case 31u: // R8G8B8A8_SNORM
+        return unpackSnorm4x8(loadUnaligned(a)).xyz;
+    case 51u: // R8G8_SNORM
+        return vec3(unpackSnorm4x8(loadUnaligned(a, 2u)).xy, 0.0);
+    default:
+        return vec3(uintBitsToFloat(0x7FC00000u)); // an inactive triangle
+    }
+}
+
+// Dispatches wider than 65535 groups go over y (native_rt.cpp dispatchPass).
+uint flatIndex()
+{
+    return gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+}
+
+void storeWord(uint64_t a, uint v)
+{
+    Words(a).w[0] = v;
+}
+
+// Shadow tables are guest memory (host memory over the bus on NVIDIA): whole 16-byte stores where aligned.
+void storeQuad(uint64_t a, uvec4 v)
+{
+    if ((a & 15ul) == 0ul)
+    {
+        Quads(a).q[0] = v;
+        return;
+    }
+    for (uint k = 0u; k < 4u; ++k)
+    {
+        storeWord(a + uint64_t(k) * 4ul, v[k]);
+    }
+}
+
+void triangles()
+{
+    const uint tri = flatIndex();
+    if (tri >= pc.u[3])
+    {
+        return;
+    }
+    // An index past VertexCount would read outside the vertex range native_rt.cpp resolved, possibly outside any
+    // mapping (a fatal fault on NVIDIA): such a triangle is inactive.
+    const uvec3 index = pc.u[1] == kIndexPacked
+                      ? packedIndices(tri)
+                      : uvec3(vertexIndex(tri * 3u), vertexIndex(tri * 3u + 1u), vertexIndex(tri * 3u + 2u));
+    const bool inside = all(lessThan(index, uvec3(pc.u[5])));
+    precise vec3 v[3];
+    for (uint k = 0u; k < 3u; ++k)
+    {
+        v[k] = inside ? loadVertex(index[k]) : vec3(uintBitsToFloat(0x7FC00000u));
+    }
+    if (pc.addr[2] != 0ul)
+    {
+        precise float m[12];
+        for (uint i = 0u; i < 12u; ++i)
+        {
+            m[i] = uintBitsToFloat(loadWord(pc.addr[2] + uint64_t(i) * 4ul));
+        }
+        for (uint k = 0u; k < 3u; ++k)
+        {
+            const vec3 p = v[k];
+            v[k] = vec3(m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3], m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
+                        m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]);
+        }
+    }
+    const uint64_t leaf = pc.addr[3] + uint64_t(tri) * 64ul;
+    const uint64_t build = pc.addr[4] + uint64_t(tri) * 36ul;
+    uint w[16];
+    for (uint k = 0u; k < 3u; ++k)
+    {
+        for (uint c = 0u; c < 3u; ++c)
+        {
+            const uint bits = floatBitsToUint(v[k][c]);
+            w[k * 3u + c] = bits;
+            storeWord(build + uint64_t(k * 3u + c) * 4ul, bits);
+        }
+    }
+    w[9] = 0u;
+    w[10] = 0u;
+    w[11] = 0u;
+    w[12] = pc.u[4];                   // GeometryIndexAndFlags
+    w[13] = tri;                       // BasePrimitiveIndex
+    w[14] = kInvalidNodePtr;           // PrimitiveIndex2
+    w[15] = kSingleTriangleBaryRemap;
+    for (uint q = 0u; q < 4u; ++q)
+    {
+        storeQuad(leaf + uint64_t(q) * 16ul, uvec4(w[q * 4u], w[q * 4u + 1u], w[q * 4u + 2u], w[q * 4u + 3u]));
+    }
+}
+
+// The device address of the native BLAS built at guest VA `va`, 0 (an inactive instance) when there is none, and
+// the guest VA of its shadow tables (`va` unless they were relocated).
+uint64_t blasAddress(uint64_t va, out uint64_t shadow)
+{
+    shadow = va;
+    uint lo = 0u, hi = pc.u[1];
+    while (lo < hi)
+    {
+        const uint mid = (lo + hi) / 2u;
+        const uint64_t e = pc.addr[4] + uint64_t(mid) * 32ul;
+        const uint64_t key = uint64_t(loadWord(e)) | (uint64_t(loadWord(e + 4ul)) << 32);
+        if (key == va)
+        {
+            shadow = uint64_t(loadWord(e + 16ul)) | (uint64_t(loadWord(e + 20ul)) << 32);
+            return uint64_t(loadWord(e + 8ul)) | (uint64_t(loadWord(e + 12ul)) << 32);
+        }
+        if (key < va)
+        {
+            lo = mid + 1u;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    return 0ul;
+}
+
+void instances()
+{
+    const uint i = flatIndex();
+    if (i >= pc.u[0])
+    {
+        return;
+    }
+    const uint64_t desc = pc.addr[0] + uint64_t(i) * 64ul;
+    uint d[16];
+    for (uint k = 0u; k < 16u; ++k)
+    {
+        d[k] = loadWord(desc + uint64_t(k) * 4ul);
+    }
+    const uint64_t blas_va = uint64_t(d[14]) | (uint64_t(d[15]) << 32);
+    uint64_t shadow_va;
+    const uint64_t blas = blasAddress(blas_va, shadow_va);
+
+    // VkAccelerationStructureInstanceKHR packs like D3D12_RAYTRACING_INSTANCE_DESC; the Xbox-only TAPU flags go.
+    const uint64_t vi = pc.addr[1] + uint64_t(i) * 64ul;
+    storeQuad(vi, uvec4(d[0], d[1], d[2], d[3]));
+    storeQuad(vi + 16ul, uvec4(d[4], d[5], d[6], d[7]));
+    storeQuad(vi + 32ul, uvec4(d[8], d[9], d[10], d[11]));
+    storeQuad(vi + 48ul, uvec4(d[12], d[13] & 0x0FFFFFFFu, uint(blas), uint(blas >> 32)));
+
+    // ObjectToWorld's inverse as XboxBvhBuilder.dll computes it (rt_scene.cpp invert): cofactors over the
+    // determinant, all zero for a singular matrix.
+    precise float m00 = uintBitsToFloat(d[0]), m01 = uintBitsToFloat(d[1]), m02 = uintBitsToFloat(d[2]);
+    precise float m10 = uintBitsToFloat(d[4]), m11 = uintBitsToFloat(d[5]), m12 = uintBitsToFloat(d[6]);
+    precise float m20 = uintBitsToFloat(d[8]), m21 = uintBitsToFloat(d[9]), m22 = uintBitsToFloat(d[10]);
+    precise float c00 = m11 * m22 - m12 * m21, c10 = m02 * m21 - m01 * m22, c20 = m01 * m12 - m02 * m11;
+    precise float c01 = m12 * m20 - m10 * m22, c11 = m00 * m22 - m02 * m20, c21 = m02 * m10 - m00 * m12;
+    precise float c02 = m10 * m21 - m11 * m20, c12 = m01 * m20 - m00 * m21, c22 = m00 * m11 - m01 * m10;
+    precise float det = m00 * c00 + m10 * c10 + m20 * c20;
+    precise float inv[9];
+    precise float t[3];
+    if (det == 0.0)
+    {
+        for (uint k = 0u; k < 9u; ++k) inv[k] = 0.0;
+        t = float[3](0.0, 0.0, 0.0);
+    }
+    else
+    {
+        precise float r = 1.0 / det;
+        inv = float[9](c00 * r, c10 * r, c20 * r, c01 * r, c11 * r, c21 * r, c02 * r, c12 * r, c22 * r);
+        const float tx = uintBitsToFloat(d[3]), ty = uintBitsToFloat(d[7]), tz = uintBitsToFloat(d[11]);
+        for (uint row = 0u; row < 3u; ++row)
+        {
+            t[row] = -(inv[row * 3u] * tx + inv[row * 3u + 1u] * ty + inv[row * 3u + 2u] * tz);
+        }
+    }
+    const bool identity = det == 1.0 && inv[0] == 1.0 && inv[4] == 1.0 && inv[8] == 1.0;
+
+    const uint64_t node = pc.addr[2] + uint64_t(i) * 128ul;
+    storeQuad(node, uvec4(d[0], d[1], d[2], d[3])); // Transform
+    storeQuad(node + 16ul, uvec4(d[4], d[5], d[6], d[7]));
+    storeQuad(node + 32ul, uvec4(d[8], d[9], d[10], d[11]));
+    // InstanceIDAndMask, InstanceContributionToHitGroupIndexAndFlags, internal flags, BLAS address >> 8.
+    storeQuad(node + 48ul, uvec4(d[12], d[13], identity ? kInstanceInternalIdentityRotation : 0u, uint(shadow_va >> 8)));
+    // XdxrMatrix_PackInstanceWorldToObject: the translation, then the 3x3 by rows.
+    storeQuad(node + 64ul, floatBitsToUint(vec4(t[0], t[1], t[2], inv[0])));
+    storeQuad(node + 80ul, floatBitsToUint(vec4(inv[1], inv[2], inv[3], inv[4])));
+    storeQuad(node + 96ul, floatBitsToUint(vec4(inv[5], inv[6], inv[7], inv[8])));
+    storeQuad(node + 112ul, uvec4(i, kInvalidNodePtr, kUnscaledPackedExponents, 0u));
+
+    // The builder drops instances with mask 0; the XDXR TLAS has a root once one survives.
+    if ((d[12] >> 24) != 0u)
+    {
+        atomicAnd(Words(pc.addr[3]).w[0], kTlasRootNodePointer);
+    }
+}
+
+void main()
+{
+    if (pc.mode == 0u)
+    {
+        triangles();
+    }
+    else
+    {
+        instances();
+    }
+}

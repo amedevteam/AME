@@ -1,5 +1,7 @@
 #include "shader/structurize.hpp"
 
+#include "common/config.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -1949,11 +1951,7 @@ namespace ame::shader::cfg
 
     bool dispatchLoopForced()
     {
-        static const bool forced = [] {
-            const char* v = std::getenv("AME_SHADER_CFG");
-            return v != nullptr && std::string_view(v) == "dispatch";
-        }();
-        return forced;
+        return ame::config().shader.dispatch_cfg;
     }
 
     bool loopMergeReachable(const StructuredProgram& sp, uint32_t merge) noexcept

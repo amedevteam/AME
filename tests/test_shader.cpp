@@ -6,6 +6,7 @@
 #include "shader/graphics.hpp"
 #include "shader/gfx10_isa.hpp"
 #include "shader/ir.hpp"
+#include "shader/lane_analysis.hpp"
 #include "shader/resource_tracker.hpp"
 #include "shader/spirv_emit.hpp"
 #include "shader/spirv_optimize.hpp"
@@ -15,9 +16,12 @@
 #include "shader/tir.hpp"
 #include "shader/xbox_container.hpp"
 
+#include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +30,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -959,6 +964,12 @@ namespace
                 !atomic_img->atomic_image)
             {
                 std::cerr << "[FAIL] mimg_storage_atomic_a16: atomic image binding not classified\n";
+                ok = false;
+            }
+            // cmpswap with DMASK 0x3 is a 32-bit atomic (data and compare value), as add / umax with 0x1.
+            if (std::any_of(plan.bindings.begin(), plan.bindings.end(), [](const auto& b) { return b.atomic64; }))
+            {
+                std::cerr << "[FAIL] mimg_storage_atomic_a16: 32-bit atomics declared 64-bit\n";
                 ok = false;
             }
             ok &= compileAndValidateCase("mimg_storage_atomic_a16", storage_code, img_opts);
@@ -2163,6 +2174,101 @@ namespace
         if (ok) std::cout << "[PASS] ssa_wide_phi\n";
         return ok;
     }
+
+    // Two registers copied from one value before a loop and set to one value inside it carry that value around
+    // the loop in a cycle of phis (header and inner join): the pair must become one phi per block.
+    bool testSsaCongruentPhis()
+    {
+        const std::string text = R"(
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %buf
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %arr ArrayStride 4
+               OpDecorate %blk Block
+               OpMemberDecorate %blk 0 Offset 0
+               OpDecorate %buf DescriptorSet 0
+               OpDecorate %buf Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %bool = OpTypeBool
+       %uint = OpTypeInt 32 0
+        %arr = OpTypeRuntimeArray %uint
+        %blk = OpTypeStruct %arr
+    %ptr_blk = OpTypePointer StorageBuffer %blk
+      %ptr_u = OpTypePointer StorageBuffer %uint
+      %ptr_f = OpTypePointer Function %uint
+        %buf = OpVariable %ptr_blk StorageBuffer
+         %u0 = OpConstant %uint 0
+         %u1 = OpConstant %uint 1
+         %u4 = OpConstant %uint 4
+         %u8 = OpConstant %uint 8
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+          %a = OpVariable %ptr_f Function
+          %b = OpVariable %ptr_f Function
+          %i = OpVariable %ptr_f Function
+         %p0 = OpAccessChain %ptr_u %buf %u0 %u0
+         %p1 = OpAccessChain %ptr_u %buf %u0 %u1
+          %x = OpLoad %uint %p0
+          %y = OpLoad %uint %p1
+               OpStore %a %x
+               OpStore %b %x
+               OpStore %i %u0
+               OpBranch %header
+     %header = OpLabel
+               OpLoopMerge %exit %cont None
+               OpBranch %body
+       %body = OpLabel
+         %iv = OpLoad %uint %i
+          %c = OpULessThan %bool %iv %u4
+               OpSelectionMerge %join None
+               OpBranchConditional %c %set %join
+        %set = OpLabel
+               OpStore %a %y
+               OpStore %b %y
+               OpBranch %join
+       %join = OpLabel
+        %iv2 = OpIAdd %uint %iv %u1
+               OpStore %i %iv2
+       %done = OpUGreaterThanEqual %bool %iv2 %u8
+               OpBranch %cont
+       %cont = OpLabel
+               OpBranchConditional %done %exit %header
+       %exit = OpLabel
+         %ra = OpLoad %uint %a
+         %rb = OpLoad %uint %b
+               OpStore %p0 %ra
+               OpStore %p1 %rb
+               OpReturn
+               OpFunctionEnd
+)";
+        std::string err;
+        const auto words = ame::shader::assembleSpirv(text, "vulkan1.2", &err);
+        if (!words)
+        {
+            std::cerr << "[FAIL] ssa_congruent_phis: assembly: " << err << "\n";
+            return false;
+        }
+        ame::shader::SsaPromoteStats st{};
+        const auto out = ame::shader::promoteFunctionVariables(*words, &err, &st);
+        if (!out)
+        {
+            std::cerr << "[FAIL] ssa_congruent_phis: " << err << "\n";
+            return false;
+        }
+        uint32_t phis = 0u;
+        for (size_t i = 5; i < out->size(); i += (*out)[i] >> 16) phis += ((*out)[i] & 0xFFFFu) == spv::OpPhi ? 1u : 0u;
+        // Header: the shared register and the counter; join: the shared register.
+        if (phis != 3u || st.phis != 3u)
+        {
+            std::cerr << "[FAIL] ssa_congruent_phis: " << phis << " phis emitted, " << st.phis << " counted, want 3\n";
+            return false;
+        }
+        if (!validateSpirvWithTool(*out, "ssa_congruent_phis")) return false;
+        std::cout << "[PASS] ssa_congruent_phis\n";
+        return true;
+    }
 } // namespace
 
 namespace
@@ -2940,6 +3046,188 @@ namespace
         return ok;
     }
 
+    // The compiler spills V#s to lanes of one VGPR (v_writelane_b32) and reloads them (v_readlane_b32) before each
+    // access (indirect_diffuse_lighting:CS_ScreenProbes_Inject). Each reload must bind the table slot its lanes
+    // came from, and a reloaded V# used as raw words must keep exactly its own fetch.
+    // A load next to an SGPR spill VGPR leaves it a pure spill: the load writes only its own dwords (a 2-component
+    // sample into v[107:108] beside a spill in v111 made every spill lane a wave operation).
+    bool testLaneSpillNeighbours()
+    {
+        namespace sh = ame::shader;
+        auto pure = [](uint32_t load_op) -> std::optional<bool> {
+            const std::vector<uint32_t> code = {
+                0xD7610005u, 0x00010A00u,   // v_writelane_b32 v5, s0, 5
+                load_op,     0x80010400u,   // buffer_load_dword{,x2} v4.., off, s[4:7], 0
+                0xBF8C3F70u,                // s_waitcnt vmcnt(0)
+                0xD7600001u, 0x00010B05u,   // v_readlane_b32 s1, v5, 5
+                0xBF810000u,                // s_endpgm
+            };
+            const auto dec = decodeCase(code, "lane_spill_neighbours");
+            std::string err;
+            const auto lifted = dec ? sh::ir::liftProgram(*dec, &err) : std::nullopt;
+            if (!lifted) return std::nullopt;
+            const auto spills = sh::findLaneSpills(*lifted, sh::ShaderStage::compute, nullptr, true, 8u);
+            if (!spills) return std::nullopt;
+            return spills->non_pure[5] == 0u;
+        };
+        const auto one = pure(0xE0300000u); // buffer_load_dword v4
+        const auto two = pure(0xE0340000u); // buffer_load_dwordx2 v[4:5]
+        if (one != std::optional<bool>{true} || two != std::optional<bool>{false})
+        {
+            std::cerr << "[FAIL] lane_spill_neighbours: v5 pure after a dword load " << (one ? int(*one) : -1)
+                      << ", after a dwordx2 load " << (two ? int(*two) : -1) << "\n";
+            return false;
+        }
+        std::cout << "[PASS] lane_spill_neighbours\n";
+        return true;
+    }
+
+    bool testLaneSpilledDescriptors()
+    {
+        namespace sh = ame::shader;
+        constexpr auto writelane = [](uint32_t sgpr, uint32_t lane) { return std::array{0xD761000Au, sgpr | ((128u + lane) << 9)}; };
+        constexpr auto readlane = [](uint32_t sgpr, uint32_t lane) { return std::array{0xD7600000u | sgpr, 0x10Au | ((128u + lane) << 9)}; };
+        std::vector<uint32_t> code = {0xBE810380u}; // s_mov_b32 s1, 0
+        auto add = [&](std::initializer_list<uint32_t> words) { code.insert(code.end(), words); };
+        auto spill = [&](uint32_t table_off, uint32_t first_lane) {
+            add({0xF4080200u, 0xFA000000u | table_off}); // s_load_dwordx4 s[8:11], s[0:1], table_off
+            add({0xBF8CC07Fu});                          // s_waitcnt lgkmcnt(0)
+            for (uint32_t k = 0; k < 4u; ++k)
+            {
+                const auto w = writelane(8u + k, first_lane + k); // v_writelane_b32 v10, s[8 + k], first_lane + k
+                add({w[0], w[1]});
+            }
+        };
+        auto reload = [&](uint32_t first_lane) {
+            for (uint32_t k = 0; k < 4u; ++k)
+            {
+                const auto w = readlane(12u + k, first_lane + k); // v_readlane_b32 s[12 + k], v10, first_lane + k
+                add({w[0], w[1]});
+            }
+        };
+        spill(0x00u, 0u);           // A in lanes 0..3
+        spill(0x20u, 4u);           // B in lanes 4..7
+        spill(0x40u, 8u);           // C in lanes 8..11
+        add({0x34020082u});         // v_lshlrev_b32 v1, 2, v0
+        reload(4u);
+        add({0xE0301000u, 0x80030201u}); // buffer_load_dword v2, v1, s[12:15], 0 offen (B)
+        reload(0u);
+        add({0xE0002000u, 0x80030401u}); // buffer_load_format_x v4, v1, s[12:15], 0 idxen (A)
+        reload(8u);
+        add({0xBF8C3F70u});              // s_waitcnt vmcnt(0)
+        add({0xE0701000u, 0x80030201u}); // buffer_store_dword v2, v1, s[12:15], 0 offen (C)
+        reload(4u);
+        add({0x800CFF0Cu, 0x00000100u}); // s_add_u32 s12, s12, 0x100 (B's base moved: a run-time V#)
+        add({0xE0301000u, 0x80030301u}); // buffer_load_dword v3, v1, s[12:15], 0 offen
+        reload(8u);
+        add({0xBF8C3F70u});              // s_waitcnt vmcnt(0)
+        add({0xE0701000u, 0x80030301u}); // buffer_store_dword v3, v1, s[12:15], 0 offen (C)
+        add({0xE0701000u, 0x80030401u}); // buffer_store_dword v4, v1, s[12:15], 0 offen (C)
+        add({0xBF810000u});              // s_endpgm
+
+        sh::NativeProgram prog{};
+        prog.stage = sh::HwStage::cs;
+        prog.wave32 = true;
+        prog.threadgroup_size = {32, 1, 1};
+        prog.compute_pgm_rsrc2 = 0x84u; // 2 user SGPRs + tgid_x_en
+        prog.code = code;
+        prog.root_layout = {rootEntry(sh::root_entry::table, 0, 1, 0)};
+        const auto dec = decodeCase(code, "lane_spilled_descriptors");
+        if (!dec)
+        {
+            return false;
+        }
+        const auto plan = sh::analyzeResources(*dec, prog.root_layout, prog.used_resources, prog.compute_pgm_rsrc2);
+        std::vector<const sh::InstResourceInfo*> fetches;
+        std::vector<const sh::InstResourceInfo*> accesses;
+        for (const auto& inst : *dec)
+        {
+            if (inst.enc == sh::gfx10::Encoding::smem) fetches.push_back(plan.findInst(inst.offset_bytes));
+            if (inst.enc == sh::gfx10::Encoding::mubuf) accesses.push_back(plan.findInst(inst.offset_bytes));
+        }
+        auto table_slot = [&](size_t access) -> int64_t {
+            const auto* info = accesses[access];
+            const auto* b = info != nullptr && info->resolved && !info->raw_address ? plan.findBinding(info->binding) : nullptr;
+            return b != nullptr && !b->is_fallback && b->user_data_dword == 0u ? int64_t{b->table_offset_bytes} : -1;
+        };
+        const bool fetches_ok = fetches.size() == 3u && std::all_of(fetches.begin(), fetches.end(), [](const auto* f) {
+                                    return f != nullptr && f->is_descriptor_fetch;
+                                });
+        // Only B's words are read at run time.
+        // The runtime hands them over in the typed buffer table (it reads them anyway to bind B), not the shader
+        // through the address table from the heap.
+        auto words_slot = [&](size_t fetch) {
+            const auto* b = plan.findBinding(fetches[fetch]->binding);
+            return b != nullptr ? b->words_table_slot : UINT32_MAX;
+        };
+        const bool words_ok = fetches_ok && !fetches[0]->loads_descriptor_words && fetches[1]->loads_descriptor_words &&
+                              !fetches[2]->loads_descriptor_words && words_slot(0) == UINT32_MAX &&
+                              words_slot(1) != UINT32_MAX && words_slot(2) == UINT32_MAX &&
+                              plan.descriptorWordsBinding(*fetches[1], 4u) != nullptr;
+        const bool raw_ok = accesses.size() == 6u && accesses[3] != nullptr && accesses[3]->raw_address;
+        bool ok = fetches_ok && words_ok && raw_ok && table_slot(0) == 0x20 && table_slot(1) == 0x00 &&
+                  table_slot(2) == 0x40 && table_slot(4) == 0x40 && table_slot(5) == 0x40 &&
+                  std::none_of(plan.bindings.begin(), plan.bindings.end(), [](const auto& b) { return b.is_fallback; });
+        if (!ok)
+        {
+            std::cerr << "[FAIL] lane_spilled_descriptors: plan mismatch (fetches " << fetches_ok << ", words "
+                      << words_ok << ", raw " << raw_ok << ", slots";
+            for (size_t i = 0; i < accesses.size(); ++i) std::cerr << " " << table_slot(i);
+            std::cerr << ")\n";
+        }
+        std::string err;
+        auto compiled = sh::compileXboxProgram(prog, &err);
+        if (!compiled || !validateSpirvWithTool(compiled->words, "lane_spilled_descriptors"))
+        {
+            std::cerr << "[FAIL] lane_spilled_descriptors: compile/validate failed: " << err << "\n";
+            ok = false;
+        }
+
+        // A V# copied to VGPRs and read back with v_readfirstlane (the head of a waterfall loop over a descriptor
+        // the compiler could not prove uniform) is still the table slot.
+        {
+            const std::vector<uint32_t> broadcast = {
+                0xBE810380u,              // s_mov_b32 s1, 0
+                0xF4080200u, 0xFA000060u, // s_load_dwordx4 s[8:11], s[0:1], 0x60
+                0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+                0x7E280208u,              // v_mov_b32 v20, s8
+                0x7E2A0209u,              // v_mov_b32 v21, s9
+                0x7E2C020Au,              // v_mov_b32 v22, s10
+                0x7E2E020Bu,              // v_mov_b32 v23, s11
+                0x34020082u,              // v_lshlrev_b32 v1, 2, v0
+                0x7E180514u,              // v_readfirstlane_b32 s12, v20
+                0x7E1A0515u,              // v_readfirstlane_b32 s13, v21
+                0x7E1C0516u,              // v_readfirstlane_b32 s14, v22
+                0x7E1E0517u,              // v_readfirstlane_b32 s15, v23
+                0xE0002000u, 0x80030201u, // buffer_load_format_x v2, v1, s[12:15], 0 idxen
+                0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+                0xE0701000u, 0x80030201u, // buffer_store_dword v2, v1, s[12:15], 0 offen
+                0xBF810000u,              // s_endpgm
+            };
+            const auto bdec = decodeCase(broadcast, "lane_spilled_descriptors_broadcast");
+            const auto bplan = bdec ? sh::analyzeResources(*bdec, prog.root_layout, prog.used_resources, prog.compute_pgm_rsrc2)
+                                    : sh::ResourcePlan{};
+            bool bound = bdec.has_value();
+            for (size_t i = 0; bdec && i < bdec->size(); ++i)
+            {
+                if ((*bdec)[i].enc != sh::gfx10::Encoding::mubuf) continue;
+                const auto* info = bplan.findInst((*bdec)[i].offset_bytes);
+                const auto* b = info != nullptr && info->resolved ? bplan.findBinding(info->binding) : nullptr;
+                bound &= b != nullptr && !b->is_fallback && b->user_data_dword == 0u && b->table_offset_bytes == 0x60u;
+            }
+            if (!bound)
+            {
+                std::cerr << "[FAIL] lane_spilled_descriptors: readfirstlane of a V# copied to VGPRs is not bound\n";
+                ok = false;
+            }
+        }
+        if (ok)
+        {
+            std::cout << "[PASS] lane_spilled_descriptors\n";
+        }
+        return ok;
+    }
+
     bool testWave64HalfMaskCoherenceAndDispatchLimits()
     {
         namespace sh = ame::shader;
@@ -2948,7 +3236,7 @@ namespace
         // 1. Wave64 compute shader using 32-bit exec_lo/exec_hi writes, s_bcnt1_i32_b64 exec, glc stores/loads,
         //    s_waitcnt_vscnt null, 0, and device atomic: verify compileXboxCompute (thread-dimension limits enabled)
         //    emits DecorationCoherent, OpMemoryBarrier(ScopeDevice), and validates for both native wave64 and
-        //    subgroup32 dual-bank.
+        //    subgroup32 dual-bank. s_nop 0 and s_waitcnt vmcnt(0) add no barrier (one OpMemoryBarrier, the vscnt's).
         const std::vector<uint32_t> code = {
             0xBE9A107Eu,              // s_bcnt1_i32_b64 s26, exec
             0xBEFE03FFu, 0xFFFF0000u, // s_mov_b32 exec_lo, 0xffff0000
@@ -2958,7 +3246,9 @@ namespace
             0xBEFE03C1u,              // s_mov_b32 exec_lo, -1
             0x34020082u,              // v_lshlrev_b32_e32 v1, 2, v0
             0x7E04021Au,              // v_mov_b32_e32 v2, s26
+            0xBF800000u,              // s_nop 0
             0xDC718000u, 0x00000201u, // global_store_dword v1, v2, s[0:1] glc
+            0xBF8C3F70u,              // s_waitcnt vmcnt(0)
             0xBBFD0000u,              // s_waitcnt_vscnt null, 0
             0xDCC98000u, 0x03000201u, // global_atomic_add v3, v1, v2, s[0:1] glc
             0xDC318000u, 0x04000001u, // global_load_dword v4, v1, s[0:1] glc
@@ -2987,7 +3277,7 @@ namespace
                 continue;
             }
             bool saw_coherent = false;
-            bool saw_mem_barrier = false;
+            uint32_t mem_barriers = 0;
             bool saw_limit_cmp = false;
             const auto& w = compiled->spirv.words;
             for (size_t i = 5; i < w.size();)
@@ -3001,7 +3291,7 @@ namespace
                 }
                 if (op == spv::OpMemoryBarrier)
                 {
-                    saw_mem_barrier = true;
+                    ++mem_barriers;
                 }
                 if (op == spv::OpULessThan)
                 {
@@ -3009,10 +3299,10 @@ namespace
                 }
                 i += wc;
             }
-            if (!saw_coherent || !saw_mem_barrier || !saw_limit_cmp)
+            if (!saw_coherent || mem_barriers != 1u || !saw_limit_cmp)
             {
                 std::cerr << "[FAIL] " << label << ": saw_coherent=" << saw_coherent
-                          << " saw_mem_barrier=" << saw_mem_barrier << " saw_limit_cmp=" << saw_limit_cmp << "\n";
+                          << " mem_barriers=" << mem_barriers << " saw_limit_cmp=" << saw_limit_cmp << "\n";
                 ok = false;
             }
         }
@@ -3028,17 +3318,19 @@ namespace
     // A wave64 lane reading the LDS slot lane + 32 wrote, with and without an s_barrier between them. Without
     // one the program relies on the wave's LDS operations running in order: half waves would put the writer in
     // another subgroup (CS_AlphaTransmissionBlurGaussianY), so it must stay one dual-banked subgroup with a
-    // subgroup barrier after the write.
+    // subgroup barrier after the write. An LDS atomic in place of the write is read the same way.
     bool testWave64LdsLockstep()
     {
         bool ok = true;
-        for (const bool with_barrier : {false, true})
+        for (const int variant : {0, 1, 2})
         {
+            const bool with_barrier = variant == 1;
+            const bool atomic = variant == 2;
             std::vector<uint32_t> code = {
                 0x34020082u,              // v_lshlrev_b32_e32 v1, 2, v0
                 0xDC308000u, 0x02000001u, // global_load_dword v2, v1, s[0:1]
                 0xBF8C3F70u,              // s_waitcnt vmcnt(0)
-                0xD8340010u, 0x00000201u, // ds_write_b32 v1, v2 offset:16
+                atomic ? 0xD8000010u : 0xD8340010u, 0x00000201u, // ds_add_u32 / ds_write_b32 v1, v2 offset:16
             };
             if (with_barrier)
             {
@@ -3050,7 +3342,9 @@ namespace
                 0xDC708000u, 0x00020401u, // global_store_dword v1, v4, s[2:3]
                 0xBF810000u,              // s_endpgm
             });
-            const std::string label = with_barrier ? "wave64_lds_barrier_half_wave" : "wave64_lds_lockstep_dual";
+            const std::string label = with_barrier ? "wave64_lds_barrier_half_wave"
+                                      : atomic     ? "wave64_lds_atomic_lockstep_dual"
+                                                   : "wave64_lds_lockstep_dual";
             CompileOptions opts{};
             opts.wave32 = false;
             opts.workgroup_size = {64u, 1u, 1u};
@@ -3086,8 +3380,8 @@ namespace
         }
         if (ok)
         {
-            std::cout << "[PASS] wave64_lds_lockstep (barrier-less LDS exchange stays dual-banked and synced, "
-                         "s_barrier allows half waves)\n";
+            std::cout << "[PASS] wave64_lds_lockstep (barrier-less LDS exchange, by a write or an atomic, stays "
+                         "dual-banked and synced, s_barrier allows half waves)\n";
         }
         return ok;
     }
@@ -3101,6 +3395,28 @@ namespace
         uint32_t spv(Function& fn, uint32_t block, uint32_t opcode, Type t, std::vector<uint32_t> ops)
         {
             return fn.add(Op::spv, t, block, std::move(ops), opcode);
+        }
+
+        // The integer and logic operations a lifted query's flags are computed with, every user data word holding g
+        // (~0 for anything else).
+        uint32_t evalU32(const Function& fn, uint32_t v, uint32_t g)
+        {
+            const Inst& i = fn.at(v);
+            if (i.op == Op::constant) return i.a;
+            if (i.op == Op::user_data) return g;
+            if (i.op != Op::spv) return ~0u;
+            auto x = [&](size_t k) { return evalU32(fn, i.operands[k], g); };
+            switch (i.a)
+            {
+            case spv::OpBitwiseAnd: return x(0) & x(1);
+            case spv::OpBitwiseOr: return x(0) | x(1);
+            case spv::OpIEqual: return x(0) == x(1) ? 1u : 0u;
+            case spv::OpINotEqual: return x(0) != x(1) ? 1u : 0u;
+            case spv::OpSelect: return x(0) != 0u ? x(1) : x(2);
+            case spv::OpLogicalNot: return x(0) != 0u ? 0u : 1u;
+            case spv::OpLogicalAnd: return x(0) != 0u && x(1) != 0u ? 1u : 0u;
+            default: return ~0u;
+            }
         }
 
         uint32_t out(Function& fn, uint32_t block, uint32_t value, uint32_t comp = 0)
@@ -3312,6 +3628,783 @@ namespace
                                   verify(fn).empty();
                 ok &= check(good, write_in_loop ? "tir_load_numbering_loop_write" : "tir_load_numbering_loop", fn);
             }
+        }
+
+        // 4b'. A GLC load (buf_load kCoherentRead, guest_load kGuestCoherent) in a loop without writes, after a GLC load
+        //      of the same address: it reads what other waves wrote meanwhile (a spin wait), so it stays.
+        for (const bool guest : {false, true})
+        {
+            Function fn{};
+            fn.blocks.resize(3); // 0 -> 1 (loop) -> 1, 1 -> 2
+            const uint32_t t = fn.constB1(true);
+            const uint32_t idx = fn.constU32(5u);
+            auto load = [&](uint32_t b, bool coherent) {
+                if (!guest)
+                {
+                    const uint32_t l = fn.add(Op::buf_load, kU32, b, {t, idx});
+                    if (coherent) fn.at(l).d |= kCoherentRead;
+                    return l;
+                }
+                return fn.add(Op::guest_load, kU32, b, {t, idx, idx, idx, t}, 1u, coherent ? kGuestCoherent : 0u);
+            };
+            const uint32_t l0 = load(0, true);
+            fn.blocks[0].succ = {1u, kNone};
+            fn.addEdge(0, 1);
+            const uint32_t l1 = load(1, true);
+            const uint32_t c = spv(fn, 1, spv::OpIEqual, kB1, {l1, fn.constU32(0u)});
+            fn.blocks[1].succ = {1u, 2u};
+            fn.blocks[1].cond = c;
+            fn.addEdge(1, 1);
+            fn.addEdge(1, 2);
+            fn.add(Op::buf_store, kVoid, 2, {t, l0, l1});
+            valueNumber(fn);
+            ok &= check(fn.at(l1).op != Op::nop && verify(fn).empty(),
+                        guest ? "tir_load_numbering_glc_guest" : "tir_load_numbering_glc", fn);
+        }
+
+        // 4c1. A typed buffer element read with uniform operands (buffer_load_format_x of an SGPR index) is the same
+        //      in every lane: v_readfirstlane_b32 of it (one lane's value as a bitwise-or reduction) is the value.
+        //      An index that varies keeps the reduction.
+        for (const bool uniform : {true, false})
+        {
+            Function fn{};
+            fn.blocks.resize(1);
+            const uint32_t t = fn.constB1(true);
+            const uint32_t index = uniform ? fn.add(Op::user_data, kU32, 0, {}, 0) : fn.add(Op::local_id, kU32, 0, {}, 0);
+            const uint32_t el = fn.add(Op::typed_load, vec(kU32, 4u), 0, {t, fn.constU32(1u), index, fn.constU32(0u)}, 3u);
+            const uint32_t x = spv(fn, 0, spv::OpCompositeExtract, kU32, {el});
+            fn.at(x).lits = {0u};
+            const uint32_t first = spv(fn, 0, spv::OpIEqual, kB1, {fn.add(Op::lane_id, kU32, 0), fn.constU32(0u)});
+            const uint32_t r = fn.add(Op::reduce, kU32, 0, {spv(fn, 0, spv::OpSelect, kU32, {first, x, fn.constU32(0u)})},
+                                      spv::OpGroupNonUniformBitwiseOr);
+            const uint32_t store = fn.add(Op::buf_store, kVoid, 0, {t, fn.constU32(0u), r});
+            optimize(fn);
+            const bool good = (fn.at(store).operands[2] == x) == uniform && verify(fn).empty();
+            ok &= check(good, uniform ? "tir_typed_load_uniform_first_lane" : "tir_typed_load_varying_first_lane", fn);
+        }
+
+        // 4c2. An EXEC-masked write in a loop (v = select(e, x, v) with e = live && c, live narrowed each turn): its
+        //      old value is read only where a lane has left the loop, and only by the write itself. Read under e
+        //      alone (a store under e, a store in the block the branch on e enters, an EXEC-narrowed select), it
+        //      becomes x and the loop carries nothing; read after the loop, by a store of every lane or by a wave
+        //      operation, it keeps the old value.
+        {
+            enum class Reader : uint8_t { exec_store, branch_store, narrowed_select, after_loop, ballot };
+            for (const Reader reader : {Reader::exec_store, Reader::branch_store, Reader::narrowed_select,
+                                        Reader::after_loop, Reader::ballot})
+            {
+                Function fn{};
+                // 0 -> 1 (header) -> 2 -> 3 (latch) -> 1, 1 -> 4; with branch_store 2 -> 5 -> 3 where e holds
+                fn.blocks.resize(reader == Reader::branch_store ? 6u : 5u);
+                const uint32_t t = fn.constB1(true);
+                fn.blocks[0].succ = {1u, kNone};
+                fn.addEdge(0, 1);
+                const uint32_t live = fn.add(Op::phi, kB1, 1, {t, 0u});
+                const uint32_t v = fn.add(Op::phi, kU32, 1, {fn.constU32(0u), 0u});
+                const uint32_t x = fn.add(Op::user_data, kU32, 1, {}, 0);
+                const uint32_t c = spv(fn, 1, spv::OpULessThan, kB1, {x, fn.add(Op::local_id, kU32, 1, {}, 0)});
+                const uint32_t e = spv(fn, 1, spv::OpLogicalAnd, kB1, {live, c});
+                const uint32_t w = spv(fn, 1, spv::OpSelect, kU32, {e, x, v});
+                fn.at(w).d = kExecSelect;
+                const uint32_t any = fn.add(Op::any, kB1, 1, {live});
+                fn.blocks[1].succ = {2u, 4u};
+                fn.blocks[1].cond = any;
+                fn.addEdge(1, 2);
+                fn.addEdge(1, 4);
+                const uint32_t sum = spv(fn, 2, spv::OpIAdd, kU32, {w, fn.constU32(1u)});
+                switch (reader)
+                {
+                case Reader::exec_store: fn.add(Op::buf_store, kVoid, 2, {e, fn.constU32(1u), sum}); break;
+                case Reader::branch_store: break;
+                case Reader::narrowed_select:
+                {
+                    const uint32_t e2 = spv(fn, 2, spv::OpLogicalAnd, kB1, {e, fn.add(Op::helper, kB1, 2)});
+                    fn.add(Op::buf_store, kVoid, 2, {e2, fn.constU32(1u), spv(fn, 2, spv::OpSelect, kU32, {e2, sum, w})});
+                    break;
+                }
+                case Reader::after_loop: fn.add(Op::buf_store, kVoid, 4, {t, fn.constU32(1u), w}); break;
+                case Reader::ballot:
+                    fn.add(Op::buf_store, kVoid, 2, {t, fn.constU32(1u), fn.add(Op::ballot, kU32, 2, {spv(fn, 2, spv::OpIEqual, kB1, {sum, fn.constU32(3u)})})});
+                    break;
+                }
+                if (reader == Reader::branch_store)
+                {
+                    fn.blocks[2].succ = {5u, 3u};
+                    fn.blocks[2].cond = e;
+                    fn.addEdge(2, 5);
+                    fn.addEdge(2, 3);
+                    fn.add(Op::buf_store, kVoid, 5, {t, fn.constU32(1u), sum});
+                    fn.blocks[5].succ = {3u, kNone};
+                    fn.addEdge(5, 3);
+                }
+                else
+                {
+                    fn.blocks[2].succ = {3u, kNone};
+                    fn.addEdge(2, 3);
+                }
+                fn.blocks[3].succ = {1u, kNone};
+                fn.addEdge(3, 1);
+                fn.at(live).operands[1] = spv(fn, 3, spv::OpLogicalAnd, kB1, {live, spv(fn, 3, spv::OpLogicalNot, kB1, {c})});
+                fn.at(v).operands[1] = w;
+                optimize(fn);
+                const bool folded = reader != Reader::after_loop && reader != Reader::ballot;
+                const bool good = (fn.at(w).op == Op::nop) == folded && (fn.at(v).op == Op::nop) == folded &&
+                                  verify(fn).empty();
+                static constexpr const char* kNames[] = {"tir_exec_select_read_under_exec", "tir_exec_select_read_in_branch",
+                                                         "tir_exec_select_read_narrowed", "tir_exec_select_read_after_loop",
+                                                         "tir_exec_select_read_by_ballot"};
+                ok &= check(good, kNames[static_cast<size_t>(reader)], fn);
+            }
+        }
+
+        // 4c3. Selects read only under their condition: the address of an LDS load under p, select(p, i, 0), becomes i
+        //      unless the target keeps address selects (RADV, TargetFeatures::keep_address_selects); the value of a
+        //      store under p, select(p, x, y), becomes x on both targets.
+        for (const bool keep : {false, true})
+        {
+            Function fn{};
+            fn.blocks.resize(1);
+            fn.keep_address_selects = keep;
+            const uint32_t t = fn.constB1(true);
+            const uint32_t x = fn.add(Op::user_data, kU32, 0, {}, 0);
+            const uint32_t y = fn.add(Op::user_data, kU32, 0, {}, 1);
+            const uint32_t id = fn.add(Op::local_id, kU32, 0, {}, 0);
+            const uint32_t p = spv(fn, 0, spv::OpULessThan, kB1, {id, x});
+            const uint32_t address = spv(fn, 0, spv::OpSelect, kU32, {p, id, fn.constU32(0u)});
+            const uint32_t load = fn.add(Op::lds_load, kU32, 0, {p, address});
+            fn.add(Op::buf_store, kVoid, 0, {t, id, spv(fn, 0, spv::OpSelect, kU32, {p, load, y})});
+            const uint32_t value = spv(fn, 0, spv::OpSelect, kU32, {p, x, y});
+            const uint32_t store = fn.add(Op::buf_store, kVoid, 0, {p, fn.constU32(1u), value});
+            optimize(fn);
+            const bool good = (fn.at(load).operands[1] == id) == !keep && fn.at(store).operands[2] == x &&
+                              verify(fn).empty();
+            ok &= check(good, keep ? "tir_select_address_kept_radv" : "tir_select_address_folded_nvidia", fn);
+        }
+
+        // 4d. Ray tracing: a loop around an intersect site is one traversal; its extent and origin are traced back to
+        //     their entry values, the T it exports is recognised as the hit T, and cutting it leaves the header with a native ray query whose getter replaces
+        //     the value the loop computed, in TIR and in the lifted program's CFG.
+        {
+            Function fn{};
+            fn.blocks.resize(4); // 0 -> 1 (header) -> 2 (intersect) -> 1, 1 -> 3
+            const uint32_t t = fn.constB1(true);
+            const uint32_t root = fn.add(Op::user_data, kU32, 0, {}, 0);
+            const uint32_t ox = spv(fn, 0, spv::OpBitcast, kF32, {fn.add(Op::user_data, kU32, 0, {}, 1)});
+            const uint32_t tmax = fn.constF32(100.0f);
+            fn.blocks[0].succ = {1u, kNone};
+            fn.addEdge(0, 1);
+            const uint32_t node = fn.add(Op::phi, kU32, 1, {root, 0u});
+            const uint32_t tcur = fn.add(Op::phi, kF32, 1, {tmax, 0u});
+            const uint32_t more = spv(fn, 1, spv::OpINotEqual, kB1, {node, fn.constU32(0xFFFFFFFFu)});
+            fn.blocks[1].succ = {2u, 3u};
+            fn.blocks[1].cond = more;
+            fn.addEdge(1, 2);
+            fn.addEdge(1, 3);
+            const uint32_t one = fn.constF32(1.0f);
+            const uint32_t k0 = fn.constU32(0u);
+            const uint32_t r = fn.add(Op::bvh, vec(kU32, 4u), 2,
+                                      {t, k0, k0, k0, k0, node, k0, tcur, ox, one, one, one, one, one, one, one}, 1u);
+            auto part = [&](uint32_t k) {
+                const uint32_t e = spv(fn, 2, spv::OpCompositeExtract, kU32, {r});
+                fn.at(e).lits = {k};
+                return e;
+            };
+            const uint32_t next = part(0u);
+            const uint32_t rcp = spv(fn, 2, spv::OpFDiv, kF32, {one, spv(fn, 2, spv::OpBitcast, kF32, {part(1u)})});
+            const uint32_t hit_t = spv(fn, 2, spv::OpFMul, kF32, {spv(fn, 2, spv::OpBitcast, kF32, {part(0u)}), rcp});
+            const uint32_t closer = spv(fn, 2, spv::OpFOrdLessThan, kB1, {hit_t, tcur});
+            const uint32_t tnew = spv(fn, 2, spv::OpSelect, kF32, {closer, hit_t, tcur});
+            fn.blocks[2].succ = {1u, kNone};
+            fn.addEdge(2, 1);
+            fn.at(node).operands[1] = next;
+            fn.at(tcur).operands[1] = tnew;
+            const uint32_t store = fn.add(Op::buf_store, kVoid, 3, {t, k0, spv(fn, 3, spv::OpBitcast, kU32, {tcur})});
+
+            ame::shader::ir::Program prog{};
+            prog.has_branches = true;
+            prog.blocks.resize(4);
+            for (uint32_t b = 0; b < 4; ++b)
+            {
+                prog.blocks[b].id = b;
+                ame::shader::ir::Instruction last{};
+                last.op = b == 1u ? ame::shader::ir::OpKind::cbranch_scc1 : ame::shader::ir::OpKind::branch;
+                last.target_block = b == 1u ? 3u : 1u;
+                prog.blocks[b].fallthrough_block = b == 1u ? std::optional<uint32_t>(2u) : std::nullopt;
+                prog.blocks[b].insts.push_back(last);
+            }
+            prog.blocks[3].insts.back().op = ame::shader::ir::OpKind::nop;
+            prog.blocks[3].ends_with_endpgm = true;
+
+            const std::vector<Traversal> found = findTraversals(fn);
+            bool good = found.size() == 1u && found[0].header == 1u && found[0].blocks == std::vector<uint32_t>{1u, 2u} &&
+                        found[0].exits == std::vector<uint32_t>{3u} && found[0].sites == std::vector<uint32_t>{r} &&
+                        found[0].shape == TraversalShape::short_stack && traversalExit(fn, found[0]) == 3u;
+            if (good)
+            {
+                const Dominators dom(fn);
+                good = entryValue(fn, dom, found[0], tcur) == tmax && entryValue(fn, dom, found[0], ox) == ox &&
+                       entryValue(fn, dom, found[0], next) == std::nullopt;
+                const std::vector<LiveOut> outs = classifyLiveOuts(fn, found[0], found);
+                good = good && outs.size() == 1u && outs[0].value == tcur && outs[0].kind == LiveOutKind::hit_t;
+            }
+            uint32_t trace = 0;
+            uint32_t got = 0;
+            if (good)
+            {
+                good = cutTraversal(
+                    fn, prog, found[0],
+                    [&](uint32_t h) {
+                        trace = fn.add(Op::rq_trace, kVoid, h,
+                                       {t, root, k0, k0, fn.constU32(0xFFu), ox, one, one, fn.constF32(0.0f), one, one, one,
+                                        tmax},
+                                       0u);
+                    },
+                    [&](uint32_t h, uint32_t v) {
+                        got = v;
+                        return fn.add(Op::rq_get, kF32, h, {t}, 0u, static_cast<uint32_t>(RqGet::t), 1u);
+                    },
+                    nullptr);
+            }
+            optimize(fn);
+            if (good)
+            {
+                const Inst& stored = fn.at(fn.at(store).operands[2]);
+                const Inst& getter = fn.at(stored.operands[0]);
+                const auto& hdr = prog.blocks[1].insts.back();
+                good = got == tcur && fn.at(trace).op == Op::rq_trace && getter.op == Op::rq_get &&
+                       fn.at(r).op == Op::nop && fn.blocks[1].succ[0] == 3u && fn.blocks[1].succ[1] == kNone &&
+                       fn.blocks[3].preds == std::vector<uint32_t>{1u} && fn.blocks[2].insts.empty() &&
+                       hdr.op == ame::shader::ir::OpKind::branch && hdr.target_block == 3u && verify(fn).empty();
+            }
+            ok &= check(good, "tir_traversal_cut", fn);
+        }
+
+        // 4e. A native ray query driven from the CFG (the lift's form): rq_init, a Proceed loop whose body confirms
+        //     candidates closer than the committed T, committed getters after it. The passes keep every query op and
+        //     do not merge the committed T read before Proceed with the one after it; the module validates, with
+        //     the TLAS address looked up in the acceleration structure table.
+        {
+            namespace sh = ame::shader;
+            Function fn{};
+            fn.stage = sh::ShaderStage::compute;
+            fn.blocks.resize(4); // 0 -> 1 (Proceed) -> 2 (candidate) -> 1, 1 -> 3
+            const uint32_t t = fn.constB1(true);
+            const uint32_t va_lo = fn.add(Op::buf_load, kU32, 0, {t, fn.constU32(0u)}, 0u);
+            const uint32_t va_hi = fn.add(Op::buf_load, kU32, 0, {t, fn.constU32(1u)}, 0u);
+            const uint32_t zero = fn.constF32(0.0f);
+            const uint32_t one = fn.constF32(1.0f);
+            const uint32_t init = fn.add(Op::rq_init, kVoid, 0,
+                                         {t, va_lo, va_hi, fn.constU32(0u), fn.constU32(0xFFu), zero, zero, zero,
+                                          fn.constF32(0.001f), zero, zero, one, fn.constF32(100.0f)},
+                                         0u);
+            fn.blocks[0].succ = {1u, kNone};
+            fn.addEdge(0, 1);
+            auto committed_t = [&](uint32_t b) {
+                return fn.add(Op::rq_get, kF32, b, {t}, 0u, static_cast<uint32_t>(RqGet::t), 1u);
+            };
+            const uint32_t before = committed_t(1);
+            const uint32_t more = fn.add(Op::rq_proceed, kB1, 1, {t}, 0u);
+            const uint32_t after = committed_t(1);
+            fn.blocks[1].succ = {2u, 3u};
+            fn.blocks[1].cond = more;
+            fn.addEdge(1, 2);
+            fn.addEdge(1, 3);
+            const uint32_t cand = fn.add(Op::rq_get, kF32, 2, {t}, 0u, static_cast<uint32_t>(RqGet::t), 0u);
+            const uint32_t closer = spv(fn, 2, spv::OpFOrdLessThan, kB1, {cand, before});
+            const uint32_t confirm = fn.add(Op::rq_confirm, kVoid, 2, {closer}, 0u);
+            fn.blocks[2].succ = {1u, kNone};
+            fn.addEdge(2, 1);
+            const uint32_t type = fn.add(Op::rq_get, kU32, 3, {t}, 0u, static_cast<uint32_t>(RqGet::type), 1u);
+            const uint32_t front = fn.add(Op::rq_get, kB1, 3, {t}, 0u, static_cast<uint32_t>(RqGet::front_face), 1u);
+            fn.add(Op::buf_store, kVoid, 3, {t, fn.constU32(2u), spv(fn, 3, spv::OpBitcast, kU32, {after})}, 0u);
+            fn.add(Op::buf_store, kVoid, 3, {t, fn.constU32(3u), type}, 0u);
+            fn.add(Op::buf_store, kVoid, 3, {front, fn.constU32(4u), fn.constU32(1u)}, 0u);
+            const uint32_t terminate = fn.add(Op::rq_terminate, kVoid, 3, {t}, 0u);
+
+            sh::ir::Program prog{};
+            prog.has_branches = true;
+            prog.blocks.resize(4);
+            for (uint32_t b = 0; b < 4; ++b)
+            {
+                prog.blocks[b].id = b;
+                sh::ir::Instruction last{};
+                last.op = b == 1u ? sh::ir::OpKind::cbranch_scc1 : sh::ir::OpKind::branch;
+                last.target_block = b == 1u ? 2u : 1u;
+                prog.blocks[b].fallthrough_block = b == 1u ? std::optional<uint32_t>(3u) : std::nullopt;
+                prog.blocks[b].insts.push_back(last);
+            }
+            prog.blocks[3].insts.back().op = sh::ir::OpKind::nop;
+            prog.blocks[3].ends_with_endpgm = true;
+
+            optimize(fn);
+            bool good = verify(fn).empty() && fn.at(init).op == Op::rq_init && fn.at(more).op == Op::rq_proceed &&
+                        fn.at(before).op == Op::rq_get && fn.at(after).op == Op::rq_get &&
+                        fn.at(confirm).op == Op::rq_confirm && fn.at(terminate).op == Op::rq_terminate &&
+                        fn.blocks[1].cond == more;
+
+            sh::ResourcePlan plan{};
+            plan.oracle_abi = false;
+            sh::ResourceBinding out_buf{};
+            out_buf.binding = 0;
+            out_buf.kind = sh::ResourceKind::ssbo_rw;
+            plan.bindings.push_back(out_buf);
+            const uint32_t table = sh::addAsTableBinding(plan);
+            good = good && table == 1u && sh::addAsTableBinding(plan) == 1u && plan.bindings.size() == 2u &&
+                   plan.asTable() == &plan.bindings[1] && plan.asTable()->kind == sh::ResourceKind::ssbo_ro;
+            if (good)
+            {
+                CompileOptions opts{};
+                opts.stage = sh::ShaderStage::compute;
+                Decline decline{};
+                const auto words = sh::tir::emitSpirv(fn, prog, opts, plan, &decline);
+                good = words.has_value() && validateSpirvWithTool(*words, "tir_ray_query_cfg");
+                if (good)
+                {
+                    const std::string text = sh::disassembleSpirv(*words);
+                    for (const char* want : {"OpRayQueryInitializeKHR", "OpRayQueryProceedKHR",
+                                             "OpRayQueryConfirmIntersectionKHR", "OpRayQueryTerminateKHR",
+                                             "OpConvertUToAccelerationStructureKHR", "as_lookup", "ray_query_valid"})
+                    {
+                        good = good && text.find(want) != std::string::npos;
+                    }
+                    if (!good) std::cerr << text << "\n";
+                }
+                else if (!words)
+                {
+                    std::cerr << "tir_ray_query_cfg: " << decline.reason << "\n";
+                }
+            }
+            ok &= check(good, "tir_ray_query_cfg", fn);
+        }
+
+        // 4f. A ShortStack traversal without any-hit code lifts: one per-lane loop whose node pointer starts at the
+        //     TLAS header's root, pending leaf pointer, packed state from the instance flags, instance mask test,
+        //     and a commit with ACCEPT_FIRST_HIT. The query traces opaque and first-hit with the folded mask, and
+        //     the committed leaf pointer read after the loop comes from the shadow tables.
+        //     With XDXR_ENABLE_ITERATION_LIMIT the step counter is compared with the limit in the loop: the
+        //     default (a constant) and a limit the title sets lift, taken as never reached (the lift says so); a
+        //     count read after the loop as data (CurrentNumIterations) declines; a test of it against the limit
+        //     (count > 65534 where the loop goes on while 65535 > count) is decided for a count below the limit,
+        //     and the lift notes it, while count > 100 is data. A count that reaches a read only through branches that contradict
+        //     each other (a register the compiler shares between paths) is not read, nor one an EXEC select drops
+        //     for the lanes that trace: the walk entered on c, select(c, 0, count) after it. The instance test with the
+        //     full mask is InstanceIDAndMask > 0xFFFFFF, and the flags may come from a second load of the instance
+        //     node: the loop writes no memory, so it reads the metadata word. A walk a wave-decided branch enters
+        //     (EXEC the intersect's predicate) starts the query only under EXEC, and a lane with EXEC clear keeps
+        //     the register it had; one the loop writes whatever EXEC is declines. With run-time ray flags F and the
+        //     template's FORCE_OPAQUE, IsOpaque decides only the leaf cull, which holds for every candidate or none:
+        //     the query starts only when it does not. Without the template flag, with IsOpaque deciding more, or with
+        //     a cull that does not keep the hit from committing, the walk declines. Template FORCE_NON_OPAQUE alone
+        //     (no any-hit selects to send candidates to, and a cull that never fires) still lifts.
+        enum class Instance
+        {
+            masked,
+            full_mask,
+            reloaded,
+        };
+        enum class StepCount
+        {
+            none,
+            default_limit,
+            title_limit,
+            read_after,
+            read_on_a_path,
+            read_on_no_path,
+            dropped_under_exec,
+            kept_under_exec,
+            limit_test_after, // count > 65534 after the walk (the loop's limit 65535 > count): folded
+            low_test_after,   // count > 100 after the walk: data
+        };
+        enum class ExecEntry
+        {
+            none,
+            kept,   // lanes with EXEC clear keep the exported register
+            unkept, // the loop writes it whatever EXEC is
+        };
+        enum class Opacity
+        {
+            none,
+            forced_cull,   // run-time ray flags F, template FORCE_OPAQUE, and the leaf cull on IsOpaque
+            unforced_cull, // the same without the template flag
+            observed,      // forced, and IsOpaque decides more than the cull
+            ungated,       // forced, and the cull ends the walk instead of keeping the hit from committing
+            folded_non_opaque, // template FORCE_NON_OPAQUE alone (no run-time flags), and the leaf cull on IsOpaque
+        };
+        auto shortStackLift = [&](StepCount steps, std::string& why, Instance inst = Instance::masked, ExecEntry entry = ExecEntry::none,
+                                  Opacity opacity = Opacity::none) {
+            const bool exec_entry = entry != ExecEntry::none;
+            namespace sh = ame::shader;
+            Function fn{};
+            fn.stage = sh::ShaderStage::compute;
+            // 0 -> 1 (header) -> 2 (iteration) -> 1, 1 -> 3. Under EXEC: 0 -> 4 -> 1 on c, else 0 -> 5, and
+            // 3 | 5 -> 6.
+            const bool under_exec = steps == StepCount::dropped_under_exec || steps == StepCount::kept_under_exec;
+            fn.blocks.resize(under_exec ? 7 : 4);
+            const uint32_t t = fn.constB1(true);
+            const uint32_t k0 = fn.constU32(0u);
+            const uint32_t one = fn.constF32(1.0f);
+            const uint32_t tlas_lo = fn.add(Op::user_data, kU32, 0, {}, 0u);
+            const uint32_t ray_flags = opacity != Opacity::none ? fn.add(Op::user_data, kU32, 0, {}, 10u) : 0u;
+            const uint32_t tlas_hi = fn.add(Op::user_data, kU32, 0, {}, 1u);
+            const uint32_t va = fn.add(Op::user_data, kU32, 0, {}, 2u);
+            const uint32_t ox = spv(fn, 0, spv::OpBitcast, kF32, {fn.add(Op::user_data, kU32, 0, {}, 3u)});
+            const uint32_t root = fn.add(Op::guest_load, kU32, 0,
+                                         {t, spv(fn, 0, spv::OpBitwiseOr, kU32, {tlas_lo, fn.constU32(48u)}), tlas_hi, k0, t}, 1u);
+            const uint32_t tmax = fn.constF32(100.0f);
+            // Entered by a wave-decided branch: EXEC is the intersect's predicate, and a lane with it clear keeps its
+            // registers (the lowering's EXEC selects).
+            const uint32_t exec = exec_entry ? spv(fn, 0, spv::OpINotEqual, kB1, {fn.add(Op::buf_load, kU32, 0, {t, fn.constU32(8u)}, 0u), k0}) : t;
+            const uint32_t old_leaf = exec_entry ? fn.add(Op::buf_load, kU32, 0, {t, fn.constU32(9u)}, 0u) : k0;
+            uint32_t enter = 0u;
+            if (under_exec)
+            {
+                enter = spv(fn, 0, spv::OpINotEqual, kB1, {fn.add(Op::buf_load, kU32, 0, {t, fn.constU32(7u)}, 0u), k0});
+                fn.blocks[0].succ = {4u, 5u};
+                fn.blocks[0].cond = enter;
+                fn.addEdge(0, 4);
+                fn.addEdge(0, 5);
+                fn.blocks[4].succ = {1u, kNone};
+                fn.addEdge(4, 1);
+            }
+            else
+            {
+                fn.blocks[0].succ = {1u, kNone};
+                fn.addEdge(0, 1);
+            }
+            const uint32_t node = fn.add(Op::phi, kU32, 1, {root, 0u});
+            const uint32_t tcur = fn.add(Op::phi, kF32, 1, {tmax, 0u});
+            const uint32_t state = fn.add(Op::phi, kU32, 1, {k0, 0u});
+            const uint32_t pleaf = fn.add(Op::phi, kU32, 1, {k0, 0u});
+            const uint32_t cleaf = fn.add(Op::phi, kU32, 1, {old_leaf, 0u});
+            const uint32_t cond = fn.add(Op::phi, kU32, 1, {fn.constU32(3u), 0u});
+            fn.blocks[1].succ = {2u, 3u};
+            fn.blocks[1].cond = spv(fn, 1, spv::OpIEqual, kB1, {cond, fn.constU32(3u)});
+            fn.addEdge(1, 2);
+            fn.addEdge(1, 3);
+
+            auto extract = [&](uint32_t v, uint32_t k) {
+                const uint32_t e = spv(fn, 2, spv::OpCompositeExtract, kU32, {v});
+                fn.at(e).lits = {k};
+                return e;
+            };
+            const uint32_t addr = spv(fn, 2, spv::OpIAddCarry, Type{Scalar::u32pair, 1u},
+                                      {spv(fn, 2, spv::OpShiftLeftLogical, kU32, {va, fn.constU32(5u)}), node});
+            const uint32_t r = fn.add(Op::bvh, vec(kU32, 4u), 2,
+                                      {exec, k0, k0, k0, k0, extract(addr, 0u), extract(addr, 1u), tcur, ox, one, one, one, one,
+                                       one, one, one},
+                                      1u);
+            const uint32_t is_inst = spv(fn, 2, spv::OpIEqual, kB1,
+                                         {spv(fn, 2, spv::OpBitwiseAnd, kU32, {node, fn.constU32(7u)}), fn.constU32(6u)});
+            const uint32_t meta = fn.add(Op::guest_load, vec(kU32, 4u), 2,
+                                         {t, spv(fn, 2, spv::OpIAdd, kU32, {node, fn.constU32(48u)}), tlas_hi, k0, t}, 1u);
+            const uint32_t included =
+                inst == Instance::full_mask
+                    ? spv(fn, 2, spv::OpUGreaterThan, kB1, {extract(meta, 0u), fn.constU32(0xFFFFFFu)})
+                    : spv(fn, 2, spv::OpINotEqual, kB1,
+                          {spv(fn, 2, spv::OpBitwiseAnd, kU32, {extract(meta, 0u), fn.constU32(0x01000000u)}), k0});
+            const uint32_t flags_meta = inst == Instance::reloaded ? fn.add(Op::guest_load, vec(kU32, 4u), 2, fn.at(meta).operands, 1u) : meta;
+            const uint32_t flags = spv(fn, 2, spv::OpShiftRightLogical, kU32, {extract(flags_meta, 1u), fn.constU32(24u)});
+            uint32_t packed = spv(
+                fn, 2, spv::OpBitwiseOr, kU32,
+                {spv(fn, 2, spv::OpBitwiseAnd, kU32, {state, fn.constU32(~0x3Eu)}),
+                 spv(fn, 2, spv::OpBitwiseOr, kU32,
+                     {spv(fn, 2, spv::OpBitwiseAnd, kU32, {flags, fn.constU32(2u)}),
+                      spv(fn, 2, spv::OpShiftLeftLogical, kU32, {spv(fn, 2, spv::OpBitwiseAnd, kU32, {flags, fn.constU32(12u)}), fn.constU32(2u)})})});
+            uint32_t culled = 0u;
+            if (opacity != Opacity::none)
+            {
+                // UpdateFlagsForInstance with the ray flags G = F | T, and the leaf cull
+                // G & (IsOpaque ? CULL_OPAQUE : CULL_NON_OPAQUE) on the state the iteration starts with.
+                auto op = [&](uint32_t opcode, Type ty, std::vector<uint32_t> ops) { return spv(fn, 2, opcode, ty, std::move(ops)); };
+                auto sbfe2 = [&](uint32_t v, uint32_t lsb) {
+                    return op(spv::OpShiftRightArithmetic, kU32, {op(spv::OpShiftLeftLogical, kU32, {v, fn.constU32(30u - lsb)}), fn.constU32(30u)});
+                };
+                const uint32_t g = opacity == Opacity::folded_non_opaque
+                                       ? fn.constU32(2u)
+                                       : op(spv::OpBitwiseOr, kU32, {ray_flags, fn.constU32(opacity == Opacity::unforced_cull ? 0u : 1u)});
+                const uint32_t ray_dir = fn.add(Op::glsl, kU32, 2, {fn.constU32(~0u), sbfe2(g, 4u)}, GLSLstd450SMax);
+                const uint32_t front = sbfe2(op(spv::OpBitwiseXor, kU32, {flags, fn.constU32(1u)}), 0u);
+                const uint32_t dir = op(spv::OpIMul, kU32, {op(spv::OpIMul, kU32, {front, op(spv::OpBitwiseAnd, kU32, {front, fn.constU32(1u)})}), ray_dir});
+                const uint32_t ray_force = op(spv::OpBitwiseAnd, kU32, {op(spv::OpShiftLeftLogical, kU32, {g, fn.constU32(2u)}), fn.constU32(12u)});
+                const uint32_t force = op(spv::OpSelect, kU32,
+                                          {op(spv::OpINotEqual, kB1, {ray_force, k0}), ray_force, op(spv::OpBitwiseAnd, kU32, {flags, fn.constU32(12u)})});
+                const uint32_t fields = op(spv::OpBitwiseOr, kU32, {force, op(spv::OpBitwiseAnd, kU32, {dir, fn.constU32(3u)})});
+                packed = op(spv::OpBitwiseOr, kU32,
+                            {op(spv::OpBitwiseAnd, kU32, {state, fn.constU32(~0x3Eu)}),
+                             op(spv::OpBitwiseOr, kU32,
+                                {op(spv::OpBitwiseAnd, kU32, {flags, fn.constU32(2u)}),
+                                 op(spv::OpBitwiseAnd, kU32, {op(spv::OpShiftLeftLogical, kU32, {fields, fn.constU32(2u)}), fn.constU32(0x3Cu)})})});
+                const uint32_t geom = fn.add(Op::buf_load, kU32, 2, {t, fn.constU32(11u)}, 0u);
+                const uint32_t ored = op(spv::OpBitwiseOr, kU32,
+                                         {op(spv::OpBitwiseAnd, kU32, {geom, fn.constU32(1u)}),
+                                          op(spv::OpBitwiseAnd, kU32, {op(spv::OpShiftRightLogical, kU32, {state, fn.constU32(4u)}), fn.constU32(3u)})});
+                const uint32_t cull = op(spv::OpSelect, kU32, {op(spv::OpIEqual, kB1, {ored, fn.constU32(1u)}), fn.constU32(64u), fn.constU32(128u)});
+                culled = op(spv::OpINotEqual, kB1, {op(spv::OpBitwiseAnd, kU32, {opacity == Opacity::folded_non_opaque ? g : ray_flags, cull}), k0});
+                if (opacity == Opacity::observed)
+                    culled = op(spv::OpLogicalOr, kB1, {culled, op(spv::OpIEqual, kB1, {ored, fn.constU32(3u)})});
+            }
+            const uint32_t state_next =
+                spv(fn, 2, spv::OpSelect, kU32, {spv(fn, 2, spv::OpLogicalAnd, kB1, {is_inst, included}), packed, state});
+            const uint32_t pleaf_next = spv(fn, 2, spv::OpSelect, kU32, {is_inst, pleaf, node});
+            const uint32_t rcp = spv(fn, 2, spv::OpFDiv, kF32, {one, spv(fn, 2, spv::OpBitcast, kF32, {extract(r, 1u)})});
+            const uint32_t hit_t = spv(fn, 2, spv::OpFMul, kF32, {spv(fn, 2, spv::OpBitcast, kF32, {extract(r, 0u)}), rcp});
+            const uint32_t outside = spv(fn, 2, spv::OpLogicalOr, kB1,
+                                         {spv(fn, 2, spv::OpFOrdGreaterThan, kB1, {fn.constF32(0.0f), hit_t}),
+                                          spv(fn, 2, spv::OpFOrdGreaterThanEqual, kB1, {hit_t, tcur})});
+            uint32_t reject = spv(fn, 2, spv::OpLogicalOr, kB1, {is_inst, outside});
+            if (culled != 0u && opacity != Opacity::ungated) reject = spv(fn, 2, spv::OpLogicalOr, kB1, {reject, culled});
+            const uint32_t tnew = spv(fn, 2, spv::OpSelect, kF32, {reject, tcur, hit_t});
+            uint32_t cleaf_next = spv(fn, 2, spv::OpSelect, kU32, {reject, cleaf, pleaf_next});
+            if (entry == ExecEntry::kept) cleaf_next = spv(fn, 2, spv::OpSelect, kU32, {exec, cleaf_next, cleaf});
+            uint32_t cond_next = spv(fn, 2, spv::OpSelect, kU32, {reject, fn.constU32(3u), k0});
+            if (opacity == Opacity::ungated) cond_next = spv(fn, 2, spv::OpSelect, kU32, {culled, k0, cond_next});
+            fn.blocks[2].succ = {1u, kNone};
+            fn.addEdge(2, 1);
+            fn.at(node).operands[1] = extract(r, 2u);
+            fn.at(tcur).operands[1] = tnew;
+            fn.at(state).operands[1] = state_next;
+            fn.at(pleaf).operands[1] = pleaf_next;
+            fn.at(cleaf).operands[1] = cleaf_next;
+            fn.at(cond).operands[1] = cond_next;
+            const uint32_t store = fn.add(Op::buf_store, kVoid, 3, {t, k0, cleaf}, 0u);
+            if (steps != StepCount::none)
+            {
+                const uint32_t count = fn.add(Op::phi, kU32, 1, {k0, 0u});
+                const uint32_t count_next = spv(fn, 2, spv::OpIAdd, kU32, {count, fn.constU32(1u)});
+                fn.at(count).operands[1] = count_next;
+                const uint32_t limit = steps == StepCount::title_limit
+                                           ? fn.add(Op::buf_load, kU32, 0, {t, fn.constU32(5u)}, 0u)
+                                           : fn.constU32(65535u);
+                spv(fn, 2, spv::OpUGreaterThan, kB1, {limit, count_next});
+                if (steps == StepCount::read_after) fn.add(Op::buf_store, kVoid, 3, {t, fn.constU32(1u), count}, 0u);
+                if (steps == StepCount::limit_test_after || steps == StepCount::low_test_after)
+                {
+                    const uint32_t bound = fn.constU32(steps == StepCount::limit_test_after ? 65534u : 100u);
+                    const uint32_t reached = spv(fn, 3, spv::OpULessThan, kB1, {bound, count});
+                    fn.add(Op::buf_store, kVoid, 3, {t, fn.constU32(1u), spv(fn, 3, spv::OpSelect, kU32, {reached, fn.constU32(1u), k0})}, 0u);
+                }
+                if (under_exec)
+                {
+                    fn.blocks[3].succ = {6u, kNone};
+                    fn.addEdge(3, 6);
+                    fn.blocks[5].succ = {6u, kNone};
+                    fn.addEdge(5, 6);
+                    const uint32_t v = fn.add(Op::phi, kU32, 6, {count, k0});
+                    const uint32_t kept = spv(fn, 6, spv::OpSelect, kU32,
+                                              steps == StepCount::kept_under_exec ? std::vector<uint32_t>{enter, v, k0}
+                                                                                   : std::vector<uint32_t>{enter, k0, v});
+                    fn.add(Op::buf_store, kVoid, 6, {t, fn.constU32(1u), kept}, 0u);
+                }
+                if (steps == StepCount::read_on_a_path || steps == StepCount::read_on_no_path)
+                {
+                    // 3 -> 4 | 5 -> 6 -> 7 | 8 on one condition: the count reaches 6 from 4, so 7 can read it and
+                    // 8 cannot.
+                    fn.blocks.resize(9);
+                    const uint32_t c = spv(fn, 3, spv::OpINotEqual, kB1, {fn.add(Op::buf_load, kU32, 3, {t, fn.constU32(6u)}, 0u), k0});
+                    auto branch = [&](uint32_t from, uint32_t a, uint32_t b) {
+                        fn.blocks[from].succ = {a, b};
+                        fn.blocks[from].cond = c;
+                        fn.addEdge(from, a);
+                        fn.addEdge(from, b);
+                    };
+                    auto jump = [&](uint32_t from, uint32_t to) {
+                        fn.blocks[from].succ = {to, kNone};
+                        fn.addEdge(from, to);
+                    };
+                    branch(3, 4, 5);
+                    jump(4, 6);
+                    jump(5, 6);
+                    const uint32_t v = fn.add(Op::phi, kU32, 6, {count, k0});
+                    branch(6, 7, 8);
+                    fn.add(Op::buf_store, kVoid, steps == StepCount::read_on_a_path ? 7 : 8, {t, fn.constU32(1u), v}, 0u);
+                }
+            }
+
+            sh::ir::Program prog{};
+            prog.has_branches = true;
+            prog.blocks.resize(fn.blocks.size());
+            for (uint32_t b = 0; b < fn.blocks.size(); ++b)
+            {
+                const auto& succ = fn.blocks[b].succ;
+                prog.blocks[b].id = b;
+                sh::ir::Instruction last{};
+                last.op = succ[1] != kNone ? sh::ir::OpKind::cbranch_scc1 : succ[0] != kNone ? sh::ir::OpKind::branch : sh::ir::OpKind::nop;
+                last.target_block = succ[0];
+                if (succ[1] != kNone) prog.blocks[b].fallthrough_block = succ[1];
+                prog.blocks[b].insts.push_back(last);
+                prog.blocks[b].ends_with_endpgm = succ[0] == kNone;
+            }
+
+            bool good = liftTraversals(fn, prog, &why) == 1u;
+            if (!good) return false;
+            optimize(fn);
+            uint32_t init = 0u;
+            bool leaf_getters = false;
+            for (const Block& blk : fn.blocks)
+            {
+                if (!blk.reachable) continue;
+                for (const uint32_t v : blk.insts)
+                {
+                    const Inst& i = fn.at(v);
+                    good = good && i.op != Op::bvh;
+                    if (i.op == Op::rq_init) init = v;
+                    leaf_getters = leaf_getters || (i.op == Op::rq_get && i.b == static_cast<uint32_t>(RqGet::primitive_index) && i.c == 1u);
+                }
+            }
+            if (good && init != 0u)
+            {
+                const Inst& in = fn.at(init);
+                good = in.operands[1] == tlas_lo && in.operands[2] == tlas_hi &&
+                       fn.constBits(in.operands[4]) == (inst == Instance::full_mask ? 0xFFu : 1u) && in.operands[5] == ox;
+                if (opacity != Opacity::none && opacity != Opacity::folded_non_opaque)
+                {
+                    // Traced opaque with F's face cull, and not started when the forced opacity's cull holds.
+                    const Inst& live = fn.at(in.operands[0]);
+                    const uint32_t keep = live.op == Op::spv && live.a == spv::OpLogicalAnd ? live.operands[1] : 0u;
+                    for (uint32_t n = 0; n < 64u && good; ++n)
+                    {
+                        static constexpr uint32_t kBits[6] = {0x1u, 0x2u, 0x10u, 0x20u, 0x40u, 0x80u};
+                        uint32_t f = 0u;
+                        for (uint32_t k = 0; k < 6u; ++k) f |= ((n >> k) & 1u) != 0u ? kBits[k] : 0u;
+                        const uint32_t g = f | 1u;
+                        const bool culled = (g & ((g & 3u) == 1u ? 0x40u : 0x80u)) != 0u;
+                        const uint32_t face = (f & 0x30u) == 0x30u ? 0x20u : f & 0x30u;
+                        good = keep != 0u && evalU32(fn, keep, f) == (culled ? 0u : 1u) &&
+                               evalU32(fn, in.operands[3], f) == (spv::RayFlagsSkipAABBsKHRMask | spv::RayFlagsOpaqueKHRMask |
+                                                                  spv::RayFlagsTerminateOnFirstHitKHRMask | face);
+                    }
+                }
+                else
+                {
+                    good = good && fn.constBits(in.operands[3]) == (spv::RayFlagsSkipAABBsKHRMask | spv::RayFlagsOpaqueKHRMask |
+                                                                    spv::RayFlagsTerminateOnFirstHitKHRMask);
+                }
+                if (exec_entry)
+                {
+                    // The query starts only for lanes with EXEC set; the others store the leaf they had.
+                    const Inst& live = fn.at(in.operands[0]);
+                    const Inst& kept = fn.at(fn.at(store).operands[2]);
+                    good = good && live.op == Op::spv && live.a == spv::OpLogicalAnd && live.operands[0] == exec &&
+                           kept.op == Op::spv && kept.a == spv::OpSelect && kept.operands[0] == exec && kept.operands[2] == old_leaf;
+                }
+            }
+            return good && init != 0u && leaf_getters && fn.at(fn.at(store).operands[2]).op == Op::spv && verify(fn).empty();
+        };
+        for (const StepCount steps : {StepCount::none, StepCount::default_limit, StepCount::read_on_no_path, StepCount::dropped_under_exec})
+        {
+            std::string why;
+            const bool good = shortStackLift(steps, why);
+            if (!good) std::cerr << "tir_short_stack_lift: " << why << "\n";
+            ok &= check(good, "tir_short_stack_lift", Function{});
+        }
+        {
+            std::string why;
+            std::string unkept_why;
+            const bool good = shortStackLift(StepCount::none, why, Instance::masked, ExecEntry::kept) &&
+                              !shortStackLift(StepCount::none, unkept_why, Instance::masked, ExecEntry::unkept) &&
+                              unkept_why == "export of lanes with EXEC clear not settled";
+            if (!good) std::cerr << "tir_short_stack_lift_exec_entry: " << why << " / " << unkept_why << "\n";
+            ok &= check(good, "tir_short_stack_lift_exec_entry", Function{});
+        }
+        for (const Instance inst : {Instance::full_mask, Instance::reloaded})
+        {
+            std::string why;
+            const bool good = shortStackLift(StepCount::none, why, inst);
+            if (!good) std::cerr << "tir_short_stack_lift_instance: " << why << "\n";
+            ok &= check(good, "tir_short_stack_lift_instance", Function{});
+        }
+        {
+            std::string limit_why;
+            std::string read_why;
+            std::string path_why;
+            std::string exec_why;
+            std::string none_why;
+            std::string test_why;
+            std::string low_why;
+            // The fixture's walk ends at its first hit, which follows the candidate order.
+            const bool good = shortStackLift(StepCount::title_limit, limit_why) &&
+                              limit_why == std::string{kIterationLimitAssumed} + "; " + kOrderFirstHit &&
+                              shortStackLift(StepCount::none, none_why) && none_why == kOrderFirstHit &&
+                              !shortStackLift(StepCount::read_after, read_why) && read_why == "iteration count read after the walk" &&
+                              !shortStackLift(StepCount::read_on_a_path, path_why) && path_why == read_why &&
+                              !shortStackLift(StepCount::kept_under_exec, exec_why) && exec_why == read_why &&
+                              shortStackLift(StepCount::limit_test_after, test_why) &&
+                              test_why == std::string{kIterationLimitAssumed} + "; " + kIterationCountFolded + "; " + kOrderFirstHit &&
+                              !shortStackLift(StepCount::low_test_after, low_why) && low_why == read_why;
+            if (!good)
+                std::cerr << "tir_short_stack_iteration_count: " << limit_why << " / " << read_why << " / " << test_why << " / " << low_why
+                          << "\n";
+            ok &= check(good, "tir_short_stack_iteration_count", Function{});
+        }
+        {
+            std::string why;
+            std::string unforced_why;
+            std::string observed_why;
+            std::string ungated_why;
+            std::string folded_why;
+            const bool good =
+                shortStackLift(StepCount::none, why, Instance::masked, ExecEntry::none, Opacity::forced_cull) &&
+                !shortStackLift(StepCount::none, unforced_why, Instance::masked, ExecEntry::none, Opacity::unforced_cull) &&
+                unforced_why == "opacity read without any-hit code" &&
+                !shortStackLift(StepCount::none, observed_why, Instance::masked, ExecEntry::none, Opacity::observed) &&
+                observed_why == unforced_why &&
+                !shortStackLift(StepCount::none, ungated_why, Instance::masked, ExecEntry::none, Opacity::ungated) &&
+                ungated_why == unforced_why &&
+                shortStackLift(StepCount::none, folded_why, Instance::masked, ExecEntry::none, Opacity::folded_non_opaque);
+            if (!good)
+                std::cerr << "tir_short_stack_opacity_cull: " << why << " / " << unforced_why << " / " << observed_why << " / " << ungated_why
+                          << " / " << folded_why << "\n";
+            ok &= check(good, "tir_short_stack_opacity_cull", Function{});
+        }
+
+        // 4g. A lifted query's ray flags: for every combination of XDXR's opacity, opacity cull and face cull flags,
+        //     folded and at run time, at most one flag of each group Vulkan restricts, and every candidate (instance
+        //     force flags, geometry opacity) is opaque, culled, and face culled as XDXR's leaf test decides.
+        {
+            Function fn{};
+            fn.blocks.resize(1);
+            const uint32_t input = fn.add(Op::user_data, kU32, 0, {}, 0u);
+            const QueryRayFlags rt = queryRayFlags(fn, 0, input);
+            bool good = true;
+            for (uint32_t n = 0; n < 128u; ++n)
+            {
+                static constexpr uint32_t kBits[7] = {0x1u, 0x2u, 0x10u, 0x20u, 0x40u, 0x80u, 0x204u};
+                uint32_t g = 0u;
+                for (uint32_t k = 0; k < 7u; ++k) g |= ((n >> k) & 1u) != 0u ? kBits[k] : 0u;
+                Function cf{};
+                cf.blocks.resize(1);
+                const QueryRayFlags folded = queryRayFlags(cf, 0, cf.constU32(g));
+                const std::array<std::pair<uint32_t, bool>, 2> got{
+                    std::pair{cf.constBits(folded.flags).value_or(~0u), cf.constBits(folded.culled).value_or(2u) != 0u},
+                    std::pair{evalU32(fn, rt.flags, g), evalU32(fn, rt.culled, g) != 0u}};
+                for (const auto& [f, culled] : got)
+                {
+                    good = good && std::popcount(f & 0xF3u & ~0x30u) <= 1 && (f & 0x30u) != 0x30u && (f & 0x204u) == (g & 0x204u);
+                    // CULL_*_FACING: XDXR's max(-1, signed bits 4-5), Vulkan's one flag.
+                    const int xdxr_dir = std::max(-1, static_cast<int32_t>(g << 26) >> 30);
+                    const int vk_dir = (f & 0x10u) != 0u ? 1 : (f & 0x20u) != 0u ? -1 : 0;
+                    good = good && xdxr_dir == vk_dir;
+                    for (const uint32_t inst : {0u, 4u, 8u})
+                    {
+                        for (const uint32_t geom : {0u, 1u})
+                        {
+                            const uint32_t ray_force = (g << 2) & 0xCu;
+                            const uint32_t force = (ray_force != 0u ? ray_force : inst) >> 2;
+                            const bool x_opaque = (force | geom) == 1u;
+                            const bool x_culled = (g & (x_opaque ? 0x40u : 0x80u)) != 0u;
+                            const bool v_opaque = (f & 1u) != 0u ? true : (f & 2u) != 0u ? false : inst == 4u ? true : inst == 8u ? false : geom == 1u;
+                            const bool v_culled = culled || (f & (v_opaque ? 0x40u : 0x80u)) != 0u;
+                            good = good && x_culled == v_culled && (x_culled || x_opaque == v_opaque);
+                        }
+                    }
+                }
+                if (!good)
+                {
+                    std::cerr << "tir_query_ray_flags: flags 0x" << std::hex << g << std::dec << "\n";
+                    break;
+                }
+            }
+            ok &= check(good, "tir_query_ray_flags", fn);
         }
 
         // 5. Lowering: a PS that branches around an EXEC-masked write (v_cmp, s_and_saveexec, s_cbranch_execz,
@@ -3546,6 +4639,23 @@ namespace
             ok &= check(bits_fold && first_folds && any_splits, "tir_wave_ops_fold", fn);
         }
 
+        // 1b. Wave64: a ballot's word is a lane's own condition only for the lanes of its half.
+        {
+            Function fn{};
+            fn.blocks.resize(1);
+            const uint32_t lane = fn.add(Op::lane_id, kU32, 0);
+            const uint32_t a = fn.add(Op::helper, kB1, 0);
+            const uint32_t hi = fn.add(Op::ballot, kU32, 0, {a}, 1u);
+            const uint32_t own = fn.add(Op::mask_bit, kB1, 0, {hi, lane}, 1u);
+            const uint32_t other = fn.add(Op::mask_bit, kB1, 0, {hi, lane}, 0u);
+            const uint32_t o1 = out(fn, 0, spv(fn, 0, spv::OpSelect, kF32, {own, fn.constF32(1.0f), fn.constF32(0.0f)}));
+            const uint32_t o2 = out(fn, 0, spv(fn, 0, spv::OpSelect, kF32, {other, fn.constF32(1.0f), fn.constF32(0.0f)}), 1u);
+            optimize(fn);
+            const bool own_folds = fn.at(fn.at(o1).operands[1]).operands[0] == a;
+            const bool other_stays = fn.at(fn.at(fn.at(o2).operands[1]).operands[0]).op == Op::mask_bit;
+            ok &= check(own_folds && other_stays, "tir_wave64_mask_bit_half", fn);
+        }
+
         // 2. A wave32 compute program that observes its wave (lane index, readfirstlane, an LDS exchange between
         //    lanes) takes the subgroup class: lanes are invocations, readfirstlane is a subgroup broadcast, and
         //    the LDS exchange keeps its barrier.
@@ -3591,6 +4701,343 @@ namespace
             ok &= good;
         }
 
+        // 2b. Lane permutes and wave64 in the subgroup class. v_permlane16 / v_permlanex16 outside a reduction are
+        //     subgroup shuffles; a wave64 program that observes its wave (lane masks across both halves, readlane
+        //     of an upper lane, permlanex16, DPP, s_bcnt1 / s_ff1 of EXEC, mbcnt, a wave reduction
+        //     whose halves the program combines through v_readlane_b32) runs on one 64-wide subgroup, or on two
+        //     32-wide ones.
+        {
+            auto compile = [&](const std::vector<uint32_t>& code, bool wave32, bool subgroup64) {
+                sh::NativeProgram prog{};
+                prog.stage = sh::HwStage::cs;
+                prog.wave32 = wave32;
+                prog.threadgroup_size = {wave32 ? 32u : 64u, 1, 1};
+                prog.compute_pgm_rsrc2 = 0x4u;
+                prog.root_layout = {rootEntry(sh::root_entry::descriptor, 0, 2, 0)};
+                prog.code = code;
+                sh::TargetFeatures features{};
+                features.maximal_reconvergence = true;
+                features.subgroup64 = subgroup64;
+                features.compute_ir = sh::kShaderIrOn;
+                std::string err;
+                auto c = sh::compileXboxProgram(prog, &err, features);
+                if (!c) std::cerr << "compile: " << err << "\n";
+                return c;
+            };
+            // `reductions`: the OpGroupNonUniformIAdd the module must hold (a wave64 reduction: each half, and the
+            // whole wave the program's combine reads).
+            auto subgroupCase = [&](const char* name, const std::vector<uint32_t>& code, bool wave32, uint32_t size,
+                                    size_t reductions) {
+                const auto ir = compile(code, wave32, true);
+                bool good = ir && ir->tir && ir->simt && ir->subgroup_size == size && validateSpirvWithTool(ir->words, name, "vulkan1.3");
+                if (good)
+                {
+                    const std::string text = sh::disassembleSpirv(ir->words);
+                    size_t n = 0;
+                    for (size_t at = text.find("OpGroupNonUniformIAdd"); at != std::string::npos;
+                         at = text.find("OpGroupNonUniformIAdd", at + 1u))
+                    {
+                        ++n;
+                    }
+                    good = text.find("OpGroupNonUniformShuffle") != std::string::npos && n == reductions;
+                    if (!good) std::cerr << text << "\n";
+                }
+                if (good) std::cout << "[PASS] " << name << "\n";
+                else std::cerr << "[FAIL] " << name << " (" << (ir ? ir->tir_decline : std::string("no module")) << ")\n";
+                return good;
+            };
+            const std::vector<uint32_t> permlane = {
+                0x34020082u,              // v_lshlrev_b32 v1, 2, v0
+                0xDC308000u, 0x02000001u, // global_load_dword v2, v1, s[0:1]
+                0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+                0xBE9403FFu, 0x87654321u, // s_mov_b32 s20, 0x87654321
+                0xBE9503FFu, 0x0FEDCBA9u, // s_mov_b32 s21, 0xfedcba9
+                0xBEFE03FFu, 0xB5F7EDDCu, // s_mov_b32 exec_lo, 0xb5f7eddc
+                0xD7770007u, 0x00542902u, // v_permlane16_b32 v7, v2, s20, s21
+                0xD7780808u, 0x00542902u, // v_permlanex16_b32 v8, v2, s20, s21 op_sel:[1,0]
+                0xBEFE03C1u,              // s_mov_b32 exec_lo, -1
+                0x4A0E1107u,              // v_add_nc_u32 v7, v7, v8
+                0xDC708000u, 0x00000701u, // global_store_dword v1, v7, s[0:1]
+                0xBF810000u,              // s_endpgm
+            };
+            ok &= subgroupCase("tir_cs_permlane", permlane, true, 32u, 0u);
+
+            const std::vector<uint32_t> wave64 = {
+                0x34020082u,              // v_lshlrev_b32 v1, 2, v0
+                0xDC308000u, 0x02000001u, // global_load_dword v2, v1, s[0:1]
+                0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+                0x161600A5u,              // v_mul_u32_u24 v11, 37, v0
+                0x34161682u,              // v_lshlrev_b32 v11, 2, v11
+                0xBE9403FFu, 0x87654321u, // s_mov_b32 s20, 0x87654321
+                0xBE9503FFu, 0x0FEDCBA9u, // s_mov_b32 s21, 0xfedcba9
+                0xBE9803FFu, 0xB5F7EDDCu, // s_mov_b32 s24, 0xb5f7eddc
+                0xBE9903FFu, 0x7EDCB5F3u, // s_mov_b32 s25, 0x7edcb5f3
+                0xBEFE0418u,              // s_mov_b64 exec, s[24:25]
+                0xDACC0000u, 0x0300020Bu, // ds_bpermute_b32 v3, v11, v2
+                0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+                0xD7780004u, 0x00542902u, // v_permlanex16_b32 v4, v2, s20, s21
+                0x7E0A02FAu, 0x9F011302u, // v_mov_b32_dpp v5, v2 row_shr:3 row_mask:0x9 bank_mask:0xf
+                0xD7600017u, 0x00015B02u, // v_readlane_b32 s23, v2, 45
+                0xBE9A047Eu,              // s_mov_b64 s[26:27], exec
+                0xBE9C101Au,              // s_bcnt1_i32_b64 s28, s[26:27]
+                0xBE9D141Au,              // s_ff1_i32_b64 s29, s[26:27]
+                0xBEFE04C1u,              // s_mov_b64 exec, -1
+                0xD7650008u, 0x00010018u, // v_mbcnt_lo_u32_b32 v8, s24, 0
+                0xD7660008u, 0x00021019u, // v_mbcnt_hi_u32_b32 v8, s25, v8
+                0x7D8800A8u,              // v_cmp_gt_u32 vcc, 40, v0
+                0x7E120215u,              // v_mov_b32 v9, s21
+                0x02121214u,              // v_cndmask_b32 v9, s20, v9, vcc
+                0x7E0C0217u,              // v_mov_b32 v6, s23
+                0x4A0C0C1Cu,              // v_add_nc_u32 v6, s28, v6
+                0x4A0C0C1Du,              // v_add_nc_u32 v6, s29, v6
+                0x4A0C0D03u,              // v_add_nc_u32 v6, v3, v6
+                0x4A0C0D04u,              // v_add_nc_u32 v6, v4, v6
+                0x4A0C0D05u,              // v_add_nc_u32 v6, v5, v6
+                0x4A0C0D08u,              // v_add_nc_u32 v6, v8, v6
+                0x4A0C0D09u,              // v_add_nc_u32 v6, v9, v6
+                0xBE8625C1u,              // s_or_saveexec_b64 s[6:7], -1
+                0x7E040300u,              // v_mov_b32 v2, v0
+                0x4A0404E9u, 0xDE5BC102u, // v_add_nc_u32 v2, v2, v2 dpp8:[1,0,3,2,5,4,7,6]
+                0xD7780003u, 0x02010102u, // v_permlanex16_b32 v3, v2, 0, 0
+                0x4A040503u,              // v_add_nc_u32 v2, v3, v2
+                0xD7600014u, 0x00014102u, // v_readlane_b32 s20, v2, 32
+                0x4A040414u,              // v_add_nc_u32 v2, s20, v2
+                0xD7600017u, 0x00010102u, // v_readlane_b32 s23, v2, 0
+                0xBEFE0406u,              // s_mov_b64 exec, s[6:7]
+                0x4A0C0C17u,              // v_add_nc_u32 v6, s23, v6
+                0xDC708000u, 0x00000601u, // global_store_dword v1, v6, s[0:1]
+                0xDC708100u, 0x00000201u, // global_store_dword v1, v2, s[0:1] offset:256
+                0xBF810000u,              // s_endpgm
+            };
+            ok &= subgroupCase("tir_cs_wave64_subgroup64", wave64, false, 64u, 3u);
+            // On 32-wide subgroups the wave is two subgroups that exchange through workgroup memory: every wave
+            // operation is its subgroup's, and only the exchanges cross the halves. The lane shuffles never leave
+            // their half, so they stay shuffles of the subgroup.
+            const auto split = compile(wave64, false, false);
+            bool good = split && split->tir && split->simt && split->subgroup_size == 32u &&
+                        validateSpirvWithTool(split->words, "tir_cs_wave64_subgroup32", "vulkan1.3");
+            if (good)
+            {
+                const std::string text = sh::disassembleSpirv(split->words);
+                good = text.find("wave_xchg") != std::string::npos && text.find("OpControlBarrier") != std::string::npos &&
+                       text.find("OpGroupNonUniformBallot") != std::string::npos &&
+                       text.find("OpGroupNonUniformShuffle ") != std::string::npos;
+                if (!good) std::cerr << text << "\n";
+            }
+            if (good) std::cout << "[PASS] tir_cs_wave64_subgroup32\n";
+            else std::cerr << "[FAIL] tir_cs_wave64_subgroup32 (" << (split ? split->tir_decline : std::string("no module")) << ")\n";
+            ok &= good;
+        }
+
+        // 2c. A split wave64 in a workgroup of two waves: an EXEC-skip around wave operations is taken by one wave
+        //     and not the other. Its code does nothing with EXEC=0 and leaves the scalar registers read after it
+        //     alone, so the skip is dropped and both waves run it; a scalar result read after the skip, a loop
+        //     EXEC=0 does not leave, or an s_barrier in it with another barrier or a store after it keep the skip,
+        //     which declines.
+        //     Within it, branches on a first lane read of a value set under its EXEC, or on whether a lane of EXEC
+        //     is in a mask the same in every lane, are the same in both waves.
+        {
+            auto compile = [&](const std::vector<uint32_t>& code, uint32_t invocations = 128u) {
+                sh::NativeProgram prog{};
+                prog.stage = sh::HwStage::cs;
+                prog.wave32 = false;
+                prog.threadgroup_size = {invocations, 1, 1};
+                prog.compute_pgm_rsrc2 = 0x4u;
+                prog.root_layout = {rootEntry(sh::root_entry::descriptor, 0, 2, 0)};
+                prog.code = code;
+                sh::TargetFeatures features{};
+                features.maximal_reconvergence = true;
+                features.subgroup64 = false;
+                features.compute_ir = sh::kShaderIrOn;
+                std::string err;
+                auto c = sh::compileXboxProgram(prog, &err, features);
+                if (!c) std::cerr << "compile: " << err << "\n";
+                return c;
+            };
+            const std::vector<uint32_t> head = {
+                0x34020082u, // v_lshlrev_b32 v1, 2, v0
+                0x7E040280u, // v_mov_b32 v2, 0
+                0x7D8800A8u, // v_cmp_gt_u32 vcc, 40, v0
+                0xBE82246Au, // s_and_saveexec_b64 s[2:3], vcc
+            };
+            const std::vector<uint32_t> tail = {
+                0x88FE027Eu,              // s_or_b64 exec, exec, s[2:3]
+                0xDC708000u, 0x00000201u, // global_store_dword v1, v2, s[0:1]
+                0xBF810000u,              // s_endpgm
+            };
+            auto program = [&](std::vector<uint32_t> region, std::vector<uint32_t> after = {}) {
+                std::vector<uint32_t> code = head;
+                code.push_back(0xBF880000u | static_cast<uint32_t>(region.size())); // s_cbranch_execz past the region
+                code.insert(code.end(), region.begin(), region.end());
+                code.push_back(tail[0]);
+                code.insert(code.end(), after.begin(), after.end());
+                code.insert(code.end(), tail.begin() + 1, tail.end());
+                return code;
+            };
+            const std::vector<uint32_t> neutral = {
+                0x7E080500u, // v_readfirstlane_b32 s4, v0
+                0xBE85107Eu, // s_bcnt1_i32_b64 s5, exec
+                0x7E040204u, // v_mov_b32 v2, s4
+                0x4A040405u, // v_add_nc_u32 v2, s5, v2
+            };
+            auto accepts = [&](const char* name, const std::vector<uint32_t>& code) {
+                const auto dropped = compile(code);
+                const bool good = dropped && dropped->tir && dropped->simt && dropped->subgroup_size == 32u &&
+                                  validateSpirvWithTool(dropped->words, name, "vulkan1.3");
+                if (good) std::cout << "[PASS] " << name << "\n";
+                else std::cerr << "[FAIL] " << name << " (" << (dropped ? dropped->tir_decline : std::string("no module")) << ")\n";
+                return good;
+            };
+            ok &= accepts("tir_cs_wave64_split_exec_skip", program(neutral));
+            // One wave per workgroup drops the skip too, rather than deciding it through an exchange.
+            {
+                auto barriers = [&](const std::vector<uint32_t>& code) {
+                    const auto c = compile(code, 64u);
+                    if (!c || !c->tir) return size_t{0};
+                    const std::string text = ame::shader::disassembleSpirv(c->words);
+                    size_t n = 0;
+                    for (size_t at = text.find("OpControlBarrier"); at != std::string::npos; at = text.find("OpControlBarrier", at + 1u)) ++n;
+                    return n;
+                };
+                const size_t dropped = barriers(program(neutral));
+                const size_t kept = barriers(program(neutral, {0x4A040404u})); // v_add_nc_u32 v2, s4, v2 keeps the skip
+                const bool good = dropped != 0u && dropped + 1u == kept;
+                if (good) std::cout << "[PASS] tir_cs_wave64_split_exec_skip_one_wave\n";
+                else std::cerr << "[FAIL] tir_cs_wave64_split_exec_skip_one_wave (" << dropped << " barriers, " << kept << " with the skip kept)\n";
+                ok &= good;
+            }
+            const std::vector<uint32_t> barrier_region = {
+                0x7E080500u,              // v_readfirstlane_b32 s4, v0
+                0xBF8A0000u,              // s_barrier
+                0x7E040204u,              // v_mov_b32 v2, s4
+                0xDC708000u, 0x00000201u, // global_store_dword v1, v2, s[0:1]
+            };
+            std::vector<uint32_t> barrier_end = head;
+            barrier_end.push_back(0xBF880000u | static_cast<uint32_t>(barrier_region.size()));
+            barrier_end.insert(barrier_end.end(), barrier_region.begin(), barrier_region.end());
+            barrier_end.push_back(tail[0]);
+            barrier_end.push_back(tail.back());
+            ok &= accepts("tir_cs_wave64_split_exec_skip_barrier_end", barrier_end);
+            ok &= accepts("tir_cs_wave64_split_exec_skip_first_lane",
+                          program({
+                              0x7E060287u, // v_mov_b32 v3, 7
+                              0x7E080503u, // v_readfirstlane_b32 s4, v3
+                              0xBF068704u, // s_cmp_eq_u32 s4, 7
+                              0xBF850001u, // s_cbranch_scc1 1
+                              0x7E040281u, // v_mov_b32 v2, 1
+                              0x4A040404u, // v_add_nc_u32 v2, s4, v2
+                              0xBE85107Eu, // s_bcnt1_i32_b64 s5, exec
+                              0x4A040405u, // v_add_nc_u32 v2, s5, v2
+                          }));
+            ok &= accepts("tir_cs_wave64_split_exec_skip_lane_test",
+                          program({
+                              0xD4C50006u, 0x02010000u, // v_cmp_ne_u32_e64 s[6:7], s0, 0
+                              0x87EA067Eu,              // s_and_b64 vcc, exec, s[6:7]
+                              0xBF860001u,              // s_cbranch_vccz 1
+                              0x7E040283u,              // v_mov_b32 v2, 3
+                              0xBE85107Eu,              // s_bcnt1_i32_b64 s5, exec
+                              0x4A040405u,              // v_add_nc_u32 v2, s5, v2
+                          }));
+
+            auto declines = [&](const char* name, const std::vector<uint32_t>& code) {
+                const auto c = compile(code);
+                const bool d = c && !c->tir && c->tir_decline == "wave64 branch that may differ between the waves of the workgroup";
+                if (d) std::cout << "[PASS] " << name << "\n";
+                else std::cerr << "[FAIL] " << name << " (" << (c ? (c->tir ? std::string("in TIR") : c->tir_decline) : std::string("no module")) << ")\n";
+                return d;
+            };
+            ok &= declines("tir_cs_wave64_split_exec_skip_live_sgpr", program(neutral, {0x4A040404u})); // v_add_nc_u32 v2, s4, v2
+            ok &= declines("tir_cs_wave64_split_exec_skip_loop",
+                           program({
+                               0x7E080500u, // v_readfirstlane_b32 s4, v0
+                               0xBE860384u, // s_mov_b32 s6, 4
+                               0x4A040404u, // v_add_nc_u32 v2, s4, v2
+                               0x80868106u, // s_sub_u32 s6, s6, 1
+                               0xBF078006u, // s_cmp_lg_u32 s6, 0
+                               0xBF85FFFCu, // s_cbranch_scc1 -4
+                           }));
+            ok &= declines("tir_cs_wave64_split_exec_skip_barrier",
+                           program(
+                               {
+                                   0x7E080500u, // v_readfirstlane_b32 s4, v0
+                                   0xBF8A0000u, // s_barrier
+                                   0x7E040204u, // v_mov_b32 v2, s4
+                               },
+                               {0xBF8A0000u})); // s_barrier
+            ok &= declines("tir_cs_wave64_split_exec_skip_barrier_write",
+                           program({
+                               0x7E080500u, // v_readfirstlane_b32 s4, v0
+                               0xBF8A0000u, // s_barrier
+                               0x7E040204u, // v_mov_b32 v2, s4
+                           }));
+            ok &= declines("tir_cs_wave64_split_exec_skip_first_lane_varying",
+                           program({
+                               0x7E080500u, // v_readfirstlane_b32 s4, v0
+                               0xBF068004u, // s_cmp_eq_u32 s4, 0
+                               0xBF850001u, // s_cbranch_scc1 1
+                               0x7E040281u, // v_mov_b32 v2, 1
+                           }));
+
+            // A word the wave's own lanes store, read back with one scalar load and branched on: each subgroup
+            // loads it itself and may see the other's store or not, so the branch (around an exchange) is not
+            // provably taken alike and the split declines.
+            {
+                const auto c = compile(
+                    {
+                        0x34020082u,              // v_lshlrev_b32 v1, 2, v0
+                        0x7E060281u,              // v_mov_b32 v3, 1
+                        0x7E080280u,              // v_mov_b32 v4, 0
+                        0xDC708000u, 0x00000004u, // global_store_dword v4, v0, s[0:1]
+                        0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+                        0xF4010200u, 0xFA000000u, // s_load_dword s8, s[0:1], 0x0 glc
+                        0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+                        0xBF06BF08u,              // s_cmp_eq_u32 s8, 63
+                        0xBF850003u,              // s_cbranch_scc1 3
+                        0xD7600009u, 0x00015100u, // v_readlane_b32 s9, v0, 40
+                        0x7E040209u,              // v_mov_b32 v2, s9
+                        0xDC708000u, 0x00000201u, // global_store_dword v1, v2, s[0:1]
+                        0xBF810000u,              // s_endpgm
+                    },
+                    64u);
+                const bool good = c && !c->tir && c->tir_decline == "wave64 branch on a value that may differ between lanes";
+                if (good) std::cout << "[PASS] tir_cs_wave64_split_reloaded_counter\n";
+                else std::cerr << "[FAIL] tir_cs_wave64_split_reloaded_counter (" << (c ? (c->tir ? std::string("in TIR") : c->tir_decline) : std::string("no module")) << ")\n";
+                ok &= good;
+            }
+
+            // Readlanes of lanes in the high subgroup that do not depend on one another publish their values
+            // around one barrier; one that reads the sum waits for the next.
+            {
+                const auto c = compile({
+                    0x34020082u,              // v_lshlrev_b32 v1, 2, v0
+                    0xD7600004u, 0x00015100u, // v_readlane_b32 s4, v0, 40
+                    0xD7600005u, 0x00016500u, // v_readlane_b32 s5, v0, 50
+                    0x80040504u,              // s_add_u32 s4, s4, s5
+                    0x4A040004u,              // v_add_nc_u32 v2, s4, v0
+                    0xD7600006u, 0x00016102u, // v_readlane_b32 s6, v2, 48
+                    0x7E040206u,              // v_mov_b32 v2, s6
+                    0xDC708000u, 0x00000201u, // global_store_dword v1, v2, s[0:1]
+                    0xBF810000u,              // s_endpgm
+                });
+                size_t barriers = 0;
+                if (c)
+                {
+                    const std::string text = ame::shader::disassembleSpirv(c->words);
+                    for (size_t at = text.find("OpControlBarrier"); at != std::string::npos;
+                         at = text.find("OpControlBarrier", at + 1u))
+                    {
+                        ++barriers;
+                    }
+                }
+                const bool good = c && c->tir && c->simt && c->subgroup_size == 32u && barriers == 2u &&
+                                  validateSpirvWithTool(c->words, "tir_cs_wave64_split_grouped_exchanges", "vulkan1.3");
+                if (good) std::cout << "[PASS] tir_cs_wave64_split_grouped_exchanges\n";
+                else std::cerr << "[FAIL] tir_cs_wave64_split_grouped_exchanges (" << barriers << " barriers, "
+                               << (c ? c->tir_decline : std::string("no module")) << ")\n";
+                ok &= good;
+            }
+        }
+
         // 3. The same program without the wave operations runs per thread: no subgroup operation is left.
         {
             const std::vector<uint32_t> code = {
@@ -3623,6 +5070,156 @@ namespace
             }
             if (good) std::cout << "[PASS] tir_cs_per_thread\n";
             else std::cerr << "[FAIL] tir_cs_per_thread (" << (ir ? ir->tir_decline : err) << ")\n";
+            ok &= good;
+        }
+
+        // 3b. A per-lane loop of the subgroup class (lanes leave it as their trip count runs out) stays a loop per
+        //     invocation unless its iterations reach what the hardware keeps for the lanes that left: another
+        //     lane's register (v_readlane_b32), or scalar state the wave reads after the loop (an SGPR counter).
+        //     Those branch for the whole wave, which shows as a subgroup vote on EXEC.
+        {
+            constexpr uint32_t kNop = 0xBF800000u;
+            auto loop = [&](bool readlane, bool counter) {
+                return std::vector<uint32_t>{
+                    0xD7650007u, 0x000100C1u,                    // v_mbcnt_lo_u32_b32 v7, -1, 0 (the subgroup class)
+                    0x7E0C0280u,                                 // v_mov_b32 v6, 0
+                    0x36060087u,                                 // v_and_b32 v3, 7, v0
+                    0xBE940380u,                                 // s_mov_b32 s20, 0
+                    0x7D8A0680u,                                 // loop: v_cmp_ne_u32 vcc_lo, 0, v3
+                    0x877E6A7Eu,                                 // s_and_b32 exec_lo, exec_lo, vcc_lo
+                    0xBF880006u,                                 // s_cbranch_execz done
+                    readlane ? 0xD760001Cu : kNop,               // v_readlane_b32 s28, v0, 15
+                    readlane ? 0x02011F00u : kNop,
+                    readlane ? 0x3A0C0C1Cu : kNop,               // v_xor_b32 v6, s28, v6
+                    counter ? 0x80148114u : kNop,                // s_add_u32 s20, s20, 1
+                    0x4E060681u,                                 // v_subrev_nc_u32 v3, 1, v3
+                    0xBF82FFF7u,                                 // s_branch loop
+                    0xBEFE03C1u,                                 // done: s_mov_b32 exec_lo, -1
+                    0x4A0C0C14u,                                 // v_add_nc_u32 v6, s20, v6
+                    0x4A0C0F06u,                                 // v_add_nc_u32 v6, v6, v7
+                    0x341C0082u,                                 // v_lshlrev_b32 v14, 2, v0
+                    0xDC708000u, 0x0002060Eu,                    // global_store_dword v14, v6, s[2:3]
+                    0xBF810000u,                                 // s_endpgm
+                };
+            };
+            auto votes = [&](const std::vector<uint32_t>& code, const char* label) -> int {
+                sh::NativeProgram prog{};
+                prog.stage = sh::HwStage::cs;
+                prog.wave32 = true;
+                prog.threadgroup_size = {32, 1, 1};
+                prog.compute_pgm_rsrc2 = 0x4u;
+                prog.root_layout = {rootEntry(sh::root_entry::descriptor, 0, 2, 0),
+                                    rootEntry(sh::root_entry::descriptor, 2, 2, 1)};
+                prog.code = code;
+                sh::TargetFeatures features{};
+                features.maximal_reconvergence = true;
+                features.compute_ir = sh::kShaderIrOn;
+                std::string err;
+                const auto ir = sh::compileXboxProgram(prog, &err, features);
+                if (!ir || !ir->tir || !ir->simt || !validateSpirvWithTool(ir->words, label, "vulkan1.3"))
+                {
+                    std::cerr << "[FAIL] " << label << " (" << (ir ? ir->tir_decline : err) << ")\n";
+                    return -1;
+                }
+                const std::string text = sh::disassembleSpirv(ir->words);
+                int n = 0;
+                for (size_t at = text.find("OpGroupNonUniformAny "); at != std::string::npos;
+                     at = text.find("OpGroupNonUniformAny ", at + 1))
+                {
+                    ++n;
+                }
+                return n;
+            };
+            const int lanes = votes(loop(true, false), "tir_cs_wave_loop_readlane");
+            const int scalar = votes(loop(false, true), "tir_cs_wave_loop_counter");
+            const int neither = votes(loop(false, false), "tir_cs_wave_loop_neither");
+            const bool good = lanes > 0 && scalar > 0 && neither == 0;
+            if (good) std::cout << "[PASS] tir_cs_wave_loop\n";
+            else std::cerr << "[FAIL] tir_cs_wave_loop (EXEC votes: readlane " << lanes << ", counter " << scalar
+                           << ", neither " << neither << ")\n";
+            ok &= good;
+        }
+
+        // 3c. The loop budget leaves a loop at its back edge: a value the body defines for use after the loop (v8)
+        //     is not carried around the loop, and the header branches into the body unconditionally.
+        {
+            const std::vector<uint32_t> code = {
+                0xBE940380u,              // s_mov_b32 s20, 0
+                0x7E0C0280u,              // v_mov_b32 v6, 0
+                0x80148114u,              // loop: s_add_u32 s20, s20, 1
+                0x4A0C0C14u,              // v_add_nc_u32 v6, s20, v6
+                0x3A100014u,              // v_xor_b32 v8, s20, v0
+                0xBF078814u,              // s_cmp_lg_u32 s20, 8
+                0xBF85FFFBu,              // s_cbranch_scc1 loop
+                0x4A0C0D08u,              // v_add_nc_u32 v6, v8, v6
+                0x341C0082u,              // v_lshlrev_b32 v14, 2, v0
+                0xDC708000u, 0x0002060Eu, // global_store_dword v14, v6, s[2:3]
+                0xBF810000u,              // s_endpgm
+            };
+            sh::NativeProgram prog{};
+            prog.stage = sh::HwStage::cs;
+            prog.wave32 = true;
+            prog.threadgroup_size = {32, 1, 1};
+            prog.compute_pgm_rsrc2 = 0x4u;
+            prog.root_layout = {rootEntry(sh::root_entry::descriptor, 0, 2, 0),
+                                rootEntry(sh::root_entry::descriptor, 2, 2, 1)};
+            prog.code = code;
+            sh::TargetFeatures features{};
+            features.maximal_reconvergence = true;
+            features.compute_ir = sh::kShaderIrOn;
+            std::string err;
+            const auto ir = sh::compileXboxProgram(prog, &err, features);
+            bool good = ir && ir->tir && validateSpirvWithTool(ir->words, "tir_cs_loop_budget_latch", "vulkan1.3");
+            std::string why;
+            if (good)
+            {
+                // Header: its phis, then OpLoopMerge %merge %continue and an unconditional branch. Continue block:
+                // OpBranchConditional %ok %header %merge.
+                std::istringstream lines(sh::disassembleSpirv(ir->words));
+                std::vector<std::string> text;
+                for (std::string l; std::getline(lines, l);) text.push_back(l);
+                auto tokens = [](const std::string& l) {
+                    std::istringstream s(l);
+                    std::vector<std::string> t;
+                    for (std::string w; s >> w;) t.push_back(w);
+                    return t;
+                };
+                size_t loops = 0;
+                for (size_t i = 0; i < text.size(); ++i)
+                {
+                    const auto t = tokens(text[i]);
+                    if (t.empty() || t[0] != "OpLoopMerge" || t.size() < 3) continue;
+                    ++loops;
+                    size_t h = i;
+                    while (h > 0 && text[h].find("OpLabel") == std::string::npos) --h;
+                    const std::string header = tokens(text[h])[0];
+                    size_t phis = 0;
+                    for (size_t k = h + 1; k < i; ++k) phis += text[k].find("OpPhi") != std::string::npos;
+                    // s20, v6 and the budget counter.
+                    if (phis > 3u) why += " header phis " + std::to_string(phis);
+                    if (i + 1 >= text.size() || tokens(text[i + 1])[0] != "OpBranch") why += " header branch";
+                    bool back_edge = false;
+                    for (size_t k = 0; k < text.size(); ++k)
+                    {
+                        const auto c = tokens(text[k]);
+                        if (c.size() < 3 || c[0] != t[2] || c[2] != "OpLabel") continue;
+                        for (size_t j = k + 1; j < text.size(); ++j)
+                        {
+                            const auto b = tokens(text[j]);
+                            if (b.empty() || (b[0] != "OpBranch" && b[0] != "OpBranchConditional")) continue;
+                            back_edge = b.size() == 4 && b[0] == "OpBranchConditional" && b[2] == header &&
+                                        b[3] == t[1];
+                            break;
+                        }
+                    }
+                    if (!back_edge) why += " back edge";
+                }
+                if (loops != 1u) why += " loops " + std::to_string(loops);
+                good = why.empty();
+                if (!good) std::cerr << sh::disassembleSpirv(ir->words) << "\n";
+            }
+            if (good) std::cout << "[PASS] tir_cs_loop_budget_latch\n";
+            else std::cerr << "[FAIL] tir_cs_loop_budget_latch (" << (ir ? ir->tir_decline : err) << why << ")\n";
             ok &= good;
         }
 
@@ -3797,9 +5394,22 @@ namespace
                         stack.insert(stack.end(), it->second.begin(), it->second.end());
                     }
                 }
-                // The guest half of the s_load_dwordx4 is one vector load.
+                // The guest half of the s_load_dwordx4 is one vector load (the dword-by-dword path of a span across
+                // two table entries aside).
+                std::unordered_set<uint32_t> vec4;
+                std::unordered_set<uint32_t> vec4_ptrs;
                 size_t guest_pointers = 0;
-                for (size_t k = 5; k < w.size(); k += w[k] >> 16) guest_pointers += (w[k] & 0xFFFFu) == spv::OpConvertUToPtr;
+                for (size_t k = 5; k < w.size(); k += w[k] >> 16)
+                {
+                    const uint32_t op = w[k] & 0xFFFFu;
+                    if (op == spv::OpTypeVector && w[k + 3] == 4u) vec4.insert(w[k + 1]);
+                    if (op == spv::OpTypePointer && w[k + 2] == spv::StorageClassPhysicalStorageBuffer &&
+                        vec4.contains(w[k + 3]))
+                    {
+                        vec4_ptrs.insert(w[k + 1]);
+                    }
+                    guest_pointers += op == spv::OpConvertUToPtr && vec4_ptrs.contains(w[k + 1]);
+                }
                 good = !table_indices.empty() && !table_loads.empty() && !from_table && guest_pointers == 1u;
                 if (!good)
                 {
@@ -3825,10 +5435,13 @@ int main()
     ok &= testRootData();
     ok &= testSpirvOptimize();
     ok &= testSsaWidePhi();
+    ok &= testSsaCongruentPhis();
     ok &= testStructuredCfg();
     ok &= testWholeHeapBindless();
     ok &= testFspxAndCoalescedDescriptors();
     ok &= testComputeParameterSpillAndRawMubuf();
+    ok &= testLaneSpilledDescriptors();
+    ok &= testLaneSpillNeighbours();
     ok &= testWave64HalfMaskCoherenceAndDispatchLimits();
     ok &= testWave64LdsLockstep();
     ok &= testTir();

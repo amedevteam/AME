@@ -1,5 +1,6 @@
 #include "platform/host_input_script.hpp"
 
+#include "common/config.hpp"
 #include "common/log.hpp"
 
 #include <algorithm>
@@ -326,15 +327,15 @@ namespace ame::platform
 
     std::unique_ptr<InputScriptPlayer> InputScriptPlayer::fromEnvironment(InputHub& hub)
     {
-        const char* path = std::getenv("AME_INPUT_SCRIPT");
-        if (!path || !*path)
+        const std::string& path = ame::config().platform.input_script;
+        if (path.empty())
         {
             return nullptr;
         }
         std::ifstream file(path, std::ios::binary);
         if (!file)
         {
-            AME_LOG_ERROR("input", "AME_INPUT_SCRIPT: cannot open %s", path);
+            AME_LOG_ERROR("input", "AME_INPUT_SCRIPT: cannot open %s", path.c_str());
             return nullptr;
         }
         std::stringstream text;
@@ -343,10 +344,10 @@ namespace ame::platform
         std::string error;
         if (!parseInputScript(text.str(), events, error))
         {
-            AME_LOG_ERROR("input", "AME_INPUT_SCRIPT %s: %s", path, error.c_str());
+            AME_LOG_ERROR("input", "AME_INPUT_SCRIPT %s: %s", path.c_str(), error.c_str());
             return nullptr;
         }
-        AME_LOG_INFO("input", "Playing input script %s (%zu events)", path, events.size());
+        AME_LOG_INFO("input", "Playing input script %s (%zu events)", path.c_str(), events.size());
         return std::make_unique<InputScriptPlayer>(hub, std::move(events));
     }
 
@@ -467,18 +468,18 @@ namespace ame::platform
 
     std::unique_ptr<InputScriptRecorder> InputScriptRecorder::fromEnvironment(InputHub& hub)
     {
-        const char* path = std::getenv("AME_INPUT_RECORD");
-        if (!path || !*path)
+        const std::string& path = ame::config().platform.input_record;
+        if (path.empty())
         {
             return nullptr;
         }
         std::ofstream file(path, std::ios::binary | std::ios::trunc);
         if (!file)
         {
-            AME_LOG_ERROR("input", "AME_INPUT_RECORD: cannot create %s", path);
+            AME_LOG_ERROR("input", "AME_INPUT_RECORD: cannot create %s", path.c_str());
             return nullptr;
         }
-        AME_LOG_INFO("input", "Recording window input to %s", path);
+        AME_LOG_INFO("input", "Recording window input to %s", path.c_str());
         file << "# recorded by AME_INPUT_RECORD; replay with AME_INPUT_SCRIPT\n";
         return std::make_unique<InputScriptRecorder>(hub, std::move(file));
     }

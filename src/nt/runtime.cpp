@@ -291,6 +291,7 @@ namespace ame::nt
             if (!platform::attachGuestThread(&thread_obj->teb()))
             {
                 thread_obj->markExited(kStatusNoMemory);
+                thread_obj->markOsThreadDone();
                 return;
             }
 
@@ -306,20 +307,23 @@ namespace ame::nt
             thread_obj->exitCurrentThread(status);
             syscalls::releaseThreadAlertState(*this, thread_obj->uniqueThread());
             platform::detachGuestThread();
+            thread_obj->markOsThreadDone();
         });
 
         thread_obj->attachOsThread(std::move(os_thread));
 
         {
             std::lock_guard lock(threads_mutex_);
-            // Periodically reap already-finished threads to prevent unbounded accumulation.
+            // Periodically reap already-finished threads to prevent unbounded accumulation. Only threads whose
+            // host thread has returned: a terminated thread can still be running, and joining it here would block
+            // every thread creation behind threads_mutex_ until it returns.
             if (threads_.size() >= 64)
             {
                 std::vector<std::shared_ptr<NtThread>> still_alive;
                 still_alive.reserve(threads_.size());
                 for (auto& th : threads_)
                 {
-                    if (th->hasExited())
+                    if (th->osThreadDone())
                     {
                         th->join();
                     }
@@ -693,6 +697,7 @@ namespace ame::nt
             // guest syscall code). Executing it would corrupt host state, so fail loudly.
             AME_LOG_ERROR("nt", "Uncaught native syscall SSN=0x%X at RIP=0x%llX: ntdll stub was not DPC-patched",
                           static_cast<unsigned>(frame.rax), static_cast<unsigned long long>(frame.rip));
+            log::flushForCrash();
             std::_Exit(70);
         }
         self->kusd_.refresh();
@@ -733,6 +738,7 @@ namespace ame::nt
                 AME_LOG_ERROR("nt", "__fastfail(%llu) at %s: terminating with STATUS_STACK_BUFFER_OVERRUN",
                               static_cast<unsigned long long>(ctx.rcx), self->describeGuestAddress(info.rip).c_str());
                 self->markTerminated(kStatusStackBufferOverrun);
+                log::flushForCrash();
                 std::_Exit(1);
             }
         }
@@ -799,6 +805,7 @@ namespace ame::nt
         auto* rt = g_active_runtime.load(std::memory_order_acquire);
         if (rt == nullptr || frame == nullptr)
         {
+            log::flushForCrash();
             std::_Exit(71);
         }
         const Ntstatus status = rt->dispatchDirectSyscall(*frame);

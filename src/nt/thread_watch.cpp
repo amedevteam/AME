@@ -1,4 +1,5 @@
 #include "nt/thread_watch.hpp"
+#include "common/config.hpp"
 #include "common/log.hpp"
 #include "common/pe_structs.hpp"
 #include "nt/handle_table.hpp"
@@ -35,11 +36,7 @@ namespace ame::nt::thread_watch
 
         unsigned periodSeconds() noexcept
         {
-            static const unsigned period = [] {
-                const char* v = std::getenv("AME_THREAD_DUMP");
-                return v ? static_cast<unsigned>(std::strtoul(v, nullptr, 10)) : 0u;
-            }();
-            return period;
+            return ame::config().debug.thread_dump;
         }
 
         std::mutex& registryMutex()

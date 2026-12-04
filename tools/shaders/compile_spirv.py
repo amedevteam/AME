@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Compiles the GLSL compute shaders d3d12_xs embeds into the SPIR-V files next to them.
+"""Compiles the GLSL compute shaders d3d12_xs and the tests embed into the SPIR-V files next to them.
 
-  compile_spirv.py            rewrite every src/xbox/d3d12/<name>.spv from <name>.comp
+  compile_spirv.py            rewrite every listed <name>.spv from its <name>.comp
   compile_spirv.py --check    exit 1 if an output is stale, 77 (skip) without glslangValidator
 
 The .spv files are checked in so builds need no shader compiler; the check compares against a fresh compile, so
@@ -18,8 +18,11 @@ import tempfile
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 SHADERS = [
     os.path.join(ROOT, "src", "xbox", "d3d12", name)
-    for name in ("detile.comp", "present_color.comp", "rgb9e5_convert.comp", "texture_blit.comp")
-]
+    for name in (
+        "detile.comp", "indirect_expand.comp", "native_as.comp", "present_color.comp", "query_sum.comp",
+        "rgb9e5_convert.comp", "texture_blit.comp"
+    )
+] + [os.path.join(ROOT, "tests", name) for name in ("native_rt_trace.comp", "vk_ray_query.comp")]
 
 
 def compile_one(glslang, source):

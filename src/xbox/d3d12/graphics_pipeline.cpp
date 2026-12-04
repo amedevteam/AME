@@ -1,5 +1,6 @@
 // Graphics PSOs to VK_EXT_shader_object stages and baked dynamic state.
 
+#include "common/config.hpp"
 #include "common/hash.hpp"
 #include "shader/dxbc.hpp"
 #include "xbox/d3d12/d3d12x_internal.hpp"
@@ -24,6 +25,7 @@ namespace ame::xbox::d3d12
         shader::CompiledGraphicsStage compiled{};
         uint64_t spirv_hash{0};
         Md5Digest program_key{}; // the program_translations key: code, root layout and compile options
+        shader::GraphicsCompileOptions options{}; // what it was translated with (variants translate it again)
         std::optional<std::vector<uint32_t>> shared_bindings{};
         bool has_bindless_resources{false};
         bool has_bindless_samplers{false};
@@ -258,6 +260,65 @@ namespace ame::xbox::d3d12
             }
         }
 
+        // The translation of graphics `program` under `prog_key` (its code, root layout and options), with the image
+        // bindings in `classes` declared with integer types (shader::applyImageClasses).
+        std::shared_ptr<const TranslatedStage> translateProgram(Device& dev, const shader::NativeProgram& program,
+                                                                const shader::GraphicsCompileOptions& stage_options,
+                                                                const Md5Digest& prog_key,
+                                                                std::span<const uint8_t> bytecode,
+                                                                const shader::ImageClasses& classes)
+        {
+            return dev.program_translations.getOrCreate(prog_key, [&]() -> std::shared_ptr<const TranslatedStage> {
+                noteUniqueTranslation();
+                std::string compile_err;
+                const size_t code_bytes = program.code.size() * sizeof(uint32_t);
+                auto compiled = dev.translation_store.getOrTranslate<shader::CompiledGraphicsStage>(
+                    prog_key, [&] { return shader::compileGraphicsStage(program, stage_options, &compile_err, classes); },
+                    code_bytes);
+                if (!compiled)
+                {
+                    AME_LOG_WARN("d3d12_xs", "graphics PSO: %s translation failed (%016llx): %s",
+                                 shader::hwStageName(program.stage),
+                                 static_cast<unsigned long long>(shader::programCodeHash(program.code)),
+                                 compile_err.c_str());
+                    shaderDumpRecord(program, bytecode, {},
+                                       compile_err.empty() ? "translation failed" : compile_err);
+                    return nullptr;
+                }
+
+                auto out = std::make_shared<TranslatedStage>();
+                out->program = program;
+                out->program_key = prog_key;
+                out->options = stage_options;
+                out->compiled = std::move(*compiled);
+                out->spirv_hash =
+                    fnv1a(out->compiled.spirv.data(), out->compiled.spirv.size() * sizeof(uint32_t));
+                out->shared_bindings = sharedSetBindings(out->compiled.resources);
+                out->has_bindless_resources = out->compiled.resources.hasBindlessResources();
+                out->has_bindless_samplers = out->compiled.resources.hasBindlessSamplers();
+                out->has_bindless_storage_images =
+                    std::any_of(out->compiled.resources.bindings.begin(), out->compiled.resources.bindings.end(),
+                                [](const auto& b) {
+                                    return b.is_array && b.kind == shader::ResourceKind::storage_image;
+                                });
+                if (shaderDumpEnabled())
+                {
+                    out->bytecode.assign(bytecode.begin(), bytecode.end());
+                    shaderDumpRecord(out->program, bytecode, out->compiled.spirv, {});
+                }
+                return out;
+            });
+        }
+
+        // `base` translated again with the image bindings in `classes` declared with integer types.
+        std::shared_ptr<const TranslatedStage> translateVariant(Device& dev, const TranslatedStage& base,
+                                                                const shader::ImageClasses& classes)
+        {
+            Md5 h;
+            h.update(base.program_key.data(), base.program_key.size()).updateValue(classes);
+            return translateProgram(dev, base.program, base.options, h.finish(), base.bytecode, classes);
+        }
+
         std::shared_ptr<const TranslatedStage> translate(Device& dev, const ShaderBytecode& code,
                                                           std::initializer_list<shader::HwStage> stages,
                                                           const shader::GraphicsCompileOptions& options)
@@ -309,45 +370,7 @@ namespace ame::xbox::d3d12
                 TranslationCache::hashProgram(h, *program);
                 const Md5Digest prog_key = h.finish();
 
-                return dev.program_translations.getOrCreate(prog_key, [&]() -> std::shared_ptr<const TranslatedStage> {
-                    noteUniqueTranslation();
-                    std::string compile_err;
-                    const size_t code_bytes = program->code.size() * sizeof(uint32_t);
-                    auto compiled = dev.translation_store.getOrTranslate<shader::CompiledGraphicsStage>(
-                        prog_key, [&] { return shader::compileGraphicsStage(*program, stage_options, &compile_err); },
-                        code_bytes);
-                    if (!compiled)
-                    {
-                        AME_LOG_WARN("d3d12_xs", "graphics PSO: %s translation failed (%016llx): %s",
-                                     shader::hwStageName(program->stage),
-                                     static_cast<unsigned long long>(shader::programCodeHash(program->code)),
-                                     compile_err.c_str());
-                        shaderDumpRecord(*program, bytecode, {},
-                                           compile_err.empty() ? "translation failed" : compile_err);
-                        return nullptr;
-                    }
-
-                    auto out = std::make_shared<TranslatedStage>();
-                    out->program = *program;
-                    out->program_key = prog_key;
-                    out->compiled = std::move(*compiled);
-                    out->spirv_hash =
-                        fnv1a(out->compiled.spirv.data(), out->compiled.spirv.size() * sizeof(uint32_t));
-                    out->shared_bindings = sharedSetBindings(out->compiled.resources);
-                    out->has_bindless_resources = out->compiled.resources.hasBindlessResources();
-                    out->has_bindless_samplers = out->compiled.resources.hasBindlessSamplers();
-                    out->has_bindless_storage_images =
-                        std::any_of(out->compiled.resources.bindings.begin(), out->compiled.resources.bindings.end(),
-                                    [](const auto& b) {
-                                        return b.is_array && b.kind == shader::ResourceKind::storage_image;
-                                    });
-                    if (shaderDumpEnabled())
-                    {
-                        out->bytecode.assign(bytecode.begin(), bytecode.end());
-                        shaderDumpRecord(out->program, bytecode, out->compiled.spirv, {});
-                    }
-                    return out;
-                });
+                return translateProgram(dev, *program, stage_options, prog_key, bytecode, {});
             });
         }
 
@@ -713,11 +736,12 @@ namespace ame::xbox::d3d12
             return layout;
         }
 
-        std::shared_ptr<GraphicsShader> makeShaderObject(Device& dev, const TranslatedStage& t,
+        std::shared_ptr<GraphicsShader> makeShaderObject(Device& dev, const std::shared_ptr<const TranslatedStage>& stage_t,
                                                             VkShaderStageFlagBits stage, VkShaderStageFlags next,
                                                             uint32_t set, std::span<const shader::LocationRemap> remap,
                                                             const PsoSetLayouts& layouts)
         {
+            const TranslatedStage& t = *stage_t;
             // The object carries the program's root layout and resource plan (table offsets), so it is per program:
             // variants of one shader built for different root tables translate to identical SPIR-V. Only the
             // VkShaderEXT is shared between them (graphics_shader_code).
@@ -727,9 +751,11 @@ namespace ame::xbox::d3d12
             key = fnv1a(&next, sizeof(next), key);
             key = fnv1a(&layouts.key, sizeof(layouts.key), key);
 
-            return dev.shader_objects.getOrCreate(key, [&]() -> std::shared_ptr<GraphicsShader> {
+            std::shared_ptr<GraphicsShader> object =
+                dev.shader_objects.getOrCreate(key, [&]() -> std::shared_ptr<GraphicsShader> {
                 VkBackend& vk = *dev.vk;
                 auto sh = std::make_shared<GraphicsShader>();
+                sh->program_key = t.program_key;
                 sh->stage = stage;
                 sh->set = set;
                 sh->program = t.program;
@@ -737,6 +763,31 @@ namespace ame::xbox::d3d12
                 gpuProfileNoteProgram(sh->code_hash, stage, t.compiled);
                 sh->plan = t.compiled.resources;
                 sh->iface = t.compiled.interface;
+                sh->class_bindings = shader::imageClassBindings(sh->plan);
+                if (sh->class_bindings != 0u)
+                {
+                    // The same object (stage, link, set and layouts) from the stage translated with integer image
+                    // types; the shared layout's binding numbers are the variant's own (the same bindings).
+                    sh->make_variant = [&dev, stage_t, stage, next, set,
+                                        remap_copy = std::vector<shader::LocationRemap>(remap.begin(), remap.end()),
+                                        sets = layouts.sets, layouts_key = layouts.key,
+                                        shared_layout = !layouts.bindings[set].empty()](
+                                           const shader::ImageClasses& classes) -> std::shared_ptr<GraphicsShader> {
+                        auto vt = translateVariant(dev, *stage_t, classes);
+                        if (!vt || (shared_layout && !vt->shared_bindings))
+                        {
+                            return nullptr;
+                        }
+                        PsoSetLayouts l{};
+                        l.sets = sets;
+                        l.key = layouts_key;
+                        if (shared_layout)
+                        {
+                            l.bindings[set] = *vt->shared_bindings;
+                        }
+                        return makeShaderObject(dev, vt, stage, next, set, remap_copy, l);
+                    };
+                }
 
                 std::vector<uint32_t> spirv = t.compiled.spirv;
                 std::string err;
@@ -866,6 +917,14 @@ namespace ame::xbox::d3d12
                 });
                 return sh;
             });
+            if (object && object->class_bindings != 0u)
+            {
+                for (const shader::ImageClasses& classes : knownImageVariants(dev, object->program_key))
+                {
+                    graphicsShaderVariant(dev, *object, classes, false);
+                }
+            }
+            return object;
         }
 
         // The RECTLIST geometry shader for a VS's outputs after relinking (shader::rectListGeometryShader). It has
@@ -931,10 +990,7 @@ namespace ame::xbox::d3d12
         void logTableLayouts(const PipelineStateObj& pso, const shader::NativeProgram& geo,
                              const shader::NativeProgram& ps)
         {
-            static const bool enabled = [] {
-                const char* v = std::getenv("AME_TRACE_ROOT_TABLES");
-                return v && v[0] == '1';
-            }();
+            const bool enabled = ame::config().debug.trace_root_tables;
             if (!enabled)
             {
                 return;
@@ -1144,7 +1200,7 @@ namespace ame::xbox::d3d12
                 return;
             }
             const VkShaderStageFlagBits geo_stage = g.mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT;
-            auto geo_obj = makeShaderObject(dev, *geo, geo_stage, ps ? VK_SHADER_STAGE_FRAGMENT_BIT : 0,
+            auto geo_obj = makeShaderObject(dev, geo, geo_stage, ps ? VK_SHADER_STAGE_FRAGMENT_BIT : 0,
                                               kGraphicsSetVertex, remap, layouts);
             if (!geo_obj)
             {
@@ -1153,7 +1209,7 @@ namespace ame::xbox::d3d12
             std::shared_ptr<GraphicsShader> ps_obj;
             if (ps)
             {
-                ps_obj = makeShaderObject(dev, *ps, VK_SHADER_STAGE_FRAGMENT_BIT, 0, kGraphicsSetFragment, {}, layouts);
+                ps_obj = makeShaderObject(dev, ps, VK_SHADER_STAGE_FRAGMENT_BIT, 0, kGraphicsSetFragment, {}, layouts);
                 if (!ps_obj)
                 {
                     return;
@@ -1163,7 +1219,7 @@ namespace ame::xbox::d3d12
             {
                 if (dev.vk->geometryShaders())
                 {
-                    g.rect_vs = makeShaderObject(dev, *geo, VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
+                    g.rect_vs = makeShaderObject(dev, geo, VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
                                                    kGraphicsSetVertex, remap, layouts);
                     g.rect_gs = g.rect_vs ? makeRectListGs(dev, geo->compiled.interface, remap, layouts) : nullptr;
                 }
@@ -1344,5 +1400,59 @@ namespace ame::xbox::d3d12
     {
         // The extended descs are Xbox tuning (shader limits, PS options) without a Vulkan equivalent.
         return devCreateGraphicsPipelineState(self, desc, riid, out);
+    }
+
+    std::shared_ptr<ShaderVariant> graphicsShaderVariant(Device& dev, const GraphicsShader& sh,
+                                                         const shader::ImageClasses& classes, bool urgent)
+    {
+        const char* stage = sh.stage == VK_SHADER_STAGE_FRAGMENT_BIT   ? "PS"
+                            : sh.stage == VK_SHADER_STAGE_MESH_BIT_EXT ? "MS"
+                            : sh.stage == VK_SHADER_STAGE_GEOMETRY_BIT ? "GS"
+                                                                       : "VS";
+        std::shared_ptr<ShaderVariant> v;
+        {
+            std::lock_guard lock(sh.variant_mutex);
+            std::shared_ptr<ShaderVariant>& slot = sh.variants[classes];
+            if (slot)
+            {
+                return slot;
+            }
+            slot = v = std::make_shared<ShaderVariant>();
+            variantCompileBegin();
+            // `v` lives as long as `sh`'s variants; the job holds it, since the base object may go first.
+            v->build = dev.vk->compileAsync([v_keep = std::weak_ptr<ShaderVariant>(v), make = sh.make_variant,
+                                             classes, urgent, stage, code_hash = sh.code_hash]() -> VkShaderEXT {
+                std::shared_ptr<GraphicsShader> made = make ? make(classes) : nullptr;
+                const VkShaderEXT shader = !made ? VK_NULL_HANDLE : made->async ? made->async->wait(urgent) : made->shader;
+                if (shader == VK_NULL_HANDLE)
+                {
+                    AME_LOG_WARN("d3d12_xs", "%s %016llx: variant for image classes (u32 %llx, i32 %llx, f32 %llx) "
+                                             "failed; its draws are skipped",
+                                 stage, static_cast<unsigned long long>(code_hash),
+                                 static_cast<unsigned long long>(classes.u32),
+                                 static_cast<unsigned long long>(classes.i32),
+                                 static_cast<unsigned long long>(classes.f32));
+                }
+                if (const std::shared_ptr<ShaderVariant> keep = v_keep.lock())
+                {
+                    keep->graphics = shader != VK_NULL_HANDLE ? std::move(made) : nullptr;
+                }
+                variantCompileEnd(shader == VK_NULL_HANDLE);
+                return shader;
+            });
+        }
+        const CompileCounts pending = variantCompileCounts();
+        AME_LOG_INFO("d3d12_xs", "%s %016llx: variant for image classes (u32 %llx, i32 %llx, f32 %llx) %s; %llu "
+                                 "variant compiles pending",
+                     stage, static_cast<unsigned long long>(sh.code_hash), static_cast<unsigned long long>(classes.u32),
+                     static_cast<unsigned long long>(classes.i32), static_cast<unsigned long long>(classes.f32),
+                     urgent ? "needed by a draw" : "started at PSO creation (needed in an earlier run)",
+                     static_cast<unsigned long long>(pending.requested - pending.finished));
+        if (urgent)
+        {
+            dev.vk->prioritizeCompile(v->build);
+            noteImageVariant(dev, sh.program_key, classes);
+        }
+        return v;
     }
 } // namespace ame::xbox::d3d12

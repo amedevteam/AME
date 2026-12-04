@@ -6,8 +6,11 @@
 #include <cerrno>
 #include <csignal>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <iterator>
+#include <link.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -16,6 +19,7 @@
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <unwind.h>
 #include <asm/prctl.h>
 #include <vector>
 
@@ -33,6 +37,36 @@
 
 namespace ame::platform
 {
+    void describeHostAddress(uint64_t pc, char* out, size_t size) noexcept
+    {
+        Dl_info info{};
+        void* sym_entry = nullptr;
+        if (::dladdr1(reinterpret_cast<void*>(pc), &info, &sym_entry, RTLD_DL_SYMENT) == 0 ||
+            info.dli_fname == nullptr)
+        {
+            std::snprintf(out, size, "0x%llX (no module)", static_cast<unsigned long long>(pc));
+            return;
+        }
+        const char* slash = std::strrchr(info.dli_fname, '/');
+        const char* name = slash != nullptr ? slash + 1 : info.dli_fname;
+        if (*name == 0)
+        {
+            name = "(main)";
+        }
+        const uint64_t off = pc - reinterpret_cast<uint64_t>(info.dli_fbase);
+        const auto* sym = static_cast<const ElfW(Sym)*>(sym_entry);
+        const uint64_t sym_addr = reinterpret_cast<uint64_t>(info.dli_saddr);
+        // dladdr names the nearest dynamic symbol below pc, which is another function when pc's own is not
+        // exported; only a symbol whose size covers pc is named.
+        if (info.dli_sname != nullptr && sym != nullptr && pc >= sym_addr && pc < sym_addr + sym->st_size)
+        {
+            std::snprintf(out, size, "%s+0x%llX (%s+0x%llX)", name, static_cast<unsigned long long>(off),
+                          info.dli_sname, static_cast<unsigned long long>(pc - sym_addr));
+            return;
+        }
+        std::snprintf(out, size, "%s+0x%llX", name, static_cast<unsigned long long>(off));
+    }
+
     // DPC trampoline defined in raw asm below (C linkage symbol).
     extern "C" void ame_dpc_trampoline() noexcept;
 
@@ -487,6 +521,71 @@ namespace ame::platform
             t_sud_selector = prev;
         }
 
+        struct HostBacktrace
+        {
+            static constexpr int kMaxFrames = 48;
+            uint64_t pcs[kMaxFrames]{};
+            bool signal_frame[kMaxFrames]{};
+            int count{0};
+        };
+
+        _Unwind_Reason_Code collectFrame(_Unwind_Context* uc, void* arg)
+        {
+            auto* bt = static_cast<HostBacktrace*>(arg);
+            int ip_before_insn = 0;
+            const uint64_t pc = _Unwind_GetIPInfo(uc, &ip_before_insn);
+            if (pc == 0 || bt->count == HostBacktrace::kMaxFrames)
+            {
+                return _URC_END_OF_STACK;
+            }
+            bt->pcs[bt->count] = pc;
+            bt->signal_frame[bt->count] = ip_before_insn != 0;
+            ++bt->count;
+            return _URC_NO_REASON;
+        }
+
+        // Logs a fault the runtime does not handle in host terms: the thread, the module and offset of RIP (and the
+        // ELF symbol when one covers it), then the host stack from the faulting frame. libgcc's unwinder steps
+        // through the signal frame because ame_rt_sigreturn is the kernel's "mov $15, %rax; syscall" sequence.
+        // dladdr and the unwinder are not async-signal-safe; the process is about to die, and without a core dump
+        // this report is all there is.
+        void reportUnhandledFault(int sig, uint64_t rip, uint64_t addr, bool in_guest) noexcept
+        {
+            // The lines still queued come first; the report is then written directly.
+            log::flushForCrash();
+            char thread[17]{};
+            ::prctl(PR_GET_NAME, thread, 0, 0, 0);
+            char where[256];
+            describeHostAddress(rip, where, sizeof(where));
+            AME_LOG_ERROR("platform", "Unhandled fault sig=%d RIP=0x%llX addr=0x%llX in_guest=%d, thread %ld '%s', at %s",
+                          sig, static_cast<unsigned long long>(rip), static_cast<unsigned long long>(addr),
+                          in_guest ? 1 : 0, static_cast<long>(::syscall(SYS_gettid)), thread, where);
+            if (in_guest)
+            {
+                return;
+            }
+            HostBacktrace bt{};
+            _Unwind_Backtrace(collectFrame, &bt);
+            // Frames before the faulting one belong to this handler.
+            int first = 0;
+            while (first < bt.count && !(bt.signal_frame[first] && bt.pcs[first] == rip))
+            {
+                ++first;
+            }
+            if (first == bt.count)
+            {
+                AME_LOG_ERROR("platform", "  (the unwinder did not reach the faulting frame; handler frames follow)");
+                first = 0;
+            }
+            for (int i = first; i < bt.count; ++i)
+            {
+                // A return address resolves inside its call instruction one byte back.
+                const uint64_t pc = bt.signal_frame[i] ? bt.pcs[i] : bt.pcs[i] - 1;
+                describeHostAddress(pc, where, sizeof(where));
+                AME_LOG_ERROR("platform", "  #%d %s", i - first, where);
+            }
+        }
+
         void sigFaultHandler(int sig, siginfo_t* info, void* uctx_void) noexcept
         {
             const uint8_t prev = t_sud_selector;
@@ -520,10 +619,7 @@ namespace ame::platform
             const uint64_t fault_rip =
                 uctx_void ? static_cast<uint64_t>(static_cast<ucontext_t*>(uctx_void)->uc_mcontext.gregs[REG_RIP]) : 0;
             const uint64_t fault_addr = info ? reinterpret_cast<uint64_t>(info->si_addr) : 0;
-            AME_LOG_ERROR("platform", "Unhandled fault sig=%d RIP=0x%llX addr=0x%llX in_guest=%d", sig,
-                          static_cast<unsigned long long>(fault_rip),
-                          static_cast<unsigned long long>(fault_addr),
-                          (prev == SYSCALL_DISPATCH_FILTER_BLOCK) ? 1 : 0);
+            reportUnhandledFault(sig, fault_rip, fault_addr, prev == SYSCALL_DISPATCH_FILTER_BLOCK);
             ::signal(sig, SIG_DFL);
             ::raise(sig);
             ::_exit(128 + sig);

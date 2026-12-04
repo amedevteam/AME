@@ -1,6 +1,10 @@
 #include "platform/host_vm.hpp"
 
+#include "platform/host_write_tracker.hpp"
+
+#include <errno.h>
 #include <fcntl.h>
+#include <linux/fs.h>
 #include <malloc.h>
 #include <linux/udmabuf.h>
 #include <sys/ioctl.h>
@@ -70,12 +74,15 @@ namespace ame::platform
     bool vmDecommit(void* addr, size_t size) noexcept
     {
         ::madvise(addr, size, MADV_DONTNEED);
+        WriteTracker::noteMappingChange();
         return ::mprotect(addr, size, PROT_NONE) == 0;
     }
 
     bool vmRelease(void* addr, size_t size) noexcept
     {
-        return ::munmap(addr, size) == 0;
+        const bool ok = ::munmap(addr, size) == 0;
+        WriteTracker::noteMappingChange();
+        return ok;
     }
 
     bool vmProtect(void* addr, size_t size, VmProt prot) noexcept
@@ -175,6 +182,7 @@ namespace ame::platform
         }
         (void)::fallocate(static_cast<int>(section), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
                           static_cast<off_t>(offset), static_cast<off_t>(size));
+        WriteTracker::noteMappingChange();
     }
 
     void vmSectionClose(VmSectionHandle section) noexcept
@@ -260,6 +268,42 @@ namespace ame::platform
         return mem >= 0 && ::pread(mem, out, size, static_cast<off_t>(addr)) == static_cast<ssize_t>(size);
     }
 
+    bool vmRangeWritable(uint64_t addr, uint64_t size, bool anonymous_only) noexcept
+    {
+        if (size == 0 || addr > UINT64_MAX - size)
+        {
+            return false;
+        }
+#ifdef PROCMAP_QUERY
+        static const int maps = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+        if (maps < 0)
+        {
+            return true;
+        }
+        const uint64_t end = addr + size;
+        for (uint64_t at = addr; at < end;)
+        {
+            procmap_query q{};
+            q.size = sizeof(q);
+            q.query_flags = PROCMAP_QUERY_VMA_READABLE | PROCMAP_QUERY_VMA_WRITABLE;
+            q.query_addr = at;
+            if (::ioctl(maps, PROCMAP_QUERY, &q) != 0)
+            {
+                // ENOENT: no readable and writable mapping covers `at`; ENOTTY/EINVAL: a kernel without the query.
+                return errno != ENOENT;
+            }
+            if (anonymous_only && q.inode != 0)
+            {
+                return false;
+            }
+            at = q.vma_end;
+        }
+#else
+        (void)anonymous_only;
+#endif
+        return true;
+    }
+
     std::string vmDescribeMapping(uint64_t addr)
     {
         FILE* f = std::fopen("/proc/self/maps", "r");
@@ -339,6 +383,11 @@ namespace ame::platform
         {
             return nullptr;
         }
+        if (placement == VmPlacement::replace)
+        {
+            // Pages that change under a watch without a write fault; harvests must walk them.
+            WriteTracker::noteMappingChange();
+        }
         // Kernels without MAP_FIXED_NOREPLACE treat the address as a hint.
         if (placement == VmPlacement::exact && ptr != addr)
         {
@@ -350,12 +399,18 @@ namespace ame::platform
 
     bool vmUnmapView(void* addr, size_t size, bool keep_placeholder) noexcept
     {
+        bool ok = false;
         if (!keep_placeholder)
         {
-            return ::munmap(addr, size) == 0;
+            ok = ::munmap(addr, size) == 0;
         }
-        void* ptr = ::mmap(addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-        return ptr != MAP_FAILED;
+        else
+        {
+            ok = ::mmap(addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) !=
+                 MAP_FAILED;
+        }
+        WriteTracker::noteMappingChange();
+        return ok;
     }
 
     void* vmReservePlaceholder(size_t size, size_t alignment) noexcept
@@ -370,7 +425,9 @@ namespace ame::platform
 
     bool vmReleasePlaceholder(void* addr, size_t size) noexcept
     {
-        return ::munmap(addr, size) == 0;
+        const bool ok = ::munmap(addr, size) == 0;
+        WriteTracker::noteMappingChange();
+        return ok;
     }
 
     bool vmQueryProcessUsage(VmProcessUsage& out) noexcept
@@ -433,52 +490,132 @@ namespace ame::platform
         return (resident - shared) * static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
     }
 
+    namespace
+    {
+        // The process's cgroup v2 path ("/user.slice/.../app.scope"), empty if unknown.
+        std::string ownCgroup()
+        {
+            std::string path;
+            std::FILE* cgroup = std::fopen("/proc/self/cgroup", "r");
+            if (!cgroup)
+            {
+                return path;
+            }
+            char line[4096];
+            while (std::fgets(line, sizeof(line), cgroup))
+            {
+                if (std::strncmp(line, "0::", 3) == 0)
+                {
+                    path.assign(line + 3);
+                    while (!path.empty() && (path.back() == '\n' || path.back() == '/'))
+                    {
+                        path.pop_back();
+                    }
+                    break;
+                }
+            }
+            std::fclose(cgroup);
+            return path;
+        }
+
+        bool readNumber(const std::string& file, unsigned long long& out)
+        {
+            std::FILE* f = std::fopen(file.c_str(), "r");
+            if (!f)
+            {
+                return false;
+            }
+            const bool ok = std::fscanf(f, "%llu", &out) == 1;
+            std::fclose(f);
+            return ok;
+        }
+
+        // Calls `level(dir, max)` for every level of the process's cgroup path, own first, that sets a memory.max
+        // ("max" means none at that level): a limit anywhere up the hierarchy applies.
+        template <typename Fn> void forEachMemoryLimit(Fn&& level)
+        {
+            std::string path = ownCgroup();
+            for (;;)
+            {
+                const std::string dir = "/sys/fs/cgroup" + path;
+                unsigned long long max = 0;
+                if (readNumber(dir + "/memory.max", max) && max != 0)
+                {
+                    level(dir, static_cast<uint64_t>(max));
+                }
+                const size_t slash = path.rfind('/');
+                if (path.empty() || slash == std::string::npos)
+                {
+                    break;
+                }
+                path.resize(slash);
+            }
+        }
+
+        // File pages of a cgroup (memory.stat active_file + inactive_file), which reclaim gives back to new charges.
+        uint64_t reclaimableFile(const std::string& dir)
+        {
+            std::FILE* f = std::fopen((dir + "/memory.stat").c_str(), "r");
+            if (!f)
+            {
+                return 0;
+            }
+            uint64_t bytes = 0;
+            char key[64];
+            unsigned long long value = 0;
+            while (std::fscanf(f, "%63s %llu", key, &value) == 2)
+            {
+                if (std::strcmp(key, "active_file") == 0 || std::strcmp(key, "inactive_file") == 0)
+                {
+                    bytes += value;
+                }
+            }
+            std::fclose(f);
+            return bytes;
+        }
+    } // namespace
+
     uint64_t vmMemoryLimit() noexcept
     {
         const long pages = ::sysconf(_SC_PHYS_PAGES);
         uint64_t limit = pages > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(::sysconf(_SC_PAGESIZE)) : 0;
-        std::FILE* cgroup = std::fopen("/proc/self/cgroup", "r");
-        if (!cgroup)
-        {
-            return limit;
-        }
-        std::string path;
-        char line[4096];
-        while (std::fgets(line, sizeof(line), cgroup))
-        {
-            // cgroup v2: "0::/user.slice/.../app.scope"
-            if (std::strncmp(line, "0::", 3) == 0)
+        forEachMemoryLimit([&](const std::string&, uint64_t max) {
+            if (limit == 0 || max < limit)
             {
-                path.assign(line + 3);
-                while (!path.empty() && (path.back() == '\n' || path.back() == '/'))
-                {
-                    path.pop_back();
-                }
-                break;
+                limit = max;
             }
-        }
-        std::fclose(cgroup);
-        // A limit anywhere up the hierarchy applies; "max" means none at that level.
-        for (;;)
-        {
-            const std::string file = "/sys/fs/cgroup" + path + "/memory.max";
-            if (std::FILE* f = std::fopen(file.c_str(), "r"))
-            {
-                unsigned long long bytes = 0;
-                if (std::fscanf(f, "%llu", &bytes) == 1 && bytes != 0 && (limit == 0 || bytes < limit))
-                {
-                    limit = bytes;
-                }
-                std::fclose(f);
-            }
-            const size_t slash = path.rfind('/');
-            if (path.empty() || slash == std::string::npos)
-            {
-                break;
-            }
-            path.resize(slash);
-        }
+        });
         return limit;
+    }
+
+    uint64_t vmMemoryHeadroom() noexcept
+    {
+        uint64_t headroom = UINT64_MAX;
+        if (std::FILE* f = std::fopen("/proc/meminfo", "r"))
+        {
+            char key[64];
+            unsigned long long kib = 0;
+            while (std::fscanf(f, "%63s %llu kB", key, &kib) == 2)
+            {
+                if (std::strcmp(key, "MemAvailable:") == 0)
+                {
+                    headroom = static_cast<uint64_t>(kib) << 10;
+                    break;
+                }
+            }
+            std::fclose(f);
+        }
+        forEachMemoryLimit([&](const std::string& dir, uint64_t max) {
+            unsigned long long current = 0;
+            if (!readNumber(dir + "/memory.current", current))
+            {
+                return;
+            }
+            const uint64_t charged = static_cast<uint64_t>(current);
+            const uint64_t held = charged - std::min(reclaimableFile(dir), charged);
+            headroom = std::min(headroom, max > held ? max - held : 0);
+        });
+        return headroom;
     }
 
     void vmTrimHeap() noexcept

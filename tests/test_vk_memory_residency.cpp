@@ -2,6 +2,7 @@
 // Runs on the default GPU, on AMD (AME_VK_DEVICE=AMD), and under validation (AME_VK_VALIDATION=1); skips (77)
 // without a usable Vulkan device.
 
+#include "common/config.hpp"
 #include "xbox/d3d12/vk_backend.hpp"
 #include "xbox/d3d12/vk_images.hpp"
 
@@ -39,14 +40,8 @@ int main()
 {
     std::string err;
     VkConfig config{};
-    if (const char* device = std::getenv("AME_VK_DEVICE"))
-    {
-        config.preferred_device = device;
-    }
-    if (const char* val = std::getenv("AME_VK_VALIDATION"); val && val[0] == '1')
-    {
-        config.validation = true;
-    }
+    config.preferred_device = ame::config().vk.device;
+    config.validation = ame::config().vk.validation;
     auto vk = VkBackend::create(config, &err);
     if (!vk)
     {
@@ -382,7 +377,8 @@ int main()
     }
 
     // 4. VkImageCache slab suballocation: many small optimal sampled images pack into shared slabs, free back to 0
-    //    slabs when forgotten/reaped, and respect budget-driven host overflow without reusing device-local slabs.
+    //    slabs when forgotten/reaped, and under budget-driven host overflow take free space device-local slabs
+    //    already hold before spilling to host memory.
     {
         VkImageCache images(*vk);
         std::vector<VkGuestImage*> created;
@@ -411,7 +407,8 @@ int main()
         {
             return fail("expected consecutive small sampled images to share a slab VkDeviceMemory at distinct offsets");
         }
-        // Under a 0-byte device-local cap, a new sampled image must not carve from an existing device-local slab.
+        // Under a 0-byte device-local cap, a new sampled image takes free space of a device-local slab (VRAM held
+        // already), of its size class or another; one larger than the free space any holds spills to host memory.
         VkMemoryRequirements slab_ireq{};
         vkGetImageMemoryRequirements(vk->device(), created[0]->image, &slab_ireq);
         if (hasNonDeviceLocalType(*vk, slab_ireq.memoryTypeBits) && created[0]->device_local)
@@ -425,8 +422,25 @@ int main()
             desc.width = 64;
             desc.height = 64;
             desc.texel_bytes = 4;
+            VkGuestImage* held = images.acquire(desc, ImageRole::sampled);
+            desc.va = 0x314000000ull;
+            desc.width = 512;
+            desc.height = 512;
+            VkGuestImage* other_class = images.acquire(desc, ImageRole::sampled);
+            desc.va = 0x318000000ull;
+            desc.width = 2048;
+            desc.height = 2048;
             VkGuestImage* spilled = images.acquire(desc, ImageRole::sampled);
             vk->setDeviceBudgetCap(std::nullopt);
+            if (!held || !held->device_local || held->memory != created[0]->memory)
+            {
+                return fail("expected a sampled image under 0 budget cap to take free space of a device-local slab");
+            }
+            if (!other_class || !other_class->device_local || other_class->memory != created[0]->memory)
+            {
+                return fail("expected a sampled image under 0 budget cap to take free space of another size class's "
+                            "device-local slab");
+            }
             if (!spilled || spilled->device_local || vk->overflowAllocations() <= overflow_before)
             {
                 return fail("expected sampled slab allocation to spill to host memory under 0 budget cap");
@@ -436,9 +450,26 @@ int main()
         vk->waitIdle();
         // Trigger reapLocked() now that queues are idle so all retired images return their slab ranges.
         images.forget(0x380000000ull, 0x1000ull);
-        if (images.slabCount() != 0)
+        // Empty device-local slabs stay for the next images (allocating again stalls near the budget); host ones go.
+        const size_t kept = images.slabCount();
+        if (kept > 2)
         {
-            return fail("expected empty image slabs to be freed once all suballocated images are reaped");
+            return fail("expected only the empty device-local image slabs to stay once their images are reaped");
+        }
+        if (kept != 0)
+        {
+            VkImageDesc desc{};
+            desc.va = 0x390000000ull;
+            desc.type = VK_IMAGE_TYPE_2D;
+            desc.format = VK_FORMAT_R8G8B8A8_UNORM;
+            desc.width = 64;
+            desc.height = 64;
+            desc.texel_bytes = 4;
+            VkGuestImage* reuse = images.acquire(desc, ImageRole::sampled);
+            if (!reuse || !reuse->slab || images.slabCount() != kept)
+            {
+                return fail("expected a new small image to be carved from a kept empty slab");
+            }
         }
     }
 
@@ -453,11 +484,6 @@ int main()
             classifyMachineTier(96 * kGiB, 32) != MachineTier::workstation)
         {
             return fail("unexpected classifyMachineTier result");
-        }
-        if (parseMachineTier("WORKSTATION") != MachineTier::workstation ||
-            parseMachineTier("low") != MachineTier::low || parseMachineTier("bogus").has_value())
-        {
-            return fail("unexpected parseMachineTier result");
         }
         const CompilePolicy nv_low = chooseCompilePolicy(true, 16 * kGiB, 8);
         const CompilePolicy nv_std = chooseCompilePolicy(true, 32 * kGiB, 16);

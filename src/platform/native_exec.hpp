@@ -121,6 +121,9 @@ namespace ame::platform
     bool installNativeTraps(SyscallCallback on_syscall, FaultCallback on_fault, void* user_data) noexcept;
     void uninstallNativeTraps() noexcept;
 
+    // "<module>+0x<offset>", plus "(<symbol>+0x<offset>)" when an ELF symbol covers pc: host fault reports.
+    void describeHostAddress(uint64_t pc, char* out, size_t size) noexcept;
+
     // True when the host can trap and dispatch guest syscalls natively (Linux PR_SET_SYSCALL_USER_DISPATCH).
     bool nativeExecAvailable() noexcept;
 

@@ -6,6 +6,7 @@
 // (compute derivative groups), so the hardware reads levels 0-3 where a plain OpImageGather reads level 0.
 // Skips (77) without Vulkan.
 
+#include "common/config.hpp"
 #include "shader/compiler.hpp"
 #include "shader/gfx10_isa.hpp"
 #include "shader/resource_tracker.hpp"
@@ -244,6 +245,7 @@ namespace
         Block upload = makeBlock();
         Block input = makeBlock();
         Block out = makeBlock();
+        Block typed_table = makeBlock(); // the typed buffer table, for targets with offset entries (NVIDIA)
         std::vector<uint32_t> table = std::vector<uint32_t>(0x40 / 4, 0u);
         VkImage image{VK_NULL_HANDLE};
         VkDeviceMemory image_memory{VK_NULL_HANDLE};
@@ -401,7 +403,9 @@ namespace
             {
                 return -1;
             }
-            const auto plan = shader::analyzeResources(*decoded, program.root_layout, {}, program.compute_pgm_rsrc2);
+            // The plan as the runtime binds it on this target (with storage buffer offset entries on NVIDIA).
+            auto plan = shader::analyzeResources(*decoded, program.root_layout, {}, program.compute_pgm_rsrc2);
+            shader::lowerPlanForTarget(plan, features);
             const char* path = amd_gather_lod ? "VK_AMD_texture_gather_bias_lod" : "fallback";
             int failures = 0;
             for (uint32_t round = 0; round < kRounds; ++round)
@@ -527,6 +531,22 @@ namespace
                     gi.data.pSampler = &sampler;
                     size = vk.descriptorSizes().sampler;
                 }
+                else if (b.is_typed_buffer_table)
+                {
+                    const auto r = vk.resolve(typed_table.va, kBlock);
+                    if (!r)
+                    {
+                        err = "resolve failed";
+                        ok = false;
+                        break;
+                    }
+                    addr.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+                    addr.address = r->address;
+                    addr.range = kBlock;
+                    gi.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    gi.data.pStorageBuffer = &addr;
+                    size = vk.descriptorSizes().storage_buffer;
+                }
                 else
                 {
                     const uint32_t* v = &table[b.table_offset_bytes / 4u];
@@ -539,6 +559,14 @@ namespace
                         break;
                     }
                     const VkDeviceSize delta = r->address % align;
+                    if (b.offset_entry)
+                    {
+                        // V# words 1-3 and the bytes the binding starts below the V# base.
+                        uint32_t* entry = reinterpret_cast<uint32_t*>(typed_table.mem.get()) +
+                                          b.typed_table_slot * shader::typed_buffer_table_layout::kEntryWords;
+                        std::copy_n(v + 1, 3, entry);
+                        entry[3] = static_cast<uint32_t>(delta);
+                    }
                     addr.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
                     addr.address = r->address - delta;
                     addr.range = v[2] + delta;
@@ -638,10 +666,7 @@ int main()
 {
     std::string err;
     xbox::d3d12::VkConfig config{};
-    if (const char* device = std::getenv("AME_VK_DEVICE"))
-    {
-        config.preferred_device = device;
-    }
+    config.preferred_device = ame::config().vk.device;
     auto vk = xbox::d3d12::VkBackend::create(config, &err);
     if (!vk)
     {

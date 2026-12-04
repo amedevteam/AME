@@ -66,7 +66,7 @@ namespace ame::shader::cfg
     // Requires wave-uniform branches, which the lowering guarantees.
     std::optional<StructuredProgram> structurize(const ir::Program& prog, std::string* why = nullptr);
 
-    // AME_SHADER_CFG=dispatch: every program with branches keeps the dispatch loop (read once).
+    // AME_SHADER_CFG=dispatch: every program with branches keeps the dispatch loop.
     bool dispatchLoopForced();
 
     // Whether the loop whose merge block is `merge` continues the program (a loop only left by returning has an

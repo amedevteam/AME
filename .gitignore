@@ -2,6 +2,7 @@ build/
 scratch/
 *.spv
 !src/xbox/d3d12/*.spv
+!tests/*.spv
 *.o
 *.a
 *.so

@@ -1,6 +1,7 @@
 #include "rdna2_oracle/vk_runner.hpp"
 
 #include "common/text.hpp"
+#include "shader/resource_tracker.hpp"
 
 #include <algorithm>
 #include <array>
@@ -432,6 +433,8 @@ namespace ame::rdna2_oracle
         const bool has_atomic_float2_ext =
             has_ext(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) && has_ext(VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME);
         const bool core12 = chosen_props.apiVersion >= VK_API_VERSION_1_2;
+        const bool has_max_reconvergence_ext = has_ext(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME) &&
+                                               has_ext(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
 
         // Query Vulkan 1.1+ features via VkPhysicalDeviceFeatures2 pNext chain.
         VkPhysicalDeviceFeatures2 queried_features2{};
@@ -457,6 +460,9 @@ namespace ame::rdna2_oracle
 
         VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT queried_atomic_float2{};
         queried_atomic_float2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT;
+
+        VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR queried_max_reconvergence{};
+        queried_max_reconvergence.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
 
         void** query_tail = &queried_features2.pNext;
         if (core12)
@@ -490,6 +496,11 @@ namespace ame::rdna2_oracle
             *query_tail = &queried_subgroup_ctrl;
             query_tail = &queried_subgroup_ctrl.pNext;
         }
+        if (has_max_reconvergence_ext)
+        {
+            *query_tail = &queried_max_reconvergence;
+            query_tail = &queried_max_reconvergence.pNext;
+        }
 
         vkGetPhysicalDeviceFeatures2(chosen_phys, &queried_features2);
 
@@ -522,6 +533,9 @@ namespace ame::rdna2_oracle
 
         VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT enable_atomic_float2{};
         enable_atomic_float2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT;
+
+        VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR enable_max_reconvergence{};
+        enable_max_reconvergence.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
 
         void** enable_tail = &enable_features2.pNext;
 
@@ -618,6 +632,17 @@ namespace ame::rdna2_oracle
                 runner.info_.subgroup_size_control_active = (enable_subgroup_ctrl.subgroupSizeControl == VK_TRUE);
                 runner.info_.compute_full_subgroups = (enable_subgroup_ctrl.computeFullSubgroups == VK_TRUE);
             }
+        }
+
+        // Lanes as invocations with subgroup operations over the active ones (TargetFeatures::maximal_reconvergence).
+        if (has_max_reconvergence_ext && queried_max_reconvergence.shaderMaximalReconvergence == VK_TRUE)
+        {
+            enabled_extensions.push_back(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
+            enabled_extensions.push_back(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
+            enable_max_reconvergence.shaderMaximalReconvergence = VK_TRUE;
+            *enable_tail = &enable_max_reconvergence;
+            enable_tail = &enable_max_reconvergence.pNext;
+            runner.info_.maximal_reconvergence = true;
         }
 
         const float queue_priority = 1.0f;
@@ -760,7 +785,8 @@ namespace ame::rdna2_oracle
             std::array<std::array<uint64_t, 3>, 2> entries{{{in_buf.address, in_buf.address + in_buf.size, 0u},
                                                             {out_buf.address, out_buf.address + out_buf.size, 0u}}};
             std::sort(entries.begin(), entries.end());
-            std::vector<uint32_t> words{2u, 0u};
+            std::vector<uint32_t> words(shader::address_table_layout::kHeaderWords, 0u);
+            words[0] = 2u;
             for (const auto& e : entries)
             {
                 for (const uint64_t v : e)

@@ -5,6 +5,8 @@
 // - Context lifecycle, configure, noop dispatch, and passthrough D3D12 blit recording
 // - End-to-end Vulkan passthrough blit execution (both graphics vkCmdBlitImage and compute shader fallback paths)
 
+#include "check.hpp"
+#include "common/config.hpp"
 #include "common/pe_image.hpp"
 #include "nt/memory_space.hpp"
 #include "nt/vfs.hpp"
@@ -30,62 +32,10 @@ namespace
     namespace d3d = ame::xbox::d3d12;
     namespace slots = ame::xbox::d3d12::slots;
 
-    int g_failures = 0;
-
-#define CHECK(expr)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(expr))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, __LINE__, #expr);                       \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
-
     bool nearFloat(float a, float b, float eps = 1e-5f) noexcept
     {
         return std::fabs(a - b) <= eps;
     }
-
-    struct EnvGuard
-    {
-        std::string key;
-        bool had_old{false};
-        std::string old_val;
-
-        explicit EnvGuard(const char* k) : key(k)
-        {
-            if (const char* v = std::getenv(k))
-            {
-                had_old = true;
-                old_val = v;
-            }
-        }
-
-        void set(const char* val) const
-        {
-            if (val)
-            {
-                setenv(key.c_str(), val, 1);
-            }
-            else
-            {
-                unsetenv(key.c_str());
-            }
-        }
-
-        ~EnvGuard()
-        {
-            if (had_old)
-            {
-                setenv(key.c_str(), old_val.c_str(), 1);
-            }
-            else
-            {
-                unsetenv(key.c_str());
-            }
-        }
-    };
 
     using PfnCreateContext = ffx::ReturnCode(AME_WINABI*)(void** context, ffx::ApiHeader* desc,
                                                           const ffx::AllocationCallbacks* mem_cb);
@@ -182,31 +132,9 @@ namespace
         return out;
     }
 
-    void testModeParsing()
-    {
-        CHECK(ffx::parseUpscalerMode("") == ffx::UpscalerMode::native);
-        CHECK(ffx::parseUpscalerMode("native") == ffx::UpscalerMode::native);
-        CHECK(ffx::parseUpscalerMode("  NATIVE  ") == ffx::UpscalerMode::native);
-        CHECK(ffx::parseUpscalerMode("noop") == ffx::UpscalerMode::noop);
-        CHECK(ffx::parseUpscalerMode("NoOp") == ffx::UpscalerMode::noop);
-        CHECK(ffx::parseUpscalerMode("passthrough") == ffx::UpscalerMode::passthrough);
-        CHECK(ffx::parseUpscalerMode("PASSTHROUGH") == ffx::UpscalerMode::passthrough);
-        CHECK(!ffx::parseUpscalerMode("unknown_mode").has_value());
-
-        EnvGuard guard("AME_UPSCALER");
-        guard.set(nullptr);
-        CHECK(ffx::upscalerModeFromEnv() == ffx::UpscalerMode::native);
-        guard.set("invalid_value");
-        CHECK(ffx::upscalerModeFromEnv() == ffx::UpscalerMode::native);
-        guard.set("noop");
-        CHECK(ffx::upscalerModeFromEnv() == ffx::UpscalerMode::noop);
-        guard.set("passthrough");
-        CHECK(ffx::upscalerModeFromEnv() == ffx::UpscalerMode::passthrough);
-    }
-
     void testOptInRegistryAndVfsShadowing()
     {
-        EnvGuard guard("AME_UPSCALER");
+        ame::ConfigOverride settings;
 
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
         const auto tmp_root = std::filesystem::path(AME_TEST_SCRATCH_DIR) / ("vfs_shadow_" + std::to_string(stamp));
@@ -219,10 +147,10 @@ namespace
             f.write("DISK_PLACEHOLDER", 16);
         }
 
-        // Default (unset) and explicit "native" must NOT intercept amd_fidelityfx_loader_xbox.dll.
-        for (const char* val : {static_cast<const char*>(nullptr), "native"})
+        // The default and an explicit "native" must NOT intercept amd_fidelityfx_loader_xbox.dll.
+        for (ame::UpscalerMode val : {ame::Config{}.present.upscaler, ame::UpscalerMode::native})
         {
-            guard.set(val);
+            settings->present.upscaler = val;
             ame::xbox::HleRegistry reg;
             CHECK(!reg.handlesDll("amd_fidelityfx_loader_xbox.dll"));
             CHECK(!reg.handlesDll("AMD_FIDELITYFX_LOADER_XBOX.DLL"));
@@ -241,9 +169,9 @@ namespace
         }
 
         // Opt-in modes intercept all 5 exports and shadow G:\amd_fidelityfx_loader_xbox.dll in VFS.
-        for (const char* mode : {"noop", "passthrough"})
+        for (ame::UpscalerMode mode : {ame::UpscalerMode::noop, ame::UpscalerMode::passthrough})
         {
-            guard.set(mode);
+            settings->present.upscaler = mode;
             ame::xbox::HleRegistry reg;
             CHECK(reg.handlesDll("amd_fidelityfx_loader_xbox.dll"));
             const FfxExports fns = resolveExports(reg);
@@ -283,8 +211,8 @@ namespace
 
     void testMathAndQueries()
     {
-        EnvGuard guard("AME_UPSCALER");
-        guard.set("noop");
+        ame::ConfigOverride settings;
+        settings->present.upscaler = ame::UpscalerMode::noop;
         ame::xbox::HleRegistry reg;
         const FfxExports fns = resolveExports(reg);
 
@@ -483,8 +411,8 @@ namespace
 
     void testLifecycleConfigureAndNoopDispatch()
     {
-        EnvGuard guard("AME_UPSCALER");
-        guard.set("noop");
+        ame::ConfigOverride settings;
+        settings->present.upscaler = ame::UpscalerMode::noop;
         ame::xbox::HleRegistry reg;
         const FfxExports fns = resolveExports(reg);
 
@@ -584,8 +512,8 @@ namespace
 
     void testPassthroughRecording()
     {
-        EnvGuard guard("AME_UPSCALER");
-        guard.set("passthrough");
+        ame::ConfigOverride settings;
+        settings->present.upscaler = ame::UpscalerMode::passthrough;
         ame::xbox::HleRegistry reg;
         const FfxExports fns = resolveExports(reg);
 
@@ -689,8 +617,8 @@ namespace
         }
         auto* dev = static_cast<d3d::Device*>(raw_dev);
 
-        EnvGuard guard("AME_UPSCALER");
-        guard.set("passthrough");
+        ame::ConfigOverride settings;
+        settings->present.upscaler = ame::UpscalerMode::passthrough;
         ame::xbox::HleRegistry reg;
         const FfxExports fns = resolveExports(reg);
 
@@ -1004,7 +932,6 @@ namespace
 
 int main()
 {
-    testModeParsing();
     testOptInRegistryAndVfsShadowing();
     testMathAndQueries();
     testLifecycleConfigureAndNoopDispatch();

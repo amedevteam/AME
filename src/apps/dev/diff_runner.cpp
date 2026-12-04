@@ -1,6 +1,7 @@
 #include "apps/dev/diff_runner.hpp"
 
 #include "apps/dev/shader_archive.hpp"
+#include "common/config.hpp"
 #include "common/text.hpp"
 #include "shader/dxbc.hpp"
 
@@ -112,12 +113,23 @@ namespace ame::dev
                                            : VK_FORMAT_R32_UINT;
         }
 
-        // V# words 1..3 and the base byte offset of a 4-byte-stride buffer of `bytes` (typed_buffer_table_layout).
-        std::array<uint32_t, 4> typedTableEntry(SampledType t, VkDeviceSize bytes) noexcept
+        const DiffEnvLayout::TypedFormat* typedFormat(const DiffEnvLayout& layout, uint32_t binding) noexcept
         {
-            // BUF_DATA_FORMAT_32 with NUM_FORMAT float / uint / sint, identity DST_SEL.
-            const uint32_t format = t == SampledType::f32 ? 22u : t == SampledType::i32 ? 21u : 20u;
-            constexpr uint32_t stride = 4;
+            for (const DiffEnvLayout::TypedFormat& f : layout.typed_formats)
+            {
+                if (f.binding == binding) return &f;
+            }
+            return nullptr;
+        }
+
+        // V# words 1..3 and the base byte offset of a buffer of `bytes` (typed_buffer_table_layout): 32-bit single
+        // channel of the sampled type with a 4-byte stride, or `f`.
+        std::array<uint32_t, 4> typedTableEntry(SampledType t, VkDeviceSize bytes,
+                                                const DiffEnvLayout::TypedFormat* f) noexcept
+        {
+            // BUF_FMT_32 FLOAT / SINT / UINT, identity DST_SEL.
+            const uint32_t format = f != nullptr ? f->gfx10 : t == SampledType::f32 ? 22u : t == SampledType::i32 ? 21u : 20u;
+            const uint32_t stride = f != nullptr ? f->bytes : 4u;
             constexpr uint32_t identity = 4u | (5u << 3) | (6u << 6) | (7u << 9);
             return {stride << 16, static_cast<uint32_t>(bytes / stride), identity | (format << 12) | (1u << 24), 0u};
         }
@@ -128,6 +140,7 @@ namespace ame::dev
             SampledType stype{SampledType::f32};
             bool storage{false};
             bool atomic{false}; // declared R32ui / R32i
+            bool atomic64{false}; // declared R64ui
 
             bool operator==(const ImageSpec&) const = default;
         };
@@ -139,6 +152,7 @@ namespace ame::dev
             VkBufferView view{VK_NULL_HANDLE};
             VkDeviceSize size{0};
             uint8_t* mapped{nullptr};
+            VkDeviceAddress address{0}; // guest memory regions only
             // Contents each run starts from (empty: left alone).
             std::vector<uint32_t> initial{};
         };
@@ -177,6 +191,7 @@ namespace ame::dev
             const Buffer* buffer{nullptr};
             const Buffer* initial{nullptr}; // the buffer whose `initial` words this resource starts from
             uint32_t texel_bytes{0};
+            uint32_t width{0};
         };
 
         VkImageAspectFlags depthAspects(VkFormat f) noexcept
@@ -264,6 +279,7 @@ namespace ame::dev
             uint64_t seed;
             bool linear_float_filter;
             uint32_t mip_levels;
+            bool device_local{false}; // data buffers (addFilledBuffer, guest regions) in device-local memory
             std::string error{};
 
             bool fail(std::string msg)
@@ -272,7 +288,8 @@ namespace ame::dev
                 return false;
             }
 
-            bool allocate(const VkMemoryRequirements& reqs, VkMemoryPropertyFlags flags, VkDeviceMemory& memory)
+            bool allocate(const VkMemoryRequirements& reqs, VkMemoryPropertyFlags flags, VkDeviceMemory& memory,
+                          bool device_address = false)
             {
                 VkPhysicalDeviceMemoryProperties props{};
                 vkGetPhysicalDeviceMemoryProperties(physical_device, &props);
@@ -286,20 +303,25 @@ namespace ame::dev
                     ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
                     ai.allocationSize = reqs.size;
                     ai.memoryTypeIndex = i;
+                    VkMemoryAllocateFlagsInfo flags_info{};
+                    flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+                    flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+                    if (device_address) ai.pNext = &flags_info;
                     const VkResult res = vkAllocateMemory(s.device, &ai, nullptr, &memory);
                     return res == VK_SUCCESS || fail(vkError("vkAllocateMemory", res));
                 }
                 return fail("no suitable Vulkan memory type");
             }
 
-            Buffer* addBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage)
+            Buffer* addBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, bool device_address = false,
+                              bool data = false)
             {
                 Buffer& b = s.buffers.emplace_back();
                 b.size = bytes;
                 VkBufferCreateInfo bi{};
                 bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
                 bi.size = bytes;
-                bi.usage = usage;
+                bi.usage = usage | (device_address ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u);
                 bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
                 VkResult res = vkCreateBuffer(s.device, &bi, nullptr, &b.buffer);
                 if (res != VK_SUCCESS)
@@ -309,7 +331,9 @@ namespace ame::dev
                 }
                 VkMemoryRequirements reqs{};
                 vkGetBufferMemoryRequirements(s.device, b.buffer, &reqs);
-                if (!allocate(reqs, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, b.memory))
+                const VkMemoryPropertyFlags local = data && device_local ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0u;
+                if (!allocate(reqs, local | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                              b.memory, device_address))
                 {
                     return nullptr;
                 }
@@ -321,12 +345,19 @@ namespace ame::dev
                     return nullptr;
                 }
                 b.mapped = static_cast<uint8_t*>(mapped);
+                if (device_address)
+                {
+                    VkBufferDeviceAddressInfo ai{};
+                    ai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+                    ai.buffer = b.buffer;
+                    b.address = vkGetBufferDeviceAddress(s.device, &ai);
+                }
                 return &b;
             }
 
             Buffer* addFilledBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, Fill fill, uint64_t tag)
             {
-                Buffer* b = addBuffer(bytes, usage);
+                Buffer* b = addBuffer(bytes, usage, false, true);
                 if (b != nullptr)
                 {
                     b->initial.resize(bytes / sizeof(uint32_t));
@@ -347,9 +378,10 @@ namespace ame::dev
                 return b;
             }
 
-            Buffer* addTexelBuffer(SampledType stype, bool storage, uint64_t tag)
+            Buffer* addTexelBuffer(SampledType stype, bool storage, uint64_t tag, VkDeviceSize bytes,
+                                   VkFormat format = VK_FORMAT_UNDEFINED)
             {
-                Buffer* b = addFilledBuffer(kBufferBytes,
+                Buffer* b = addFilledBuffer(bytes,
                                             storage ? VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT
                                                     : VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
                                             fillFor(stype), tag);
@@ -360,7 +392,7 @@ namespace ame::dev
                 VkBufferViewCreateInfo vi{};
                 vi.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
                 vi.buffer = b->buffer;
-                vi.format = texelBufferFormat(stype);
+                vi.format = format != VK_FORMAT_UNDEFINED ? format : texelBufferFormat(stype);
                 vi.range = VK_WHOLE_SIZE;
                 const VkResult res = vkCreateBufferView(s.device, &vi, nullptr, &b->view);
                 if (res != VK_SUCCESS)
@@ -375,7 +407,7 @@ namespace ame::dev
             {
                 Image& img = s.images.emplace_back();
                 img.storage = spec.storage;
-                img.texel_bytes = spec.atomic ? 4u : 16u;
+                img.texel_bytes = spec.atomic64 ? 8u : spec.atomic ? 4u : 16u;
                 VkImageCreateInfo ii{};
                 ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
                 ii.imageType = VK_IMAGE_TYPE_2D;
@@ -422,7 +454,8 @@ namespace ame::dev
                     break;
                 }
                 const bool is_float = spec.stype == SampledType::f32;
-                ii.format = spec.atomic ? (spec.stype == SampledType::i32 ? VK_FORMAT_R32_SINT : VK_FORMAT_R32_UINT)
+                ii.format = spec.atomic64 ? VK_FORMAT_R64_UINT
+                            : spec.atomic ? (spec.stype == SampledType::i32 ? VK_FORMAT_R32_SINT : VK_FORMAT_R32_UINT)
                             : is_float ? VK_FORMAT_R32G32B32A32_SFLOAT
                             : spec.stype == SampledType::i32 ? VK_FORMAT_R32G32B32A32_SINT
                                                              : VK_FORMAT_R32G32B32A32_UINT;
@@ -618,7 +651,7 @@ namespace ame::dev
             {
                 if (img.readback != nullptr)
                 {
-                    s.outputs.push_back({std::move(label), f32, img.readback, img.staging});
+                    s.outputs.push_back({std::move(label), f32, img.readback, img.staging, img.texel_bytes, img.extent.width});
                 }
             }
         };
@@ -692,6 +725,53 @@ namespace ame::dev
             return words;
         }
 
+        void applyPatches(std::span<const DiffPatch> patches, uint32_t binding, std::vector<uint32_t>& words)
+        {
+            for (const DiffPatch& p : patches)
+            {
+                if (p.binding != binding) continue;
+                uint32_t k = 0;
+                for (size_t at = p.offset / 4u; at + p.words.size() <= words.size(); at += p.stride / 4u, ++k)
+                {
+                    std::copy(p.words.begin(), p.words.end(), words.begin() + static_cast<ptrdiff_t>(at));
+                    for (const DiffPatch::Index& x : p.index)
+                    {
+                        uint32_t v = k / x.div;
+                        if (x.mod != 0u) v %= x.mod;
+                        if (x.as_float) words[at + x.word] = std::bit_cast<uint32_t>(static_cast<float>(v) * x.scale);
+                        else words[at + x.word] |= v << x.shift;
+                    }
+                    if (p.stride < 4u) break;
+                }
+            }
+        }
+
+        // address_table_layout words for the guest regions behind `buffers` (same order as `regions`).
+        // address_table_layout words for `ranges` (any order).
+        std::vector<uint32_t> addressTable(const std::vector<DiffGuestRegion>& regions, const std::vector<const Buffer*>& buffers,
+                                           uint32_t padding)
+        {
+            std::vector<DiffEnvLayout::AsRange> ranges;
+            uint64_t lo = ~uint64_t{0}, hi = 0;
+            for (size_t i = 0; i < regions.size(); ++i)
+            {
+                ranges.push_back({regions[i].va, regions[i].words.size() * sizeof(uint32_t), buffers[i]->address});
+                lo = std::min(lo, regions[i].va);
+                hi = std::max(hi, regions[i].va + regions[i].words.size() * sizeof(uint32_t));
+            }
+            // No address the program computes falls in them; they name the first region's buffer only to hold a
+            // valid device address.
+            const uint64_t device = buffers.empty() ? 0u : buffers.front()->address;
+            for (uint32_t k = 0; k < padding && !regions.empty(); ++k)
+            {
+                const uint64_t step = 0x2000u * (k / 2u + 1u);
+                const uint64_t va = (k % 2u) == 0u ? lo - step : (hi + 0xFFFu) / 0x1000u * 0x1000u + step;
+                if ((k % 2u) == 0u && lo < step) continue;
+                ranges.push_back({va, 0x1000u, device});
+            }
+            return shader::address_table_layout::rangeTableWords(std::move(ranges));
+        }
+
         void imageBarrier(VkCommandBuffer cb, const Image& img, VkImageLayout from, VkImageLayout to,
                           VkPipelineStageFlags shader_stages)
         {
@@ -727,6 +807,112 @@ namespace ame::dev
             return regions;
         }
     } // namespace
+
+    bool parseDiffGroups(std::string_view s, std::array<uint32_t, 3>& groups)
+    {
+        groups = {1, 1, 1};
+        for (size_t i = 0; i < 3; ++i)
+        {
+            const size_t x = s.find('x');
+            if (!parseDiffNumber(s.substr(0, x), groups[i]) || groups[i] == 0u) return false;
+            if (x == std::string_view::npos) return true;
+            s = s.substr(x + 1);
+        }
+        return false;
+    }
+
+    bool parseDiffFormat(std::string_view name, DiffEnvLayout::TypedFormat& f)
+    {
+        struct Named
+        {
+            std::string_view name;
+            VkFormat format;
+            uint32_t gfx10; // BUF_FMT
+            uint32_t bytes;
+        };
+        static constexpr Named kFormats[] = {
+            {"r8u", VK_FORMAT_R8_UINT, 5, 1},                {"r8", VK_FORMAT_R8_UNORM, 1, 1},
+            {"r16u", VK_FORMAT_R16_UINT, 11, 2},             {"r16f", VK_FORMAT_R16_SFLOAT, 13, 2},
+            {"r16", VK_FORMAT_R16_UNORM, 7, 2},              {"r32f", VK_FORMAT_R32_SFLOAT, 22, 4},
+            {"r32u", VK_FORMAT_R32_UINT, 20, 4},             {"r32i", VK_FORMAT_R32_SINT, 21, 4},
+            {"rg32f", VK_FORMAT_R32G32_SFLOAT, 64, 8},       {"rg32u", VK_FORMAT_R32G32_UINT, 62, 8},
+            {"rgb32f", VK_FORMAT_R32G32B32_SFLOAT, 74, 12},  {"rgb32u", VK_FORMAT_R32G32B32_UINT, 72, 12},
+            {"rgba32f", VK_FORMAT_R32G32B32A32_SFLOAT, 77, 16}, {"rgba32u", VK_FORMAT_R32G32B32A32_UINT, 75, 16},
+            {"rg16f", VK_FORMAT_R16G16_SFLOAT, 29, 4},       {"rg16u", VK_FORMAT_R16G16_UINT, 27, 4},
+            {"rgba16u", VK_FORMAT_R16G16B16A16_UINT, 69, 8}, {"rgba16f", VK_FORMAT_R16G16B16A16_SFLOAT, 71, 8},
+        };
+        for (const Named& n : kFormats)
+        {
+            if (n.name != name) continue;
+            f.format = n.format;
+            f.gfx10 = n.gfx10;
+            f.bytes = n.bytes;
+            return true;
+        }
+        return false;
+    }
+
+    bool parseDiffPatch(std::string_view s, DiffPatch& p)
+    {
+        const size_t colon = s.find(':'), eq = s.find('=');
+        if (colon == std::string_view::npos || eq == std::string_view::npos || eq < colon) return false;
+        std::string_view where = s.substr(colon + 1, eq - colon - 1);
+        const size_t at = where.find('@');
+        if (at != std::string_view::npos && !parseDiffNumber(where.substr(at + 1), p.stride)) return false;
+        if (!parseDiffNumber(s.substr(0, colon), p.binding) || !parseDiffNumber(where.substr(0, at), p.offset)) return false;
+        return parseDiffList(s.substr(eq + 1), p.words, [&p](std::string_view w, uint32_t& out) {
+            if (w.find('#') != std::string_view::npos)
+            {
+                // Terms joined by '|' (OR): integers, or #[/DIV][%MOD][<<SHIFT] / #[/DIV][%MOD][*SCALE].
+                out = 0;
+                while (!w.empty())
+                {
+                    const size_t bar = w.find('|');
+                    std::string_view term = w.substr(0, bar);
+                    w = bar == std::string_view::npos ? std::string_view{} : w.substr(bar + 1);
+                    if (!term.starts_with('#'))
+                    {
+                        uint32_t c = 0;
+                        if (!parseDiffNumber(term, c)) return false;
+                        out |= c;
+                        continue;
+                    }
+                    DiffPatch::Index& x = p.index.emplace_back();
+                    x.word = static_cast<uint32_t>(p.words.size());
+                    term.remove_prefix(1);
+                    while (!term.empty())
+                    {
+                        const bool shift = term.starts_with("<<");
+                        const char op = term[0];
+                        const size_t from = shift ? 2u : 1u;
+                        const size_t next = term.find_first_of("/%*<", from);
+                        const std::string_view n = term.substr(from, next == std::string_view::npos ? next : next - from);
+                        term = next == std::string_view::npos ? std::string_view{} : term.substr(next);
+                        if (shift)
+                        {
+                            if (!parseDiffNumber(n, x.shift) || x.shift >= 32u) return false;
+                            continue;
+                        }
+                        if (op == '/' && (!parseDiffNumber(n, x.div) || x.div == 0u)) return false;
+                        if (op == '%' && !parseDiffNumber(n, x.mod)) return false;
+                        if (op == '*')
+                        {
+                            const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), x.scale);
+                            if (ec != std::errc{} || end != n.data() + n.size()) return false;
+                            x.as_float = true;
+                        }
+                        if (op != '/' && op != '%' && op != '*') return false;
+                    }
+                }
+                return true;
+            }
+            if (w.find('.') == std::string_view::npos) return parseDiffNumber(w, out);
+            float f = 0.0f;
+            const auto [end, ec] = std::from_chars(w.data(), w.data() + w.size(), f);
+            out = std::bit_cast<uint32_t>(f);
+            return ec == std::errc{} && end == w.data() + w.size();
+        }) && p.offset % 4u == 0u && p.stride % 4u == 0u;
+    }
 
     DiffRunner::Env::~Env() = default;
 
@@ -823,6 +1009,12 @@ namespace ame::dev
             return nullptr;
         }
         r->queue_family_ = static_cast<uint32_t>(family - families.begin());
+        r->timestamp_bits_ = family->timestampValidBits;
+        {
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(phys, &props);
+            r->timestamp_period_ns_ = props.limits.timestampPeriod;
+        }
 
         uint32_t ext_count = 0;
         vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_count, nullptr);
@@ -855,12 +1047,18 @@ namespace ame::dev
         atomic_float.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
         VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT atomic_float2{};
         atomic_float2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT;
+        VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_atomic_int64{};
+        image_atomic_int64.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
         VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR max_reconvergence{};
         max_reconvergence.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
         VkPhysicalDeviceTransformFeedbackFeaturesEXT transform_feedback{};
         transform_feedback.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT;
         VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentric{};
         barycentric.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{};
+        accel.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        VkPhysicalDeviceRayQueryFeaturesKHR ray_query{};
+        ray_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
         f2.pNext = &f11;
         f11.pNext = &f12;
         f12.pNext = &f13;
@@ -876,6 +1074,7 @@ namespace ame::dev
             chain(atomic_float);
             if (enable(VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME)) chain(atomic_float2);
         }
+        if (enable(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME)) chain(image_atomic_int64);
         if (enable(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME) &&
             enable(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME))
         {
@@ -886,8 +1085,25 @@ namespace ame::dev
         const bool xfb = enable(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
         if (xfb) chain(transform_feedback);
         enable(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
+        // What lifted ray tracing programs run on.
+        const auto offered = [&](const char* name) {
+            return std::any_of(exts.begin(), exts.end(),
+                               [&](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
+        };
+        const bool rt = offered(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && offered(VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+                        offered(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        if (rt)
+        {
+            enable(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+            enable(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+            enable(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+            chain(accel);
+            chain(ray_query);
+        }
         r->features_.gather_bias_lod_amd = enable(VK_AMD_TEXTURE_GATHER_BIAS_LOD_EXTENSION_NAME);
         vkGetPhysicalDeviceFeatures2(phys, &f2);
+        accel.accelerationStructureCaptureReplay = VK_FALSE;
+        accel.accelerationStructureHostCommands = VK_FALSE;
 
         VkPhysicalDeviceVulkan12Properties p12{};
         p12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
@@ -902,11 +1118,16 @@ namespace ame::dev
         r->features_.integer_dot_product = f13.shaderIntegerDotProduct == VK_TRUE;
         r->features_.atomic_float32_min_max = atomic_float2.shaderBufferFloat32AtomicMinMax == VK_TRUE;
         r->features_.atomic_float64_min_max = atomic_float2.shaderBufferFloat64AtomicMinMax == VK_TRUE;
+        r->features_.image_int64_atomics =
+            image_atomic_int64.shaderImageInt64Atomics == VK_TRUE && f12.shaderBufferInt64Atomics == VK_TRUE;
         r->features_.subgroup64 = f13.subgroupSizeControl == VK_TRUE && p13.maxSubgroupSize >= 64u &&
                                   (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u;
         // As the runtime decides it: other drivers get typed buffers as storage buffers.
         r->features_.texel_buffers = p12.driverID == VK_DRIVER_ID_MESA_RADV;
+        r->features_.keep_address_selects = p12.driverID == VK_DRIVER_ID_MESA_RADV;
         r->features_.maximal_reconvergence = max_reconvergence.shaderMaximalReconvergence == VK_TRUE;
+        r->features_.narrow_stores = f11.storageBuffer16BitAccess == VK_TRUE &&
+                                     f12.storageBuffer8BitAccess == VK_TRUE && ame::config().vk.narrow_stores;
         r->null_descriptor_ = robust2.nullDescriptor == VK_TRUE;
         r->full_subgroups_ = f13.computeFullSubgroups == VK_TRUE;
         if (f13.subgroupSizeControl == VK_TRUE)
@@ -940,6 +1161,30 @@ namespace ame::dev
             return nullptr;
         }
         vkGetDeviceQueue(r->device_, r->queue_family_, 0, &r->queue_);
+        if (rt && accel.accelerationStructure == VK_TRUE && ray_query.rayQuery == VK_TRUE &&
+            f12.bufferDeviceAddress == VK_TRUE)
+        {
+            const auto load = [&](auto& fn, const char* name) {
+                fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(vkGetDeviceProcAddr(r->device_, name));
+            };
+            load(r->as_.create, "vkCreateAccelerationStructureKHR");
+            load(r->as_.destroy, "vkDestroyAccelerationStructureKHR");
+            load(r->as_.build_sizes, "vkGetAccelerationStructureBuildSizesKHR");
+            load(r->as_.cmd_build, "vkCmdBuildAccelerationStructuresKHR");
+            load(r->as_.address, "vkGetAccelerationStructureDeviceAddressKHR");
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props{};
+            as_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+            VkPhysicalDeviceProperties2 props{};
+            props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            props.pNext = &as_props;
+            vkGetPhysicalDeviceProperties2(phys, &props);
+            r->as_.scratch_alignment = std::max<VkDeviceSize>(as_props.minAccelerationStructureScratchOffsetAlignment, 1u);
+            if (r->as_.destroy == nullptr || r->as_.build_sizes == nullptr || r->as_.cmd_build == nullptr ||
+                r->as_.address == nullptr)
+            {
+                r->as_.create = nullptr;
+            }
+        }
         if (xfb && transform_feedback.transformFeedback == VK_TRUE)
         {
             const auto load = [&](auto& fn, const char* name) {
@@ -966,7 +1211,8 @@ namespace ame::dev
         s.shader_stages = ((layout.stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u) |
                           ((layout.stages & VK_SHADER_STAGE_VERTEX_BIT) != 0u ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0u) |
                           ((layout.stages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0u ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0u);
-        EnvBuilder build{s, physical_device_, seed, linear_float_filter_, layout.mip_levels, {}};
+        EnvBuilder build{s, physical_device_, seed, linear_float_filter_, layout.mip_levels, layout.device_local, {}};
+        const VkDeviceSize buffer_bytes = layout.buffer_bytes != 0u ? layout.buffer_bytes : kBufferBytes;
         const auto failed = [&]() {
             setError(error, build.error);
             return nullptr;
@@ -985,6 +1231,18 @@ namespace ame::dev
         }
         if (!build.addDrawTargets()) return failed();
 
+        std::vector<const Buffer*> guest_buffers;
+        for (const DiffGuestRegion& g : layout.guest)
+        {
+            Buffer* b = build.addBuffer(std::max<VkDeviceSize>(g.words.size() * sizeof(uint32_t), 16u),
+                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, true);
+            if (b == nullptr) return failed();
+            b->initial = g.words;
+            b->initial.resize(b->size / sizeof(uint32_t), 0u);
+            if (!g.label.empty()) build.addOutput("guest." + g.label, false, b);
+            guest_buffers.push_back(b);
+        }
+
         Writes writes;
         std::vector<VkDescriptorSetLayoutBinding> local;
         std::vector<uint32_t> typed_table(size_t{std::max(plan.typedTableEntries(), 1u)} *
@@ -997,6 +1255,11 @@ namespace ame::dev
         std::vector<SampledType> pool_uniform_texel;
         std::vector<SampledType> pool_storage_texel;
         bool pool_buffers = false;
+        // Texel buffer arrays lowered to storage buffers (no texel buffers on the device): their slots hold what the
+        // texel pool would, so the reference does not depend on the device.
+        std::vector<SampledType> pool_lowered_texel;
+        bool pool_lowered_storage = false;
+        bool pool_raw_buffers = false;
         bool pool_samplers = false;
 
         for (const ResourceBinding& b : plan.bindings)
@@ -1012,11 +1275,22 @@ namespace ame::dev
                 switch (b.kind)
                 {
                 case ResourceKind::sampled_image: addUnique(pool_sampled, {b.dim, b.stype, false, false}); break;
-                case ResourceKind::storage_image: addUnique(pool_storage, {b.dim, b.stype, true, b.atomic_image}); break;
+                case ResourceKind::storage_image: addUnique(pool_storage, {b.dim, b.stype, true, b.atomic_image, b.atomic64}); break;
                 case ResourceKind::uniform_texel_buffer: addUnique(pool_uniform_texel, b.stype); break;
                 case ResourceKind::storage_texel_buffer: addUnique(pool_storage_texel, b.stype); break;
                 case ResourceKind::sampler: pool_samplers = true; break;
-                default: pool_buffers = true; break;
+                default:
+                    pool_buffers = true;
+                    if (b.uses_heap_typed_table && !b.runtime_stride)
+                    {
+                        if (pool_lowered_texel.empty()) pool_lowered_storage = b.kind == ResourceKind::ssbo_rw;
+                        addUnique(pool_lowered_texel, b.stype);
+                    }
+                    else
+                    {
+                        pool_raw_buffers = true;
+                    }
+                    break;
                 }
                 continue;
             }
@@ -1028,8 +1302,16 @@ namespace ame::dev
             }
             if (b.is_address_table)
             {
-                // No entries: every raw guest address reads 0 and drops its stores.
-                const Buffer* table = build.addWordBuffer({0u, 0u});
+                // Without guest regions, every raw guest address reads 0 and drops its stores.
+                const Buffer* table = build.addWordBuffer(addressTable(layout.guest, guest_buffers, layout.address_table_padding));
+                if (table == nullptr) return failed();
+                writes.buffer(kLocalSet, b.binding, 0, table);
+                continue;
+            }
+            if (b.is_as_table)
+            {
+                // Without ranges every traced VA misses (the lookup returns 0 and the query never hits).
+                const Buffer* table = build.addWordBuffer(shader::address_table_layout::rangeTableWords(layout.as_table));
                 if (table == nullptr) return failed();
                 writes.buffer(kLocalSet, b.binding, 0, table);
                 continue;
@@ -1053,8 +1335,9 @@ namespace ame::dev
             case ResourceKind::storage_image:
             {
                 const bool storage = b.kind == ResourceKind::storage_image;
-                const Image* img = build.addImage({b.dim, b.stype, storage, storage && b.atomic_image}, tag);
+                const Image* img = build.addImage({b.dim, b.stype, storage, storage && b.atomic_image, storage && b.atomic64}, tag);
                 if (img == nullptr) return failed();
+                if (img->staging != nullptr) applyPatches(layout.patches, b.binding, img->staging->initial);
                 writes.image(kLocalSet, b.binding, 0, storage, img);
                 build.addOutput(label, b.stype == SampledType::f32, *img);
                 break;
@@ -1063,21 +1346,29 @@ namespace ame::dev
             case ResourceKind::storage_texel_buffer:
             {
                 const bool storage = b.kind == ResourceKind::storage_texel_buffer;
-                const Buffer* buf = build.addTexelBuffer(b.stype, storage, tag);
+                const DiffEnvLayout::TypedFormat* f = typedFormat(layout, b.binding);
+                Buffer* buf = build.addTexelBuffer(b.stype, storage, tag, buffer_bytes,
+                                                   f != nullptr ? f->format : VK_FORMAT_UNDEFINED);
                 if (buf == nullptr) return failed();
+                applyPatches(layout.patches, b.binding, buf->initial);
                 writes.texelBuffer(kLocalSet, b.binding, 0, storage, buf);
                 if (storage) build.addOutput(label, b.stype == SampledType::f32, buf);
                 break;
             }
             default:
             {
-                const Buffer* buf = build.addFilledBuffer(kBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Fill::mixed, tag);
+                // A texel buffer lowered to a storage buffer (no texel buffers on the device) holds what the texel
+                // buffer would, so the reference does not depend on the device.
+                const bool lowered_texel = b.typed_table_slot != UINT32_MAX && !b.runtime_stride;
+                Buffer* buf = build.addFilledBuffer(buffer_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                                    lowered_texel ? fillFor(b.stype) : Fill::mixed, tag);
                 if (buf == nullptr) return failed();
+                applyPatches(layout.patches, b.binding, buf->initial);
                 writes.buffer(kLocalSet, b.binding, 0, buf);
                 if (b.kind != ResourceKind::ssbo_ro) build.addOutput(label, false, buf);
                 if (b.typed_table_slot != UINT32_MAX)
                 {
-                    const auto entry = typedTableEntry(b.stype, buf->size);
+                    const auto entry = typedTableEntry(b.stype, buf->size, typedFormat(layout, b.binding));
                     std::copy(entry.begin(), entry.end(),
                               typed_table.begin() +
                                   size_t{b.typed_table_slot} * shader::typed_buffer_table_layout::kEntryWords);
@@ -1085,6 +1376,10 @@ namespace ame::dev
                 break;
             }
             }
+        }
+        for (const auto& [dword, value] : layout.user_data)
+        {
+            if (dword < layout.user_data_dwords) user_data[dword] = value;
         }
         if (typed_table_binding != nullptr)
         {
@@ -1134,7 +1429,10 @@ namespace ame::dev
                 if (slot >= first_slot)
                 {
                     const SampledType stype = types[slot % types.size()];
-                    if ((buf = build.addTexelBuffer(stype, storage, pool_tag(binding, slot))) == nullptr) return failed();
+                    if ((buf = build.addTexelBuffer(stype, storage, pool_tag(binding, slot), kBufferBytes)) == nullptr)
+                    {
+                        return failed();
+                    }
                     if (storage)
                     {
                         build.addOutput("heap.texel_buffer[" + std::to_string(slot) + "]", stype == SampledType::f32, buf);
@@ -1152,11 +1450,17 @@ namespace ame::dev
                 const Buffer* buf = nullptr;
                 if (slot >= first_slot)
                 {
-                    buf = build.addFilledBuffer(kBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Fill::mixed,
-                                                pool_tag(kBindingStorageBuffer, slot));
+                    const bool as_texel = !pool_raw_buffers && !pool_lowered_texel.empty();
+                    const SampledType stype =
+                        as_texel ? pool_lowered_texel[slot % pool_lowered_texel.size()] : SampledType::u32;
+                    const uint32_t texel_binding =
+                        pool_lowered_storage ? kBindingStorageTexelBuffer : kBindingUniformTexelBuffer;
+                    buf = build.addFilledBuffer(kBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                                as_texel ? fillFor(stype) : Fill::mixed,
+                                                pool_tag(as_texel ? texel_binding : kBindingStorageBuffer, slot));
                     if (buf == nullptr) return failed();
                     build.addOutput("heap.buffer[" + std::to_string(slot) + "]", false, buf);
-                    const auto entry = typedTableEntry(SampledType::u32, buf->size);
+                    const auto entry = typedTableEntry(stype, buf->size, nullptr);
                     std::copy(entry.begin(), entry.end(),
                               heap_typed_table.begin() + size_t{slot} * shader::typed_buffer_table_layout::kEntryWords);
                 }
@@ -1302,6 +1606,7 @@ namespace ame::dev
                 ci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
             }
         }
+        ci.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT; // DiffRunner::run with `serial`
         ci.layout = env.s_->pipeline_layout;
         res = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &ci, nullptr, &p->pipeline_);
         if (res != VK_SUCCESS)
@@ -1522,7 +1827,7 @@ namespace ame::dev
     } // namespace
 
     DiffRunStatus DiffRunner::run(Env& env, const Pipeline& pipeline, const std::array<uint32_t, 3>& groups,
-                                  uint64_t timeout_ns, std::vector<DiffOutput>& outputs, std::string* error)
+                                  uint64_t timeout_ns, std::vector<DiffOutput>& outputs, std::string* error, bool serial)
     {
         EnvState& s = *env.s_;
         std::lock_guard lock(dispatch_mutex_);
@@ -1542,8 +1847,112 @@ namespace ame::dev
                                 static_cast<uint32_t>(s.sets.size()), s.sets.data(), 0, nullptr);
         vkCmdPushConstants(cb, s.pipeline_layout, s.layout.stages, 0,
                            static_cast<uint32_t>(s.push.size() * sizeof(uint32_t)), s.push.data());
-        vkCmdDispatch(cb, groups[0], groups[1], groups[2]);
+        if (!serial)
+        {
+            vkCmdDispatch(cb, groups[0], groups[1], groups[2]);
+            return submit(env, timeout_ns, outputs, error);
+        }
+        VkMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        for (uint32_t z = 0; z < groups[2]; ++z)
+        {
+            for (uint32_t y = 0; y < groups[1]; ++y)
+            {
+                for (uint32_t x = 0; x < groups[0]; ++x)
+                {
+                    if (x + y + z != 0u)
+                    {
+                        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                             0, 1, &b, 0, nullptr, 0, nullptr);
+                    }
+                    vkCmdDispatchBase(cb, x, y, z, 1, 1, 1);
+                }
+            }
+        }
         return submit(env, timeout_ns, outputs, error);
+    }
+
+    DiffRunStatus DiffRunner::time(Env& env, const Pipeline& pipeline, const std::array<uint32_t, 3>& groups,
+                                   uint32_t repeats, uint64_t timeout_ns, std::vector<double>& ms, std::string* error)
+    {
+        EnvState& s = *env.s_;
+        ms.clear();
+        if (timestamp_bits_ == 0u || repeats == 0u)
+        {
+            setError(error, "the queue has no timestamps");
+            return DiffRunStatus::failed;
+        }
+        VkQueryPoolCreateInfo qi{};
+        qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = 2u * repeats;
+        VkQueryPool pool = VK_NULL_HANDLE;
+        if (const VkResult res = vkCreateQueryPool(device_, &qi, nullptr, &pool); res != VK_SUCCESS)
+        {
+            setError(error, vkError("vkCreateQueryPool", res));
+            return DiffRunStatus::failed;
+        }
+        std::lock_guard lock(dispatch_mutex_);
+        const auto finish = [&](DiffRunStatus status) {
+            if (!dead_.load()) vkDestroyQueryPool(device_, pool, nullptr);
+            return status;
+        };
+        if (dead_.load())
+        {
+            setError(error, "an earlier dispatch left the device unusable");
+            return finish(DiffRunStatus::refused);
+        }
+        if (const VkResult res = beginCommands(s); res != VK_SUCCESS)
+        {
+            setError(error, vkError("vkBeginCommandBuffer", res));
+            return finish(DiffRunStatus::failed);
+        }
+        const VkCommandBuffer cb = s.command_buffer;
+        vkCmdResetQueryPool(cb, pool, 0, qi.queryCount);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline_);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline_layout, 0,
+                                static_cast<uint32_t>(s.sets.size()), s.sets.data(), 0, nullptr);
+        vkCmdPushConstants(cb, s.pipeline_layout, s.layout.stages, 0,
+                           static_cast<uint32_t>(s.push.size() * sizeof(uint32_t)), s.push.data());
+        VkMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        for (uint32_t i = 0; i < repeats; ++i)
+        {
+            // Each dispatch reads what the one before it wrote, so it waits for it.
+            if (i != 0u)
+            {
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                                     &b, 0, nullptr, 0, nullptr);
+            }
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, 2u * i);
+            vkCmdDispatch(cb, groups[0], groups[1], groups[2]);
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 2u * i + 1u);
+        }
+        std::vector<DiffOutput> outputs;
+        if (const DiffRunStatus st = submit(env, timeout_ns, outputs, error); st != DiffRunStatus::ok)
+        {
+            return finish(st);
+        }
+        std::vector<uint64_t> stamps(qi.queryCount);
+        if (const VkResult res = vkGetQueryPoolResults(device_, pool, 0, qi.queryCount, stamps.size() * sizeof(uint64_t),
+                                                       stamps.data(), sizeof(uint64_t),
+                                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            res != VK_SUCCESS)
+        {
+            setError(error, vkError("vkGetQueryPoolResults", res));
+            return finish(DiffRunStatus::failed);
+        }
+        const uint64_t mask = timestamp_bits_ >= 64u ? ~uint64_t{0} : (uint64_t{1} << timestamp_bits_) - 1u;
+        for (uint32_t i = 0; i < repeats; ++i)
+        {
+            const uint64_t ticks = (stamps[2u * i + 1u] - stamps[2u * i]) & mask;
+            ms.push_back(static_cast<double>(ticks) * timestamp_period_ns_ / 1e6);
+        }
+        return finish(DiffRunStatus::ok);
     }
 
     DiffRunStatus DiffRunner::draw(Env& env, const Pipeline& pipeline, uint32_t vertices, uint32_t instances,
@@ -1707,6 +2116,7 @@ namespace ame::dev
             out.label = o.label;
             out.f32 = o.f32;
             out.texel_bytes = o.texel_bytes;
+            out.width = o.width;
             out.bytes.assign(o.buffer->mapped, o.buffer->mapped + o.buffer->size);
             for (size_t w = 0; w < o.initial->initial.size(); ++w)
             {

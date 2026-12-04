@@ -1,6 +1,7 @@
 // Descriptor arenas, bindless heap sync, root/table/typed/address-table descriptors, and pending image uploads.
 
 #include "xbox/d3d12/command_execute_internal.hpp"
+#include "xbox/d3d12/native_rt.hpp"
 #include "xbox/d3d12/texture_layout.hpp"
 #include "xbox/hle_modules.hpp"
 
@@ -88,7 +89,8 @@ namespace ame::xbox::d3d12
         vk.vkCmdBindDescriptorBuffersEXT(cb, n, bis.data());
     }
 
-    bool Translation::prepareBindless(const ExecState& st, bool need_res, bool need_smp, bool has_storage_writes)
+    bool Translation::prepareBindless(const ExecState& st, bool need_res, bool need_smp, bool has_storage_writes,
+                                      const VkGuestImage* ds_written)
     {
         if (!dev.bindless)
         {
@@ -96,10 +98,12 @@ namespace ame::xbox::d3d12
         }
         VkDeviceAddress next_res_pool = bound_res_pool;
         VkDeviceAddress next_smp_pool = bound_smp_pool;
+        std::optional<ImageLockPhase> phase{std::in_place, dev.images->mutex(),
+                                            GpuProfileCpu::image_phase_bindless_sync};
         if (need_res)
         {
             const auto sr = dev.bindless->syncResourceHeap(st.resource_heap, bindless_sync_token, has_storage_writes,
-                                                           pending, written, completions);
+                                                           pending, written, completions, ds_written, queuePoint());
             if (sr.pool_address == 0)
             {
                 return false;
@@ -119,6 +123,7 @@ namespace ame::xbox::d3d12
             cur_smp_indir_size = sr.indir_size;
             next_smp_pool = sr.pool_address;
         }
+        phase.reset();
         // Flush bindless image uploads before allocating per-draw descriptors or spill chunks so large waves
         // can safely cut() across multiple Vulkan submissions without invalidating descriptor offsets.
         if (!pending.empty())
@@ -204,7 +209,9 @@ namespace ame::xbox::d3d12
     // Shader-readable per-draw data (storage buffer arenas, released with the descriptor arenas).
     uint8_t* Translation::allocateData(VkDeviceSize size, VkDeviceAddress& address)
     {
-        const VkDeviceSize align = vk.minStorageBufferAlignment();
+        // At least 8: the data holds 64-bit values (addresses, generated command streams, 64-bit query results
+        // vkCmdCopyQueryPoolResults must write at a multiple of 8), and RADV's storage buffer alignment is 4.
+        const VkDeviceSize align = std::max<VkDeviceSize>(vk.minStorageBufferAlignment(), 8u);
         VkDeviceSize offset = data_arena ? (data_arena->used + align - 1) / align * align : 0;
         if (!data_arena || offset + size > data_arena->size)
         {
@@ -263,9 +270,50 @@ namespace ame::xbox::d3d12
         {
             return VK_NULL_HANDLE;
         }
+        // writeSet() let go of it: the image lookups and the image's state take it.
+        const std::lock_guard il(dev.images->mutex());
         VkGuestImage* img = dev.images->acquire(want, storage ? ImageRole::storage : ImageRole::sampled);
         if (!img)
         {
+            return VK_NULL_HANDLE;
+        }
+        const bool stencil = (img->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 && isStencilTextureView(t);
+        if (!storage && b.depth_compare && (img->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0)
+        {
+            // Comparison sampling reads the depth/stencil image itself (no colour format, so no plane, supports
+            // it): stores to its planes are copied back to it first.
+            if (img->planes_newer != 0)
+            {
+                if (queueHasGraphics())
+                {
+                    endRendering();
+                    dev.images->resolvePlanes(cb, *img, completions);
+                }
+                else
+                {
+                    static std::atomic<bool> logged{false};
+                    logOnce(logged, "depth/stencil image 0x%llX compared on a queue without graphics before its "
+                                    "planes are copied back: reads the older data",
+                            static_cast<unsigned long long>(img->desc.va));
+                }
+            }
+        }
+        else
+        {
+            img = &dev.images->planeFor(*img, stencil, storage);
+        }
+        if (b.atomic64 && (vkFormatBytes(img->desc.format) != 8u ||
+                           VkImageCache::resolvedViewFormat(*img, VK_FORMAT_R64_UINT) != VK_FORMAT_R64_UINT))
+        {
+            // A 64-bit atomic needs the texel viewed as one R64_UINT, which an image of another 64-bit format can
+            // give (the same compatibility class) when it is mutable.
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true))
+            {
+                AME_LOG_WARN("d3d12_xs", "image 0x%llX (format %d) has no R64_UINT view for 64-bit image atomics: "
+                                         "bound null",
+                             static_cast<unsigned long long>(img->desc.va), static_cast<int>(img->desc.format));
+            }
             return VK_NULL_HANDLE;
         }
         pending.emplace_back(img, !storage || !img->gpu_written);
@@ -278,36 +326,57 @@ namespace ame::xbox::d3d12
             written.push_back(img);
         }
         VkFormat format = textureViewFormat(t);
-        if (b.atomic_image)
+        FormatClass view_class = classOf(b.stype);
+        if (!b.is_array && b.binding < 64u && ((class_bindings >> b.binding) & 1u) != 0u)
+        {
+            // An 8/16-bit integer texel only keeps its bits through an integer view, a normalized or 16-bit float one
+            // its value only through a float view. The translation declared the class the program uses the texels
+            // as; when the format needs the other one, the dispatch or draw binds the shader variant that declares
+            // this binding with it.
+            const FormatClass declared = view_class;
+            view_class = requiredViewClass(format).value_or(declared);
+            const uint64_t bit = uint64_t{1} << b.binding;
+            const bool other = view_class != declared;
+            image_classes.u32 = other && view_class == FormatClass::uint ? image_classes.u32 | bit : image_classes.u32 & ~bit;
+            image_classes.i32 = other && view_class == FormatClass::sint ? image_classes.i32 | bit : image_classes.i32 & ~bit;
+            image_classes.f32 = other && view_class == FormatClass::fp ? image_classes.f32 | bit : image_classes.f32 & ~bit;
+        }
+        if (b.atomic64)
+        {
+            format = VK_FORMAT_R64_UINT;
+        }
+        else if (b.atomic_image)
         {
             format = b.stype == shader::SampledType::i32 ? VK_FORMAT_R32_SINT : VK_FORMAT_R32_UINT;
         }
         else
         {
-            format = numericViewFormat(format, classOf(b.stype));
+            format = numericViewFormat(format, view_class);
         }
         // Mutable views must keep the image's texel size.
         const uint32_t image_bytes = vkFormatBytes(img->desc.format);
         if (format == VK_FORMAT_UNDEFINED || (image_bytes && vkFormatBytes(format) != image_bytes))
         {
-            format = numericViewFormat(img->desc.format, classOf(b.stype));
+            format = numericViewFormat(img->desc.format, view_class);
         }
         const VkComponentMapping identity{};
-        const VkComponentMapping comps = storage ? identity : textureViewComponents(t);
+        const VkComponentMapping comps = storage ? identity : stencil ? stencilViewComponents(t) : textureViewComponents(t);
+        const bool stencil_aspect = !storage && stencil && !img->plane_of;
         const bool layered = t.type != kImgType3D;
         const uint32_t mip = t.base_level;
         const uint32_t mips = storage ? 1u : t.last_level - std::min(t.last_level, t.base_level) + 1u;
         const uint32_t layer = layered ? t.base_array : 0u;
         const uint32_t layers = layered ? t.depth - std::min(t.depth, t.base_array) + 1u : 1u;
-        return dev.images->view(*img, viewTypeFor(b.dim), format, VK_IMAGE_ASPECT_COLOR_BIT, comps, mip, mips, layer,
-                                layers);
+        return dev.images->view(*img, viewTypeFor(b.dim), format,
+                                stencil_aspect ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT, comps, mip,
+                                mips, layer, layers);
     }
 
     // Writes one Vulkan descriptor decoded from an RDNA2 descriptor; null when it cannot be resolved. With
-    // `typed_entry` (a typed buffer lowered to a storage buffer, or a runtime-stride one), the entry gets the
-    // V# words (shader::typed_buffer_table_layout); it stays zero when the descriptor does not resolve. For a
-    // lowered typed buffer a misaligned V# base is bound from the aligned address below it, and the entry
-    // gets that byte offset.
+    // `typed_entry` (a typed buffer lowered to a storage buffer, a runtime-stride one or one with an offset entry),
+    // the entry gets the V# words (shader::typed_buffer_table_layout); it stays zero when the descriptor does not
+    // resolve. For a lowered typed buffer or an offset entry a misaligned V# base is bound from the aligned address
+    // below it, and the entry gets that byte offset.
     void Translation::writeDescriptor(uint8_t* dst, const shader::ResourceBinding& b, const uint32_t* hw,
                                       uint32_t* typed_entry)
     {
@@ -329,17 +398,29 @@ namespace ame::xbox::d3d12
         // TYPE [31:28] is 8 or more), which the shader never reads as buffers. A V#'s TYPE [31:30] is 0
         // (Mesa gfx10-rsrc.json); importing a T# or non-descriptor data read as a V# only costs time.
         BufferDescriptor bd{};
-        if (hw && buffer_kind && isPlausibleBufferDescriptor(hw, bd))
+        const std::optional<BufferDrop> drop =
+            hw && buffer_kind ? checkBufferDescriptor(hw, bd) : std::optional<BufferDrop>{};
+        if (drop && (hw[0] | hw[1] | hw[2] | hw[3]) != 0u)
         {
-            if (bd.va && bd.bytes && dev.isGpuAddressMapped(bd.va, bd.bytes))
+            noteBufferDrop(*drop, bd.va);
+        }
+        if (hw && buffer_kind && !drop)
+        {
+            if (const uint64_t mapped = dev.mappedPrefix(bd.va, bd.bytes); mapped != bd.bytes)
+            {
+                noteBufferDrop(mapped ? BufferDrop::clamped : BufferDrop::unmapped, bd.va);
+                bd.bytes = mapped;
+            }
+            if (bd.bytes != 0u)
             {
                 if (trace_dispatch)
                 {
-                    traced_buffers.emplace_back(bd.va, bd.bytes);
+                    traced_buffers.push_back(bd);
                 }
                 auto r = vk.resolve(bd.va, bd.bytes);
                 if (!r)
                 {
+                    noteBufferDrop(BufferDrop::unresolved, bd.va);
                     static std::mutex m;
                     static std::set<uint64_t> seen;
                     std::lock_guard lock(m);
@@ -362,13 +443,19 @@ namespace ame::xbox::d3d12
                     addr.range = bd.bytes;
                     if (typed_entry && type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
                     {
-                        // Imports start on a page, so the aligned address is still inside this one.
-                        const VkDeviceSize delta =
-                            b.runtime_stride ? 0 : addr.address % vk.minStorageBufferAlignment();
+                        // Imports start on a page, so the aligned address is still inside this one. A runtime-stride
+                        // binding without an offset entry does not add the offset.
+                        const VkDeviceSize delta = b.runtime_stride && !b.offset_entry
+                                                       ? 0
+                                                       : addr.address % vk.minStorageBufferAlignment();
+                        if (delta != 0u && b.offset_entry)
+                        {
+                            noteBufferDrop(BufferDrop::offset_bound, bd.va);
+                        }
                         addr.address -= delta;
                         addr.range += delta;
                         typed_entry[0] = hw[1];
-                        typed_entry[1] = hw[2];
+                        typed_entry[1] = boundNumRecords(hw, bd.bytes);
                         typed_entry[2] = hw[3];
                         typed_entry[3] = static_cast<uint32_t>(delta);
                     }
@@ -379,9 +466,9 @@ namespace ame::xbox::d3d12
                                 vk.texelBufferFormat(addr.format, type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER));
                     if (!resolved)
                     {
-                        static std::atomic<bool> logged{false};
-                        logOnce(logged, "buffer descriptor 0x%llX unusable (misaligned or no texel buffer)",
-                                static_cast<unsigned long long>(bd.va));
+                        noteBufferDrop((addr.address % vk.minStorageBufferAlignment()) != 0 ? BufferDrop::misaligned
+                                                                                            : BufferDrop::no_texel,
+                                       bd.va);
                         if (typed_entry)
                         {
                             std::fill_n(typed_entry, shader::typed_buffer_table_layout::kEntryWords, 0u);
@@ -407,7 +494,10 @@ namespace ame::xbox::d3d12
                 }
                 const VkSamplerCreateInfo info = samplerInfoFromDescriptor(
                     key.data(), reduction, has_custom ? &custom_border : nullptr, has_custom ? &border : nullptr);
-                sampler = dev.images->sampler(key, info);
+                {
+                    const std::lock_guard il(dev.images->mutex());
+                    sampler = dev.images->sampler(key, info);
+                }
                 resolved = sampler != VK_NULL_HANDLE;
             }
         }
@@ -574,9 +664,11 @@ namespace ame::xbox::d3d12
     }
 
     // A storage buffer at a root VA. Root descriptors carry no size in D3D12: CBVs are bounded by 64 KiB,
-    // while root SRVs/UAVs (such as mesh vertex/index buffers) can span multi-megabyte allocations.
+    // while root SRVs/UAVs (such as mesh vertex/index buffers) can span multi-megabyte allocations. With
+    // `typed_entry` (shader::ResourceBinding::offset_entry) a VA off the storage buffer alignment is bound from the
+    // aligned address below it, and word 3 of the entry gets the offset; without one such a VA binds null.
     void Translation::writeRootDescriptor(uint8_t* dst, const RootState& roots, const shader::NativeProgram& program,
-                                          const shader::ResourceBinding& b, uint64_t va)
+                                          const shader::ResourceBinding& b, uint64_t va, uint32_t* typed_entry)
     {
         const VkDescriptorType type = vkDescriptorType(b.kind);
         const size_t size = descriptorSize(type);
@@ -610,9 +702,13 @@ namespace ame::xbox::d3d12
                 return false;
             };
             bool resolved = false;
-            if (const uint64_t buf_tail = dev.bufferTailAt(va); buf_tail != 0u)
+            if (uint64_t buf_base = 0, buf_size = 0; dev.bufferRangeAt(va, buf_base, buf_size))
             {
-                resolved = try_resolve(buf_tail);
+                // The buffer is imported whole, as the address-table pass imports it: root descriptors at different
+                // offsets of one buffer then share that import. Importing each tail [va, end) made a page list per
+                // offset over scattered pages (150+ MiB pinned each, evicted and pinned again).
+                (void)vk.resolve(buf_base, buf_size);
+                resolved = try_resolve(buf_base + buf_size - va);
             }
             if (!resolved && !cbv)
             {
@@ -653,10 +749,35 @@ namespace ame::xbox::d3d12
             {
                 resolved = try_resolve(kPage) || try_resolve(kPage - (va % kPage)) || try_resolve(4u);
             }
+            if (resolved)
+            {
+                // Pointers stored in or next to what a root descriptor names (a pool, a heap of placed buffers,
+                // scratch carved out of one) lead to the rest of its allocation, so address tables cover the
+                // allocation, at most kMaxRegionBytes of it around va.
+                uint64_t region = va;
+                uint64_t region_size = addr.range;
+                if (uint64_t base = 0, size = 0; xmemAllocationRegion(va, base, size))
+                {
+                    const uint64_t half = raw_cells::kMaxRegionBytes / 2u;
+                    const uint64_t cell = raw_cells::cellOf(va);
+                    region = std::max(base, cell > half ? cell - half : 0u);
+                    region_size = std::min(base + size, region + raw_cells::kMaxRegionBytes) - region;
+                }
+                dev.raw_cells.note(region, region_size);
+            }
         }
         if (root_ranges)
         {
             root_ranges->push_back({b.user_data_dword, va, addr.address != 0 ? addr.range : 0u});
+        }
+        if (const VkDeviceSize delta = addr.address % vk.minStorageBufferAlignment();
+            typed_entry && addr.address != 0 && delta != 0)
+        {
+            // Imports start on a page, so the aligned address is still inside this one.
+            noteBufferDrop(BufferDrop::offset_bound, va);
+            addr.address -= delta;
+            addr.range = std::min<VkDeviceSize>(addr.range + delta, vk.maxStorageBufferRange());
+            typed_entry[3] = static_cast<uint32_t>(delta);
         }
         if (addr.address == 0 || addr.address % vk.minStorageBufferAlignment() != 0)
         {
@@ -665,6 +786,7 @@ namespace ame::xbox::d3d12
                 static std::atomic<bool> logged{false};
                 logOnce(logged, "root descriptor VA 0x%llX is misaligned for a storage buffer",
                         static_cast<unsigned long long>(va));
+                noteBufferDrop(BufferDrop::misaligned, va);
             }
             writeDescriptor(dst, b, nullptr);
             return;
@@ -676,9 +798,9 @@ namespace ame::xbox::d3d12
         vk.vkGetDescriptorEXT(vk.device(), &gi, size, dst);
     }
 
-    // The guest VA -> device address table of a program with raw global addresses. Those addresses can reach
-    // any buffer resource, so every live one is imported first (each resolve after the first is a lookup).
-    void Translation::writeAddressTable(uint8_t* dst, const shader::ResourceBinding& b)
+    // The guest VA -> device address table over every live buffer resource, imported first (each resolve after
+    // the first is a lookup): raw global addresses of programs and generated command streams can reach any.
+    std::optional<VkGpuRange> Translation::guestAddressTable(VkDeviceSize& bytes)
     {
         std::vector<std::pair<uint64_t, uint64_t>> ranges;
         std::vector<std::pair<uint64_t, uint64_t>> heaps;
@@ -689,7 +811,8 @@ namespace ame::xbox::d3d12
             std::lock_guard lock(dev.mutex);
             memory_generation = dev.memory_generation;
             import = memory_generation != dev.imported_memory_generation ||
-                     backend_generation != dev.imported_backend_generation;
+                     backend_generation != dev.imported_backend_generation ||
+                     dev.raw_cells.generation() != dev.imported_raw_cells_generation;
         }
         if (import)
         {
@@ -711,6 +834,17 @@ namespace ame::xbox::d3d12
                     heaps.push_back(h);
                 }
             }
+        }
+        // One coverage pass at a time: a table written while another thread still covers the ranges it took would
+        // miss them.
+        std::unique_lock cover_lock(dev.raw_cover_mutex, std::defer_lock);
+        std::vector<raw_cells::Range> raw_ranges;
+        uint64_t cells_generation = 0;
+        if (import)
+        {
+            cover_lock.lock();
+            cells_generation = dev.raw_cells.generation();
+            raw_ranges = dev.raw_cells.takeDirty();
         }
         // Cluster strictly overlapping buffer ranges before resolving so placed/aliased buffers in the same heap
         // produce one import instead of overlapping imports that immediately retire each other. Fall back per-buffer
@@ -764,11 +898,60 @@ namespace ame::xbox::d3d12
         {
             vk.resolve(va, size);
         }
+        std::vector<raw_cells::Range> uncovered;
+        for (const auto& [va, size] : raw_ranges)
+        {
+            const auto missed = vk.cover(va, size);
+            uncovered.insert(uncovered.end(), missed.begin(), missed.end());
+        }
+        if (!uncovered.empty())
+        {
+            dev.raw_cells.retryLater(uncovered);
+        }
+        if (!raw_ranges.empty())
+        {
+            static std::mutex stats_mutex;
+            static uint64_t passes = 0, ranges = 0, bytes = 0, failed = 0;
+            static raw_cells::Range failed_sample{};
+            static auto logged = std::chrono::steady_clock::now();
+            std::lock_guard lock(stats_mutex);
+            ++passes;
+            ranges += raw_ranges.size();
+            failed += uncovered.size();
+            if (!uncovered.empty())
+            {
+                failed_sample = uncovered.front();
+            }
+            for (const auto& r : raw_ranges)
+            {
+                bytes += r.second;
+            }
+            if (const auto now = std::chrono::steady_clock::now(); now - logged >= std::chrono::seconds(30))
+            {
+                char at[48] = "";
+                if (failed != 0)
+                {
+                    std::snprintf(at, sizeof(at), " (last 0x%llX+0x%llX: ",
+                                  static_cast<unsigned long long>(failed_sample.first),
+                                  static_cast<unsigned long long>(failed_sample.second));
+                }
+                const std::string sample = failed != 0 ? at + xmemDescribe(failed_sample.first) + ")" : std::string{};
+                AME_LOG_INFO("d3d12_xs",
+                             "raw address coverage, last %lld s: %llu passes over %llu ranges (%.1f MiB), %llu failed%s",
+                             static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(now - logged).count()),
+                             static_cast<unsigned long long>(passes), static_cast<unsigned long long>(ranges),
+                             static_cast<double>(bytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(failed),
+                             sample.c_str());
+                logged = now;
+                passes = ranges = bytes = failed = 0;
+            }
+        }
         if (import)
         {
             std::lock_guard lock(dev.mutex);
             dev.imported_memory_generation = memory_generation;
             dev.imported_backend_generation = backend_generation;
+            dev.imported_raw_cells_generation = cells_generation;
         }
         if (!failed.empty())
         {
@@ -781,8 +964,14 @@ namespace ame::xbox::d3d12
                 }
             }
         }
+        return vk.addressTable(&bytes);
+    }
+
+    // The guest VA -> device address table of a program with raw global addresses.
+    void Translation::writeAddressTable(uint8_t* dst, const shader::ResourceBinding& b)
+    {
         VkDeviceSize bytes = 0;
-        const auto table = vk.addressTable(&bytes);
+        const auto table = guestAddressTable(bytes);
         if (!table)
         {
             static std::atomic<bool> logged{false};
@@ -830,6 +1019,19 @@ namespace ame::xbox::d3d12
                                const std::vector<VkDeviceSize>& offsets, const std::vector<uint32_t>& counts,
                                VkDeviceSize& set_offset)
     {
+        const ImageLockPhase phase(dev.images->mutex(), GpuProfileCpu::image_phase_tables);
+        // Decoding the tables, resolving their buffers and writing descriptors use no image cache state: only the
+        // image and sampler lookups take the lock (imageView, writeDescriptor). The images they take stay alive
+        // until this translation's submission, as between commands (retired ones go after the next frame's marks).
+        struct Relock
+        {
+            ImageCacheMutex& mutex;
+            ~Relock() { mutex.lock(); }
+        };
+        ImageCacheMutex& images_mutex = dev.images->mutex();
+        images_mutex.assertHeld();
+        images_mutex.unlock();
+        const Relock relock{images_mutex};
         set_program = &program;
         if (programs.empty() || programs.back() != &program)
         {
@@ -843,6 +1045,7 @@ namespace ame::xbox::d3d12
         using namespace shader::typed_buffer_table_layout;
         std::vector<uint32_t> typed_table(size_t{std::max(plan.typedTableEntries(), 1u)} * kEntryWords, 0u);
         size_t table_index = plan.bindings.size();
+        size_t address_table_index = plan.bindings.size();
         for (size_t i = 0; i < plan.bindings.size(); ++i)
         {
             const auto& b = plan.bindings[i];
@@ -863,7 +1066,12 @@ namespace ame::xbox::d3d12
             const size_t stride = descriptorSize(vkDescriptorType(b.kind));
             if (b.is_address_table)
             {
-                writeAddressTable(set + offsets[i], b);
+                address_table_index = i;
+                continue;
+            }
+            if (b.is_as_table)
+            {
+                writeTypedBufferTable(set + offsets[i], native_rt::asTableWords(dev));
                 continue;
             }
             if (b.is_typed_buffer_table)
@@ -873,8 +1081,18 @@ namespace ame::xbox::d3d12
             }
             if (b.is_root_descriptor)
             {
-                writeRootDescriptor(set + offsets[i], roots, program, b, rootDescriptorVa(roots, program, b));
+                uint32_t* entry = b.offset_entry && b.typed_table_slot != UINT32_MAX
+                                      ? &typed_table[size_t{b.typed_table_slot} * kEntryWords]
+                                      : nullptr;
+                writeRootDescriptor(set + offsets[i], roots, program, b, rootDescriptorVa(roots, program, b), entry);
                 continue;
+            }
+            if (b.words_table_slot != UINT32_MAX)
+            {
+                if (const uint32_t* words = tableDescriptor(st, roots, program, b, 0))
+                {
+                    std::copy_n(words, b.descriptor_dwords, &typed_table[size_t{b.words_table_slot} * kEntryWords]);
+                }
             }
             for (uint32_t e = 0; e < counts[i]; ++e)
             {
@@ -887,6 +1105,12 @@ namespace ame::xbox::d3d12
         if (table_index < plan.bindings.size())
         {
             writeTypedBufferTable(set + offsets[table_index], typed_table);
+        }
+        // Last: the root descriptors above note the memory around them, which this dispatch's raw pointers may
+        // already reach.
+        if (address_table_index < plan.bindings.size())
+        {
+            writeAddressTable(set + offsets[address_table_index], plan.bindings[address_table_index]);
         }
         return true;
     }
@@ -966,10 +1190,12 @@ namespace ame::xbox::d3d12
     // Uploads/initialises images collected while writing descriptors (needs to be outside rendering).
     void Translation::flushPendingImages(bool allow_cut)
     {
+        const ImageLockPhase phase(dev.images->mutex(), allow_cut ? GpuProfileCpu::image_phase_bindless_upload
+                                                                  : GpuProfileCpu::image_phase_table_upload);
         bool any = false;
         for (auto& [img, load] : pending)
         {
-            any = any || dev.images->needsPrepare(*img, load);
+            any = any || dev.images->needsPrepare(*img, load, queuePoint());
         }
         if (any)
         {
@@ -981,9 +1207,13 @@ namespace ame::xbox::d3d12
                                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
             VkImageCache::PrepareSplit split{};
             split.allow_cpu_detile = !copies_written;
+            split.before_submission = &before_submission;
+            // Draws and dispatches hold the lock once. Descriptors written before of the images let go meanwhile
+            // stay valid: those images may leave the cache, but are destroyed only after the next frame's marks.
+            split.unlock_to_stage = &dev.images->mutex();
             const VkImageCache::PrepareSplit* split_ptr = split.allow_cpu_detile ? &split : nullptr;
 
-            if (allow_cut && split_queue && open_queries == 0)
+            if (allow_cut && split_queue)
             {
                 if (split.allow_cpu_detile)
                 {
@@ -1006,7 +1236,7 @@ namespace ame::xbox::d3d12
                 };
                 split_ptr = &split;
             }
-            dev.images->prepareBatch(cb, pending, &completions, split_ptr);
+            dev.images->prepareBatch(cb, pending, &completions, split_ptr, queuePoint());
             ++piece_work;
             if (profile)
             {
@@ -1023,8 +1253,13 @@ namespace ame::xbox::d3d12
         flushPendingImages(/*allow_cut=*/false);
         for (VkGuestImage* img : written)
         {
-            img->loaded = true;
-            img->gpu_written = true;
+            if (log_draws)
+            {
+                AME_LOG_INFO("d3d12_xs", "draw log: storage image %011llx %ux%u f%d",
+                             static_cast<unsigned long long>(img->desc.va), img->desc.width, img->desc.height,
+                             static_cast<int>(img->desc.format));
+            }
+            dev.images->stored(*img);
             touched.push_back(img);
         }
         written.clear();

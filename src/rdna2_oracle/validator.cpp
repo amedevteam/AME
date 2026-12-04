@@ -1,5 +1,6 @@
 #include "rdna2_oracle/validator.hpp"
 
+#include "common/config.hpp"
 #include "rdna2_oracle/amdgpu_umd.hpp"
 #include "rdna2_oracle/vk_runner.hpp"
 #include "shader/resource_tracker.hpp"
@@ -40,6 +41,7 @@ namespace ame::rdna2_oracle
             hw_params.lds_bytes = effective_lds_bytes;
             hw_params.wave32 = spec.compile_opts.wave32;
             hw_params.tgid_x_en = spec.compile_opts.tgid_x_en;
+            hw_params.ieee_mode = spec.ieee_mode;
 
             if (!gpu->dispatchCompute(hw_params, result.hw_output, &hw_err))
             {
@@ -65,6 +67,9 @@ namespace ame::rdna2_oracle
         {
             compile_opts.features.subgroup64 = false;
         }
+        if (!vk->info().maximal_reconvergence) compile_opts.features.maximal_reconvergence = false;
+        // A forced storage buffer alignment translates with offset entries, as the runtime then does.
+        if (ame::config().vk.min_ssbo_align != 0u) compile_opts.features.ssbo_offset_entries = true;
         std::optional<shader::CompiledSpirv> compiled;
         if (spec.root_layout.empty())
         {
@@ -90,6 +95,8 @@ namespace ame::rdna2_oracle
             return result;
         }
 
+        result.tir = compiled->tir;
+        result.tir_decline = compiled->tir_decline;
         result.wave_layout = compiled->per_thread ? "per-thread" : compiled->dual_bank ? "dual-bank" : compiled->half_wave ? "half-wave" : "";
 
         // 3. Execute translated SPIR-V via Vulkan compute runner.
@@ -105,7 +112,10 @@ namespace ame::rdna2_oracle
             vk_params.full_subgroups = compiled->local_size[0] % compiled->subgroup_size == 0u;
             vk_params.address_table_binding = compiled->address_table_binding;
             vk_params.typed_buffer_table_binding = compiled->typed_buffer_table_binding;
-            std::vector<uint32_t> typed_table(shader::typed_buffer_table_layout::kEntryWords, 0u);
+            // The runner binds every buffer at its start, so offset entries (TargetFeatures::ssbo_offset_entries)
+            // stay 0.
+            std::vector<uint32_t> typed_table(
+                std::max(compiled->typed_table_entries, 1u) * shader::typed_buffer_table_layout::kEntryWords, 0u);
             if (spec.vsharp_input_dword != UINT32_MAX && spec.vsharp_input_dword + 4u <= spec.input_dwords.size())
             {
                 std::copy_n(spec.input_dwords.begin() + spec.vsharp_input_dword + 1, 3, typed_table.begin());

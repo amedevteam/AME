@@ -1,5 +1,7 @@
 #include "platform/host_write_tracker.hpp"
 
+#include "common/config.hpp"
+
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -144,8 +146,8 @@ namespace ame::platform::write_tracker_os
 
     WriteTracking init() noexcept
     {
-        const char* env = std::getenv("AME_WRITE_TRACKER");
-        if (env && std::strcmp(env, "off") == 0)
+        // uffd and soft-dirty are Linux mechanisms; write watches are the only one here.
+        if (ame::config().platform.write_tracker == WriteTrackerMode::off)
         {
             return WriteTracking::none;
         }
@@ -246,6 +248,16 @@ namespace ame::platform::write_tracker_os
         }
         ReleaseSRWLockExclusive(&st.lock);
         return true;
+    }
+
+    bool collectAndProtect(uint64_t, uint64_t, std::vector<WriteRange>&) noexcept
+    {
+        return false;
+    }
+
+    bool faultCount(uint64_t&) noexcept
+    {
+        return false;
     }
 
     void clearEpoch() noexcept {}

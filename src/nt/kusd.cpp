@@ -1,12 +1,12 @@
 #include "nt/kusd.hpp"
 #include "common/log.hpp"
 #include "common/types.hpp"
+#include "nt/guest_clock.hpp"
 #include "platform/host_cpu.hpp"
 #include "platform/host_vm.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <thread>
 
@@ -14,7 +14,6 @@ namespace ame::nt
 {
     namespace
     {
-        constexpr uint64_t kWindowsEpochOffset100ns = 116444736000000000ULL;
         constexpr uint32_t kTickCountMultiplier = 0x0FA00000u;
         constexpr uint64_t kRefreshInterval100ns = 10000; // 1 ms
         constexpr uint32_t kSimulatedPhysicalPages = 0x00400000u; // 16 GiB
@@ -158,14 +157,9 @@ namespace ame::nt
                       page_->active_processor_count);
 
         // Perform initial live timestamp refresh while still holding mutex_? Release and call refresh().
-        // Inline update directly to avoid relocking mutex_.
-        const auto sys_ns =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
-                .count();
-        const uint64_t sys_100ns = static_cast<uint64_t>(sys_ns / 100LL) + kWindowsEpochOffset100ns;
-        const auto mono_ns =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-                .count();
+        // Inline update directly to avoid relocking mutex_. Times are guest times (guest_clock.hpp).
+        const auto sys_100ns = static_cast<uint64_t>(guestSystemTime100ns());
+        const int64_t mono_ns = guestTimeline().now();
         const uint64_t intr_100ns = std::max<uint64_t>(1ULL, static_cast<uint64_t>(mono_ns / 100LL));
         const uint64_t ms = intr_100ns / 10'000ULL;
         const uint64_t tick_quad = (ms << 24) / kTickCountMultiplier;
@@ -200,10 +194,8 @@ namespace ame::nt
             return;
         }
 
-        const auto mono_ns =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-                .count();
-        const auto qpc = static_cast<uint64_t>(mono_ns / 100LL);
+        // Guest time: while it is paused the QPC stands still and nothing refreshes.
+        const auto qpc = static_cast<uint64_t>(guestTimeline().now() / 100LL);
         // Like the kernel's clock tick, update at most once per millisecond. RtlGetSystemTimePrecise rereads
         // whenever TimeUpdateLock moved across its NtQueryPerformanceCounter call, so bumping the lock on every
         // syscall would livelock it (and anything spinning on GetSystemTimePreciseAsFileTime).
@@ -213,10 +205,7 @@ namespace ame::nt
         }
         last_refresh_qpc_ = qpc;
 
-        const auto sys_ns =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
-                .count();
-        const uint64_t sys_100ns = static_cast<uint64_t>(sys_ns / 100LL) + kWindowsEpochOffset100ns;
+        const auto sys_100ns = static_cast<uint64_t>(guestSystemTime100ns());
 
         const uint64_t intr_100ns = std::max<uint64_t>(1ULL, qpc);
         const uint64_t ms = intr_100ns / 10'000ULL;

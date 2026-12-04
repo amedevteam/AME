@@ -1,3 +1,4 @@
+#include "common/config.hpp"
 #include "common/log.hpp"
 #include "common/mem_stats.hpp"
 #include "nt/runtime.hpp"
@@ -132,21 +133,10 @@ namespace
     // '+' makes the address relative to the title image base (an IDA address minus 0x140000000).
     void startGuestPeeks(uint64_t title_base)
     {
-        const char* v = std::getenv("AME_PEEK");
         std::vector<std::pair<uint64_t, uint32_t>> peeks;
-        for (const char* p = v; p && *p;)
+        for (const ame::PeekList::Peek& p : ame::config().xbox.peek.peeks)
         {
-            const bool relative = *p == '+';
-            char* end = nullptr;
-            uint64_t va = std::strtoull(p + (relative ? 1 : 0), &end, 16);
-            va += relative ? title_base : 0;
-            uint32_t bytes = 4;
-            if (end && *end == ':')
-            {
-                bytes = static_cast<uint32_t>(std::strtoul(end + 1, &end, 10));
-            }
-            peeks.emplace_back(va, std::clamp<uint32_t>(bytes, 1, 64));
-            p = (end && *end == ',') ? end + 1 : nullptr;
+            peeks.emplace_back(p.va + (p.relative ? title_base : 0), std::clamp<uint32_t>(p.bytes, 1, 64));
         }
         if (peeks.empty())
         {
@@ -194,9 +184,10 @@ namespace
         uint32_t title_id{0};
         std::string display_name{};
         uint32_t pls_size_mb{0}; // <PersistentLocalStorage><SizeMB>; 0 when the title asks for none
+        std::string store_id{};  // <StoreId>
     };
 
-    // Lightweight scan of MicrosoftGame.Config for <TitleId>, <Executable OverrideDisplayName="..."> matching
+    // Lightweight scan of MicrosoftGame.Config for <TitleId>, <StoreId>, <Executable OverrideDisplayName="..."> matching
     // `exe_path`, and <ShellVisuals DefaultDisplayName="...">.
     GameConfig readGameConfig(const std::filesystem::path& exe_path)
     {
@@ -223,6 +214,15 @@ namespace
             {
                 const std::string value(sv.substr(begin + kTitleOpen.size(), end - begin - kTitleOpen.size()));
                 cfg.title_id = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 16));
+            }
+        }
+
+        constexpr std::string_view kStoreOpen = "<StoreId>";
+        if (const size_t begin = sv.find(kStoreOpen); begin != std::string_view::npos)
+        {
+            if (const size_t end = sv.find('<', begin + kStoreOpen.size()); end != std::string_view::npos)
+            {
+                cfg.store_id.assign(sv.substr(begin + kStoreOpen.size(), end - begin - kStoreOpen.size()));
             }
         }
 
@@ -313,10 +313,9 @@ namespace
         ame::mem_stats::setBound(Category::host_private, game_limit + 4 * kGiB);
 
         int report_seconds = 0;
-        if (const char* v = std::getenv("AME_MEM_STATS"); v && v[0] != '\0' && v[0] != '0')
+        if (const uint32_t n = ame::config().debug.mem_stats; n != 0)
         {
-            report_seconds = std::atoi(v);
-            report_seconds = report_seconds <= 1 ? 5 : report_seconds;
+            report_seconds = n <= 1 ? 5 : static_cast<int>(n);
         }
         std::thread([report_seconds] {
             constexpr int kCheckSeconds = 5;
@@ -588,6 +587,7 @@ static int runTitle(const LaunchOptions& options, ame::nt::WindowsRuntime& rt, a
         }
     }
     hle_env.title_id = game_cfg.title_id;
+    hle_env.store_id = game_cfg.store_id;
     hle_env.console = console;
     hle_env.title_image_base = mod->base_va;
     hle_env.input = input;
@@ -706,9 +706,11 @@ namespace
     }
 
     // Guest threads cannot be unwound from outside, so once the title is gone (window closed, or the process
-    // terminated but its thread still running) the process ends with _Exit after the window is torn down.
+    // terminated but its thread still running) the process ends with _Exit. The window is left to the process exit:
+    // present and compile threads still use its surface, and destroying it under them corrupted the heap.
     [[noreturn]] void exitNow(int code)
     {
+        ame::log::flush();
         std::fflush(stdout);
         std::fflush(stderr);
         std::_Exit(code);
@@ -763,7 +765,6 @@ namespace
             if (!window->pumpEvents(4))
             {
                 std::fprintf(stderr, "Window closed; terminating the title\n");
-                window.reset();
                 exitNow(0);
             }
             if (rt.isTerminated())
@@ -777,7 +778,6 @@ namespace
                 {
                     const int status = static_cast<int>(rt.exitStatus());
                     std::fprintf(stderr, "Title terminated with status 0x%08X\n", static_cast<uint32_t>(status));
-                    window.reset();
                     exitNow(status);
                 }
             }

@@ -5,8 +5,10 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -16,6 +18,9 @@ namespace ame::xbox::d3d12
     namespace
     {
         constexpr uint64_t kReadbackTimeoutNs = 5'000'000'000ull;
+
+        std::atomic<uint32_t> g_readbacks_held{0};
+        std::atomic<uint32_t> g_readbacks_peak{0};
 
         enum class Layout : uint8_t
         {
@@ -63,7 +68,8 @@ namespace ame::xbox::d3d12
             case VK_FORMAT_R32_UINT: return Layout::r32f;
             case VK_FORMAT_R32G32_SFLOAT: return Layout::rg32f;
             case VK_FORMAT_R32G32B32A32_SFLOAT: return Layout::rgba32f;
-            case VK_FORMAT_D32_SFLOAT: return Layout::d32f;
+            case VK_FORMAT_D32_SFLOAT:
+            case VK_FORMAT_D32_SFLOAT_S8_UINT: return Layout::d32f;
             default: return Layout::unsupported;
             }
         }
@@ -230,7 +236,8 @@ namespace ame::xbox::d3d12
         }
         if (memory != VK_NULL_HANDLE)
         {
-            vkFreeMemory(vk->device(), memory, nullptr);
+            vk->freeMemory(memory);
+            g_readbacks_held.fetch_sub(1, std::memory_order_relaxed);
         }
         buffer = VK_NULL_HANDLE;
         memory = VK_NULL_HANDLE;
@@ -238,8 +245,80 @@ namespace ame::xbox::d3d12
         vk = nullptr;
     }
 
+    namespace
+    {
+        // Host-visible staging of `size` bytes, mapped; null when no host-visible memory is left.
+        std::unique_ptr<ImageReadback> allocateReadback(VkBackend& vk, VkDeviceSize size)
+        {
+            auto rb = std::make_unique<ImageReadback>();
+            rb->vk = &vk;
+            const VkDevice dev = vk.device();
+            VkBufferCreateInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bi.size = size;
+            bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            if (vkCreateBuffer(dev, &bi, nullptr, &rb->buffer) != VK_SUCCESS)
+            {
+                rb->buffer = VK_NULL_HANDLE;
+                return nullptr;
+            }
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(dev, rb->buffer, &req);
+            VkMemoryAllocRequest alloc_req{};
+            alloc_req.requirements = req;
+            alloc_req.required_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            alloc_req.preferred_flags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            alloc_req.avoid_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            alloc_req.priority = memory_priority::kStaging;
+            alloc_req.what = "a dump readback";
+            rb->memory = vk.allocateMemory(alloc_req).memory;
+            if (rb->memory != VK_NULL_HANDLE)
+            {
+                rb->bytes = req.size;
+                const uint32_t held = g_readbacks_held.fetch_add(1, std::memory_order_relaxed) + 1;
+                uint32_t peak = g_readbacks_peak.load(std::memory_order_relaxed);
+                while (held > peak && !g_readbacks_peak.compare_exchange_weak(peak, held, std::memory_order_relaxed))
+                {
+                }
+            }
+            if (rb->memory == VK_NULL_HANDLE || vkBindBufferMemory(dev, rb->buffer, rb->memory, 0) != VK_SUCCESS ||
+                vkMapMemory(dev, rb->memory, 0, VK_WHOLE_SIZE, 0, &rb->mapped) != VK_SUCCESS)
+            {
+                return nullptr;
+            }
+            return rb;
+        }
+
+        // Earlier writes -> the copy; the copy -> host reads and later work.
+        void readbackBarrier(VkCommandBuffer cb, bool after_copy)
+        {
+            VkMemoryBarrier2 mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            if (after_copy)
+            {
+                mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                mb.dstAccessMask =
+                    VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            }
+            else
+            {
+                mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+                mb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            }
+            VkDependencyInfo di{};
+            di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            di.memoryBarrierCount = 1;
+            di.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cb, &di);
+        }
+    } // namespace
+
     std::unique_ptr<ImageReadback> recordReadback(VkBackend& vk, VkCommandBuffer cb, VkImage image, VkFormat format,
-                                                    uint32_t width, uint32_t height, uint32_t mip)
+                                                    uint32_t width, uint32_t height, uint32_t mip, uint32_t depth)
     {
         const Layout l = layoutOf(format);
         const uint32_t bpp = bytesOf(l);
@@ -247,58 +326,108 @@ namespace ame::xbox::d3d12
         {
             return nullptr;
         }
-        auto rb = std::make_unique<ImageReadback>();
-        rb->vk = &vk;
+        auto rb = allocateReadback(vk, VkDeviceSize{width} * height * depth * bpp);
+        if (!rb)
+        {
+            return nullptr;
+        }
         rb->format = format;
         rb->width = width;
-        rb->height = height;
-        const VkDevice dev = vk.device();
-        VkBufferCreateInfo bi{};
-        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bi.size = VkDeviceSize{width} * height * bpp;
-        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        if (vkCreateBuffer(dev, &bi, nullptr, &rb->buffer) != VK_SUCCESS)
-        {
-            rb->buffer = VK_NULL_HANDLE;
-            return nullptr;
-        }
-        VkMemoryRequirements req{};
-        vkGetBufferMemoryRequirements(dev, rb->buffer, &req);
-        VkMemoryAllocRequest alloc_req{};
-        alloc_req.requirements = req;
-        alloc_req.required_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        alloc_req.preferred_flags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-        alloc_req.avoid_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        alloc_req.priority = memory_priority::kStaging;
-        rb->memory = vk.allocateMemory(alloc_req).memory;
-        if (rb->memory == VK_NULL_HANDLE || vkBindBufferMemory(dev, rb->buffer, rb->memory, 0) != VK_SUCCESS ||
-            vkMapMemory(dev, rb->memory, 0, VK_WHOLE_SIZE, 0, &rb->mapped) != VK_SUCCESS)
-        {
-            return nullptr;
-        }
-        VkMemoryBarrier2 mb{};
-        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-        mb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-        mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-        VkDependencyInfo di{};
-        di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        di.memoryBarrierCount = 1;
-        di.pMemoryBarriers = &mb;
-        vkCmdPipelineBarrier2(cb, &di);
+        rb->height = height * depth;
+        readbackBarrier(cb, false);
         VkBufferImageCopy r{};
         r.imageSubresource = {l == Layout::d32f ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT)
                                                 : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),
                               mip, 0, 1};
+        r.imageExtent = {width, height, depth};
+        vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_GENERAL, rb->buffer, 1, &r);
+        readbackBarrier(cb, true);
+        return rb;
+    }
+
+    std::unique_ptr<ImageReadback> recordRawReadback(VkBackend& vk, VkCommandBuffer cb, VkImage image, uint32_t mip,
+                                                       uint32_t width, uint32_t height, VkDeviceSize bytes)
+    {
+        if (image == VK_NULL_HANDLE || !width || !height || bytes == 0)
+        {
+            return nullptr;
+        }
+        auto rb = allocateReadback(vk, bytes);
+        if (!rb)
+        {
+            return nullptr;
+        }
+        rb->width = static_cast<uint32_t>(bytes);
+        rb->height = 1;
+        readbackBarrier(cb, false);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1};
         r.imageExtent = {width, height, 1};
         vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_GENERAL, rb->buffer, 1, &r);
-        mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-        mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-        vkCmdPipelineBarrier2(cb, &di);
+        readbackBarrier(cb, true);
         return rb;
+    }
+
+    std::unique_ptr<ImageReadback> recordBufferReadback(VkBackend& vk, VkCommandBuffer cb, VkBuffer src,
+                                                          VkDeviceSize offset, VkDeviceSize bytes)
+    {
+        if (src == VK_NULL_HANDLE || bytes == 0)
+        {
+            return nullptr;
+        }
+        auto rb = allocateReadback(vk, bytes);
+        if (!rb)
+        {
+            return nullptr;
+        }
+        rb->width = static_cast<uint32_t>(bytes);
+        rb->height = 1;
+        readbackBarrier(cb, false);
+        const VkBufferCopy region{offset, 0, bytes};
+        vkCmdCopyBuffer(cb, src, rb->buffer, 1, &region);
+        readbackBarrier(cb, true);
+        return rb;
+    }
+
+    std::unique_ptr<ImageReadback> allocateHostReadback(VkBackend& vk, VkDeviceSize bytes)
+    {
+        auto rb = bytes ? allocateReadback(vk, bytes) : nullptr;
+        if (rb)
+        {
+            rb->width = static_cast<uint32_t>(bytes);
+            rb->height = 1;
+            std::memset(rb->mapped, 0, static_cast<size_t>(bytes));
+        }
+        return rb;
+    }
+
+    void recordPixelReadback(VkCommandBuffer cb, const ImageReadback& dst, VkDeviceSize offset,
+                             std::span<const PixelTarget> targets, std::span<const std::array<uint32_t, 2>> pixels)
+    {
+        readbackBarrier(cb, false);
+        for (size_t t = 0; t < targets.size(); ++t)
+        {
+            std::vector<VkBufferImageCopy> regions;
+            for (size_t p = 0; p < pixels.size(); ++p)
+            {
+                if (pixels[p][0] >= targets[t].width || pixels[p][1] >= targets[t].height)
+                {
+                    continue;
+                }
+                VkBufferImageCopy r{};
+                r.bufferOffset = offset + VkDeviceSize{kPixelStride} * (t * pixels.size() + p);
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                r.imageOffset = {static_cast<int32_t>(pixels[p][0]), static_cast<int32_t>(pixels[p][1]), 0};
+                r.imageExtent = {1, 1, 1};
+                regions.push_back(r);
+            }
+            if (!regions.empty())
+            {
+                vkCmdCopyImageToBuffer(cb, targets[t].image, VK_IMAGE_LAYOUT_GENERAL, dst.buffer,
+                                       static_cast<uint32_t>(regions.size()), regions.data());
+            }
+        }
+        readbackBarrier(cb, true);
     }
 
     Rgba8Image finishReadback(const ImageReadback& rb)
@@ -314,26 +443,57 @@ namespace ame::xbox::d3d12
         return img;
     }
 
+    uint32_t readbacksHeld() noexcept
+    {
+        return g_readbacks_held.load(std::memory_order_relaxed);
+    }
+
+    uint32_t readbacksPeak() noexcept
+    {
+        return g_readbacks_peak.load(std::memory_order_relaxed);
+    }
+
+    void resetReadbackPeak() noexcept
+    {
+        g_readbacks_peak.store(g_readbacks_held.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    }
+
+    namespace
+    {
+        std::unique_ptr<ImageReadback> readImage(VkBackend& vk, VkImage image, VkFormat format, uint32_t width,
+                                                 uint32_t height, VkQueueState& after, uint32_t depth = 1)
+        {
+            VkQueueState& q = vk.universalQueue();
+            const std::pair<VkSemaphore, uint64_t> wait{after.progress,
+                                                        after.last_submitted.load(std::memory_order_acquire)};
+            std::unique_ptr<ImageReadback> rb;
+            uint64_t done = 0;
+            {
+                std::lock_guard lock(q.submit_mutex);
+                VkCommandBuffer cb = vk.beginCommands(q);
+                if (cb == VK_NULL_HANDLE)
+                {
+                    return nullptr;
+                }
+                rb = recordReadback(vk, cb, image, format, width, height, 0, depth);
+                vkEndCommandBuffer(cb);
+                VkBackend* be = &vk;
+                done = vk.submit(q, std::span(&cb, 1), std::span(&wait, 1), {},
+                                 [be, &q, cb] { be->freeCommands(q, cb); });
+            }
+            if (!rb || !done || !vk.waitValue(q, done, kReadbackTimeoutNs))
+            {
+                return nullptr;
+            }
+            return rb;
+        }
+    } // namespace
+
     std::optional<Rgba8Image> readImageRgba8(VkBackend& vk, VkImage image, VkFormat format, uint32_t width,
                                                 uint32_t height, VkQueueState& after)
     {
-        VkQueueState& q = vk.universalQueue();
-        const std::pair<VkSemaphore, uint64_t> wait{after.progress, after.last_submitted.load(std::memory_order_acquire)};
-        std::unique_ptr<ImageReadback> rb;
-        uint64_t done = 0;
-        {
-            std::lock_guard lock(q.submit_mutex);
-            VkCommandBuffer cb = vk.beginCommands(q);
-            if (cb == VK_NULL_HANDLE)
-            {
-                return std::nullopt;
-            }
-            rb = recordReadback(vk, cb, image, format, width, height);
-            vkEndCommandBuffer(cb);
-            VkBackend* be = &vk;
-            done = vk.submit(q, std::span(&cb, 1), std::span(&wait, 1), {}, [be, &q, cb] { be->freeCommands(q, cb); });
-        }
-        if (!rb || !done || !vk.waitValue(q, done, kReadbackTimeoutNs))
+        const auto rb = readImage(vk, image, format, width, height, after);
+        if (!rb)
         {
             return std::nullopt;
         }
@@ -361,16 +521,36 @@ namespace ame::xbox::d3d12
         return d;
     }
 
-    void dumpImage(VkBackend& vk, VkQueueState& after, const std::filesystem::path& path, VkImage image, VkFormat format,
-                    uint32_t width, uint32_t height, const char* what)
+    void writeRawTexels(const std::filesystem::path& png_path, const ImageReadback& rb)
     {
-        const auto img = readImageRgba8(vk, image, format, width, height, after);
-        if (!img)
+        const uint32_t bpp = bytesOf(layoutOf(rb.format));
+        if (bpp == 0u || !rb.mapped)
+        {
+            return;
+        }
+        std::filesystem::path raw = png_path;
+        raw.replace_extension(".bin");
+        if (FILE* f = std::fopen(raw.string().c_str(), "wb"))
+        {
+            std::fwrite(rb.mapped, 1, size_t{rb.width} * rb.height * bpp, f);
+            std::fclose(f);
+        }
+    }
+
+    void dumpImage(VkBackend& vk, VkQueueState& after, const std::filesystem::path& path, VkImage image, VkFormat format,
+                    uint32_t width, uint32_t height, const char* what, bool raw, uint32_t depth)
+    {
+        const auto rb = readImage(vk, image, format, width, height, after, depth);
+        if (!rb)
         {
             AME_LOG_WARN("d3d12_xs", "frame dump: could not read %s (format %d)", path.string().c_str(), format);
             return;
         }
-        writeDump(path, *img, what);
+        if (raw)
+        {
+            writeRawTexels(path, *rb);
+        }
+        writeDump(path, finishReadback(*rb), what);
     }
 
     bool writePng(const std::filesystem::path& path, const Rgba8Image& image)

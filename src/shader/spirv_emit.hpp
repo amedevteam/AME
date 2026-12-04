@@ -25,6 +25,10 @@ namespace ame::shader
         uint32_t thread_blockers{0};            // lane_blocker bits
         bool per_thread{false};                 // compute program run one lane per wave, without subgroups
         bool simt{false};                       // lanes as invocations, wave operations as subgroup operations
+        RtCoverage rt{};                        // XboxRayQuery traversals the TIR path found
+        // The module traces native ray queries and reads the acceleration structure table the caller must append to
+        // its plan with addAsTableBinding (TIR rt_native lift, or the rt_cut_measure cut).
+        bool as_table{false};
     };
 
     std::optional<std::vector<uint32_t>> emitSpirv(const ir::Program& prog,

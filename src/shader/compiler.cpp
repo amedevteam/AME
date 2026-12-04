@@ -1,43 +1,29 @@
 #include "shader/compiler.hpp"
 
 #include "shader/gfx10_isa.hpp"
+#include "shader/image_class_inference.hpp"
 #include "shader/ir.hpp"
 #include "shader/resource_tracker.hpp"
 #include "shader/spirv_emit.hpp"
 #include "shader/spirv_optimize.hpp"
 #include "shader/tir.hpp"
+#include "shader/xbox_container.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 
 namespace ame::shader
 {
-    std::span<const std::string_view> translatorEnvironmentVariables() noexcept
+    void lowerPlanForTarget(ResourcePlan& plan, const TargetFeatures& features)
     {
-        static constexpr std::string_view kNames[] = {"AME_SHADER_CFG", "AME_SHADER_SSA", "AME_SPIRV_OPT",
-                                                      "AME_SHADER_PER_THREAD", "AME_SHADER_LOOP_BUDGET",
-                                                      "AME_SHADER_INLINE", "AME_SHADER_SIMT", "AME_SHADER_IR",
-                                                      "AME_SHADER_IR_QUAD", "AME_SHADER_IR_CS",
-                                                      // Output-neutral, but it prints only while translating, so
-                                                      // setting it must miss the cache.
-                                                      "AME_SHADER_EXPLAIN_BLOCKERS"};
-        return kNames;
-    }
-
-    std::string translatorEnvironment()
-    {
-        std::string out;
-        for (const std::string_view name : translatorEnvironmentVariables())
+        if (!features.texel_buffers)
         {
-            out += name;
-            if (const char* v = std::getenv(std::string(name).c_str()))
-            {
-                out += '=';
-                out += v;
-            }
-            out += '\n';
+            lowerTypedBuffersToStorage(plan);
         }
-        return out;
+        if (features.ssbo_offset_entries)
+        {
+            assignOffsetEntries(plan);
+        }
     }
 
     std::optional<CompiledSpirv> compileGfx10Compute(std::span<const uint32_t> code,
@@ -94,7 +80,8 @@ namespace ame::shader
     {
         std::optional<CompiledSpirv> compileXboxComputeInternal(const NativeProgram& program, std::string* error,
                                                                 const TargetFeatures& features,
-                                                                bool dispatch_thread_limits, ResourcePlan* out_plan)
+                                                                bool dispatch_thread_limits, ResourcePlan* out_plan,
+                                                                const ImageClasses& image_classes)
         {
             if (program.stage != HwStage::cs)
             {
@@ -114,16 +101,14 @@ namespace ame::shader
 
             ResourcePlan resources =
                 analyzeResources(*decoded, program.root_layout, program.used_resources, program.compute_pgm_rsrc2);
-            if (!features.texel_buffers)
-            {
-                lowerTypedBuffersToStorage(resources);
-            }
+            lowerPlanForTarget(resources, features);
 
             auto lifted = ir::liftProgram(*decoded, error);
             if (!lifted.has_value())
             {
                 return std::nullopt;
             }
+            applyImageClasses(resources, overrideImageClasses(inferImageClasses(*lifted, resources), image_classes));
             if (lifted->uses_getpc)
             {
                 lifted->code_words = program.code;
@@ -131,6 +116,7 @@ namespace ame::shader
 
             CompileOptions opts{};
             opts.features = features;
+            opts.program_tag = programCodeHash(program.code);
             opts.workgroup_size = {
                 std::max<uint32_t>(1u, program.threadgroup_size[0]),
                 std::max<uint32_t>(1u, program.threadgroup_size[1]),
@@ -148,12 +134,27 @@ namespace ame::shader
             EmitInfo info{};
             std::optional<std::vector<uint32_t>> spirv_words;
             CompiledSpirv out{};
+            for (const auto& bb : lifted->blocks)
+            {
+                for (const auto& ins : bb.insts)
+                {
+                    if (ins.op == ir::OpKind::image_bvh_intersect_ray) ++out.rt.sites;
+                }
+            }
             if (features.compute_ir == kShaderIrOn ||
                 (features.compute_ir == kShaderIrEnvironment && tir::computeByEnvironment()))
             {
                 tir::Decline decline{};
                 spirv_words = tir::compileCompute(*lifted, opts, resources, &info, &decline);
                 out.tir = spirv_words.has_value();
+                if (out.tir)
+                {
+                    const uint32_t sites = out.rt.sites;
+                    out.rt = info.rt;
+                    out.rt.sites = sites;
+                    // The module reads the table tir::compileCompute added to its copy of the plan.
+                    if (info.as_table) addAsTableBinding(resources);
+                }
                 if (!out.tir)
                 {
                     out.tir_decline = decline.reason;
@@ -186,9 +187,14 @@ namespace ame::shader
             {
                 out.address_table_binding = table->binding;
             }
+            if (const auto* table = resources.asTable())
+            {
+                out.as_table_binding = table->binding;
+            }
             if (const auto* table = resources.typedBufferTable())
             {
                 out.typed_buffer_table_binding = table->binding;
+                out.typed_table_entries = resources.typedTableEntries();
             }
             if (out_plan != nullptr)
             {
@@ -201,14 +207,14 @@ namespace ame::shader
     std::optional<CompiledSpirv> compileXboxProgram(const NativeProgram& program, std::string* error,
                                                     const TargetFeatures& features)
     {
-        return compileXboxComputeInternal(program, error, features, false, nullptr);
+        return compileXboxComputeInternal(program, error, features, false, nullptr, {});
     }
 
     std::optional<CompiledCompute> compileXboxCompute(const NativeProgram& program, std::string* error,
-                                                      const TargetFeatures& features)
+                                                      const TargetFeatures& features, const ImageClasses& image_classes)
     {
         CompiledCompute out{};
-        auto spirv = compileXboxComputeInternal(program, error, features, true, &out.plan);
+        auto spirv = compileXboxComputeInternal(program, error, features, true, &out.plan, image_classes);
         if (!spirv)
         {
             return std::nullopt;

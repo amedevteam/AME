@@ -3,7 +3,9 @@
 #include "shader/gfx10_isa.hpp"
 #include "shader/xbox_container.hpp"
 
+#include <algorithm>
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -140,6 +142,10 @@ namespace ame::shader
         ImageDim dim{ImageDim::d2};
         SampledType stype{SampledType::f32};
         bool atomic_image{false};       // Storage image used by image_atomic_* (declared R32ui/R32i)
+        bool atomic64{false};           // atomic_image of 64-bit atomics: declared R64ui, bound as an R64_UINT view
+        // Sampled with a depth comparison (image_sample_c* / image_gather4_c*): a depth/stencil resource is viewed
+        // as itself, since no colour format (its planes) supports comparison sampling.
+        bool depth_compare{false};
         // Bindless descriptor array (dynamic descriptor offset, e.g. from a v_readfirstlane waterfall):
         // the binding is an unsized array whose element i lives at table_offset_bytes + i * array_stride_bytes.
         bool is_array{false};
@@ -147,13 +153,26 @@ namespace ame::shader
         // Guest VA -> device address translation table for raw global addresses (address_table_layout); the
         // runtime binds it as a read-only storage buffer.
         bool is_address_table{false};
-        // Runtime-format typed buffer lowered to a storage buffer (lowerTypedBuffersToStorage), or a storage
-        // buffer with runtime_stride: the V# words of element i are entry typed_table_slot + i of the typed buffer
-        // table. UINT32_MAX otherwise.
+        // TLAS guest VA -> acceleration structure device address table of natively traced ray queries
+        // (TargetFeatures::rt_native, addAsTableBinding), in address_table_layout: an entry's base is the XDXR
+        // header address and its delta maps it to the VkAccelerationStructureKHR's device address. Read-only
+        // storage buffer.
+        bool is_as_table{false};
+        // Runtime-format typed buffer lowered to a storage buffer (lowerTypedBuffersToStorage), a storage buffer
+        // with runtime_stride or one with offset_entry: the V# words of element i are entry typed_table_slot + i of
+        // the typed buffer table. UINT32_MAX otherwise.
         uint32_t typed_table_slot{UINT32_MAX};
-        // Storage buffer indexed (idxen) by a stride only its V# holds. Its table entries carry byte offset 0: the
-        // runtime binds the V# base as is.
+        // A table descriptor whose words the program computes with (InstResourceInfo::loads_descriptor_words): the
+        // runtime copies them, as it reads them to bind the descriptor, into typed buffer table entries
+        // words_table_slot.. (descriptor_dwords words), and the fetch reads them there. UINT32_MAX otherwise.
+        uint32_t words_table_slot{UINT32_MAX};
+        // Storage buffer indexed (idxen) by a stride only its V# holds. Unless it has offset_entry, its table entries
+        // carry byte offset 0: the runtime binds the V# base as is.
         bool runtime_stride{false};
+        // Bound from the aligned address at or below its V# base (TargetFeatures::ssbo_offset_entries,
+        // assignOffsetEntries): word 3 of its table entry (typed_table_slot, or the heap typed table for an array)
+        // holds the bytes between the two, which every access adds.
+        bool offset_entry{false};
         bool is_typed_buffer_table{false};
         bool is_bindless_resource_indir{false}; // Set 0 SSBO: resource heap slot -> interned pool slot table
         bool is_bindless_sampler_indir{false};  // Set 0 SSBO: sampler heap slot -> interned pool slot table
@@ -206,13 +225,67 @@ namespace ame::shader
         uint8_t dword{0};
     };
 
-    // The address table binding: a std430 `uint words[]` holding `count` at word 0 (word 1 is padding), then per
-    // entry 6 words: guest base lo/hi, guest end lo/hi (exclusive) and (device address - guest base) lo/hi. Entries
-    // are sorted by base and disjoint. A guest address outside every entry reads as 0 and drops writes.
+    // The address table binding: a std430 `uint words[]` holding `count` at word 0 (word 1 is padding), the device
+    // address of the miss log (0 = none) at words 2-3, then per entry 6 words: guest base lo/hi, guest end lo/hi
+    // (exclusive) and (device address - guest base) lo/hi. Entries are sorted by base and disjoint. A guest address
+    // outside every entry reads as 0 and drops writes.
+    //
+    // AME_ADDRESS_MISSES=1 (translator): each such access also counts itself in the miss log: word 0 counts misses
+    // at 64 KiB and above, word 1 those below (a null base plus an offset), word 2 those of programs that found no
+    // bucket. From byte 16, kMissPrograms MissBuckets count misses per program: a program takes the first of up to
+    // kMissProbes buckets, starting from its code hash, whose key is 0 or its own.
     namespace address_table_layout
     {
-        constexpr uint32_t kHeaderWords = 2;
+        constexpr uint32_t kHeaderWords = 4;
         constexpr uint32_t kEntryWords = 6;
+        constexpr uint32_t kMissPrograms = 4096;
+        constexpr uint32_t kMissProbes = 16;
+
+        struct MissBucket
+        {
+            uint32_t key; // missKey(program), 0 while free
+            uint32_t program_lo;
+            uint32_t program_hi;
+            uint32_t misses;     // at 64 KiB and above
+            uint32_t null_bases; // below 64 KiB
+            uint32_t sample_lo;  // guest address of one of `misses`
+            uint32_t sample_hi;
+            uint32_t pad;
+        };
+        constexpr uint32_t kMissBucketWords = sizeof(MissBucket) / 4u;
+        constexpr uint32_t kMissLogBytes = 16u + sizeof(MissBucket) * kMissPrograms;
+        static_assert((kMissPrograms & (kMissPrograms - 1u)) == 0u);
+
+        constexpr uint32_t missKey(uint64_t program)
+        {
+            const uint32_t k = static_cast<uint32_t>(program) ^ static_cast<uint32_t>(program >> 32);
+            return k != 0u ? k : 1u;
+        }
+
+        // One entry: guest [va, va + bytes) at `device_address`.
+        struct Range
+        {
+            uint64_t va{0};
+            uint64_t bytes{0};
+            uint64_t device_address{0};
+        };
+        // The table as the lookup reads it: the entry count, then (base, end, device_address - base) per entry in
+        // base order. Room for one entry even when empty, since the lookup reads entry 0 regardless.
+        inline std::vector<uint32_t> rangeTableWords(std::vector<Range> ranges)
+        {
+            std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) { return a.va < b.va; });
+            std::vector<uint32_t> words{static_cast<uint32_t>(ranges.size()), 0u, 0u, 0u};
+            for (const Range& r : ranges)
+            {
+                for (const uint64_t v : {r.va, r.va + r.bytes, r.device_address - r.va})
+                {
+                    words.push_back(static_cast<uint32_t>(v));
+                    words.push_back(static_cast<uint32_t>(v >> 32));
+                }
+            }
+            words.resize(std::max<size_t>(words.size(), kHeaderWords + kEntryWords), 0u);
+            return words;
+        }
     } // namespace address_table_layout
 
     // The typed buffer table binding: a std430 uint array of kEntryWords per entry, one entry per lowered
@@ -227,6 +300,9 @@ namespace ame::shader
         constexpr uint8_t kFormats[] = {1,  2,  5,  6,  7,  8,  11, 12, 13, 14, 15, 18, 19, 20, 21, 22, 23, 24, 27, 28, 29,
                                         36, 50, 54, 56, 57, 60, 61, 62, 63, 64, 65, 66, 69, 70, 71, 72, 73, 74, 75, 76, 77};
     } // namespace typed_buffer_table_layout
+
+    // Typed buffer table entries that hold a binding's descriptor words (ResourceBinding::words_table_slot).
+    uint32_t descriptorWordEntries(const ResourceBinding& b) noexcept;
 
     struct ResourcePlan
     {
@@ -248,6 +324,7 @@ namespace ame::shader
         const InstResourceInfo* findInst(size_t offset_bytes) const noexcept;
         const ResourceBinding* findBinding(uint32_t binding) const noexcept;
         const ResourceBinding* addressTable() const noexcept;
+        const ResourceBinding* asTable() const noexcept;
         const ResourceBinding* typedBufferTable() const noexcept;
         const ResourceBinding* bindlessResourceIndir() const noexcept;
         const ResourceBinding* bindlessSamplerIndir() const noexcept;
@@ -256,6 +333,9 @@ namespace ame::shader
         bool usesHeapTypedTable() const noexcept;
         // Entries of the per-draw typed buffer table (0 without one; bindless arrays use the heap typed table).
         uint32_t typedTableEntries() const noexcept;
+        // The binding whose words_table_slot entries a descriptor fetch of `dwords` dwords reads its words from,
+        // null when the fetch reads them from guest memory (or does not load them).
+        const ResourceBinding* descriptorWordsBinding(const InstResourceInfo& info, uint32_t dwords) const noexcept;
         bool isWaterfallReadfirstlane(size_t offset_bytes) const noexcept;
     };
 
@@ -271,4 +351,38 @@ namespace ame::shader
     // bindings into read-only / read-write storage buffers with typed buffer table slots and appends the table
     // binding. The emitter and the runtime must see the same plan; applying it again changes nothing.
     void lowerTypedBuffersToStorage(ResourcePlan& plan);
+
+    // For targets whose storage buffer offsets must be aligned (TargetFeatures::ssbo_offset_entries): gives every
+    // storage-buffer binding the runtime fills from a descriptor (table, heap, root descriptor or inline V#)
+    // offset_entry and a typed buffer table entry, appending the table binding when needed. Runs after
+    // lowerTypedBuffersToStorage; applying it again changes nothing.
+    void assignOffsetEntries(ResourcePlan& plan);
+
+    // Appends the is_as_table binding after the plan's highest binding (or returns the one it has) and returns its
+    // number. The emitter and the runtime call it on the same plan, so both see the same binding.
+    uint32_t addAsTableBinding(ResourcePlan& plan);
+
+    // Image bindings (bits by binding number) declared with a given sampled type. MIMG data conversion follows the
+    // T# format at run time, but a Vulkan view's numeric class must match the declared type, and no float view keeps
+    // the bits of an 8- or 16-bit integer texel (nor an integer view the value of a normalized or 16-bit float one):
+    // the translation declares each binding of imageClassBindings with the class the program uses its texels as
+    // (inferImageClasses), and the runtime translates a variant naming the bindings whose bound descriptor has a
+    // format of the other class.
+    struct ImageClasses
+    {
+        uint64_t u32{0};
+        uint64_t i32{0};
+        uint64_t f32{0}; // only meaningful as an override of an inferred integer class
+        bool empty() const noexcept { return (u32 | i32 | f32) == 0u; }
+        bool operator==(const ImageClasses&) const = default;
+        auto operator<=>(const ImageClasses&) const = default;
+    };
+
+    // The image bindings whose sampled type may follow the bound descriptor's numeric class: single (not bindless)
+    // non-atomic images below binding 64 that no instruction samples, gathers or takes a LOD of through a sampler
+    // (integer views cannot be filtered) and that are not compared.
+    uint64_t imageClassBindings(const ResourcePlan& plan);
+
+    // Declares the bindings in `classes` (restricted to imageClassBindings) with that class's sampled type.
+    void applyImageClasses(ResourcePlan& plan, const ImageClasses& classes);
 } // namespace ame::shader

@@ -1,0 +1,55 @@
+#version 460
+// Sums Vulkan query segments into D3D12 query results. Vulkan allows one active query of a type at a time, so
+// command_queries.cpp splits nested or overlapping D3D12 queries into segments and each D3D12 query counts the
+// segments it was open for, like the console's per-query begin/end counter pairs. One invocation per job writes
+// each of its result words. Compiled to query_sum.spv by tools/shaders/compile_spirv.py; the push constants and
+// job records are command_queries.cpp's QuerySumParams and QuerySumJob.
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer qword { uint64_t v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ordinals { uint v[]; };
+
+struct Job
+{
+    uint64_t dst;   // the result words
+    uint64_t base;  // segment results: word w of segment s at base + (s * words + w) * 8
+    uint seg_first; // into the ordinal list
+    uint seg_count;
+    uint words;
+    uint flags; // 1: binary occlusion (0 or 1), 2: add to the words already at dst
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer jobs { Job v[]; };
+
+layout(push_constant, std430) uniform query_sum_params
+{
+    uint64_t jobs_address;
+    uint64_t ordinals_address;
+    uint count;
+} p;
+
+void main()
+{
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count)
+    {
+        return;
+    }
+    const Job job = jobs(p.jobs_address).v[i];
+    ordinals list = ordinals(p.ordinals_address);
+    for (uint w = 0; w < job.words; ++w)
+    {
+        qword dst = qword(job.dst + uint64_t(w) * 8u);
+        uint64_t sum = (job.flags & 2u) != 0u ? dst.v : 0ul;
+        for (uint s = 0; s < job.seg_count; ++s)
+        {
+            const uint ordinal = list.v[job.seg_first + s];
+            sum += qword(job.base + (uint64_t(ordinal) * job.words + w) * 8u).v;
+        }
+        dst.v = (job.flags & 1u) != 0u ? min(sum, 1ul) : sum;
+    }
+}

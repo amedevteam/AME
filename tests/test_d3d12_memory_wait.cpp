@@ -1,9 +1,11 @@
 // d3d12_xs memory waits end to end: fixtures/d3d12_memory_wait_win64.c has a compute queue wait (Wait64BitValueX,
 // Wait32BitValueX) for words a DIRECT queue writes bottom-of-pipe after producing data, submitted before the
-// producer. Skips (77) without Vulkan.
+// producer; a producer cuts its list right after a write another queue waits on. Skips (77) without Vulkan.
 
+#include "common/types.hpp"
 #include "nt/runtime.hpp"
 #include "xbox/d3d12/d3d12x_slots.hpp"
+#include "xbox/d3d12/memory_wait.hpp"
 #include "xbox/hle_registry.hpp"
 
 #include <cinttypes>
@@ -35,8 +37,14 @@ namespace
         uint32_t list_close, list_reset, list_copy_buffer, list_write32_bop, list_write64_bop, list_wait32, list_wait64;
         uint32_t queue_execute, queue_signal, queue_wait;
         uint32_t fence_set_event, fence_get_completed, fence_signal;
+        uint64_t(AME_WINABI* cuts_after_writes)();
         uint32_t failed_check;
     };
+
+    uint64_t AME_WINABI cutsAfterWrites()
+    {
+        return ame::xbox::d3d12::memoryWaitCutsAfterWrites();
+    }
 
     template <class I>
     Guid iid()
@@ -98,6 +106,7 @@ int main()
     ctx.fence_set_event = slots::ID3D12Fence::SetEventOnCompletion;
     ctx.fence_get_completed = slots::ID3D12Fence::GetCompletedValue;
     ctx.fence_signal = slots::ID3D12Fence::Signal;
+    ctx.cuts_after_writes = cutsAfterWrites;
 
     const uint64_t ret = rt.executeEntry(mod->entry_point_va, reinterpret_cast<uint64_t>(&ctx), 0, 0, 0);
     ame::xbox::hleShutdown();
@@ -114,6 +123,7 @@ int main()
         return 1;
     }
     std::printf("[PASS] memory waits: a compute list held until a DIRECT list's bottom-of-pipe write (64-bit >=, "
-                "32-bit masked == in mid-list) reads the producer's data; an unsatisfied wait is released\n");
+                "32-bit masked == in mid-list) reads the producer's data; an unsatisfied wait is released; the "
+                "producer cuts after a write another queue waits on\n");
     return 0;
 }

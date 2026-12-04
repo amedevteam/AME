@@ -3,6 +3,7 @@
 // 1 LSB of their reference decodes), and title assets from AME_XMA_SAMPLES (a directory of .xma files, skipped
 // when unset; AME_XMA_WAV_OUT writes their decodes as WAVs).
 
+#include "check.hpp"
 #include "xbox/shape_xma.hpp"
 #include "xbox/xma2.hpp"
 
@@ -28,18 +29,6 @@ namespace
 {
     namespace xma2 = ame::xbox::xma2;
     namespace tables = ame::xbox::xma2::tables;
-
-    int g_failures = 0;
-
-#define CHECK(cond)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(cond))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);                                     \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
 
     const tables::Codebook* const kBooks[] = {&tables::kScale, &tables::kScaleRl, &tables::kCoef0, &tables::kCoef1,
                                               &tables::kVec4,  &tables::kVec2,    &tables::kVec1};

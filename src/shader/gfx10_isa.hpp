@@ -64,7 +64,7 @@ namespace ame::shader::gfx10
         constexpr uint64_t load = 1ull << 0;            // SMEM/MUBUF/MTBUF/FLAT "_load_", DS "read"
         constexpr uint64_t store = 1ull << 1;           // SMEM/MUBUF/MTBUF/FLAT "_store_", DS "write", image_store*
         constexpr uint64_t atomic = 1ull << 2;          // SMEM/MUBUF/MTBUF/FLAT "_atomic_", image_atomic*
-        constexpr uint64_t cmpswap = 1ull << 3;         // FLAT/GLOBAL/SCRATCH: "cmpswap" (returns half the data)
+        constexpr uint64_t cmpswap = 1ull << 3;         // FLAT/GLOBAL/SCRATCH/MIMG: "cmpswap" (returns half the data)
         constexpr uint64_t ends_program = 1ull << 4;    // SOPP: s_endpgm*, s_code_end
         constexpr uint64_t cond_branch = 1ull << 5;     // SOPP: s_cbranch_*
         constexpr uint64_t sopk_src = 1ull << 6;        // SOPK: SDST is a source (s_cmpk_*, s_waitcnt_*, s_setreg_b32)
@@ -121,6 +121,18 @@ namespace ame::shader::gfx10
     inline const OpcodeInfo& opcodeInfoOf(OpId id) noexcept
     {
         return kOpcodeInfo[static_cast<size_t>(id)];
+    }
+
+    // Width in bits of an image_atomic_* access, 0 for a DMASK the hardware does not define. DMASK counts the data
+    // dwords, the compare value included: 0x1 (cmpswap 0x3) is a 32-bit atomic, 0x3 (cmpswap 0xF) a 64-bit one.
+    constexpr uint32_t imageAtomicBits(const OpcodeInfo& info, uint8_t dmask) noexcept
+    {
+        const bool cmpswap = info.has(op_flag::cmpswap);
+        if (dmask == (cmpswap ? 0x3u : 0x1u))
+        {
+            return 32u;
+        }
+        return dmask == (cmpswap ? 0xFu : 0x3u) ? 64u : 0u;
     }
 
     struct Operand

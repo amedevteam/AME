@@ -44,6 +44,8 @@ namespace ame::rdna2_oracle
         uint32_t lds_bytes{0};
         bool wave32{true};
         bool tgid_x_en{true};
+        // COMPUTE_PGM_RSRC1.IEEE_MODE; the title's shaders run with it clear.
+        bool ieee_mode{true};
         uint64_t timeout_ns{2'000'000'000ULL};
     };
 

@@ -1,11 +1,13 @@
 #include "platform/host_write_tracker.hpp"
 
+#include "common/config.hpp"
 #include "common/log.hpp"
 
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <linux/userfaultfd.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -291,9 +293,9 @@ namespace ame::platform::write_tracker_os
     WriteTracking init() noexcept
     {
         LinuxState& st = state();
-        const char* env = std::getenv("AME_WRITE_TRACKER");
-        const std::string_view want = env ? env : "";
-        if (want == "off")
+        using Want = WriteTrackerMode;
+        const Want want = ame::config().platform.write_tracker;
+        if (want == Want::off)
         {
             AME_LOG_INFO("platform", "write tracking off (AME_WRITE_TRACKER)");
             return st.mode;
@@ -305,11 +307,11 @@ namespace ame::platform::write_tracker_os
             return st.mode;
         }
         st.pagemap_scan = pagemapScanWorks(st.pagemap);
-        if (want != "soft-dirty" && st.pagemap_scan && (st.uffd = openUffd()) >= 0)
+        if (want != Want::soft_dirty && st.pagemap_scan && (st.uffd = openUffd()) >= 0)
         {
             st.mode = WriteTracking::uffd_wp;
         }
-        else if (want != "uffd" && (st.clear_refs = openClearRefs()) >= 0)
+        else if (want != Want::uffd && (st.clear_refs = openClearRefs()) >= 0)
         {
             st.mode = WriteTracking::soft_dirty;
         }
@@ -396,6 +398,28 @@ namespace ame::platform::write_tracker_os
                 }
             }
         }
+        return true;
+    }
+
+    bool collectAndProtect(uint64_t addr, uint64_t size, std::vector<WriteRange>& runs) noexcept
+    {
+        const size_t runs_before = runs.size();
+        if (!scan(addr, size, PAGE_IS_WRITTEN, PM_SCAN_CHECK_WPASYNC | PM_SCAN_WP_MATCHING, runs))
+        {
+            runs.resize(runs_before);
+            return false;
+        }
+        return true;
+    }
+
+    bool faultCount(uint64_t& out) noexcept
+    {
+        rusage usage{};
+        if (::getrusage(RUSAGE_SELF, &usage) != 0)
+        {
+            return false;
+        }
+        out = static_cast<uint64_t>(usage.ru_minflt) + static_cast<uint64_t>(usage.ru_majflt);
         return true;
     }
 

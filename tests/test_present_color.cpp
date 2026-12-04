@@ -1,6 +1,8 @@
 // HDR output: present_color conversions, swapchain format choice, the XDisplay HDR decision, and on Vulkan
 // present_color.comp against the CPU reference plus the presenter conversion path.
 
+#include "check.hpp"
+#include "common/config.hpp"
 #include "xbox/d3d12/present_color.hpp"
 #include "xbox/d3d12/vk_present.hpp"
 #include "xbox/display_hdr.hpp"
@@ -15,18 +17,6 @@
 
 namespace
 {
-    int g_failures = 0;
-
-#define CHECK(expr)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(expr))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, __LINE__, #expr);                       \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
-
     namespace d3d = ame::xbox::d3d12;
     namespace xbox = ame::xbox;
     using d3d::Rgb;
@@ -246,12 +236,6 @@ namespace
 
     void testHdrDecision()
     {
-        CHECK(xbox::parseHdrMode(nullptr) == xbox::HdrMode::off);
-        CHECK(xbox::parseHdrMode("yes") == xbox::HdrMode::off);
-        CHECK(xbox::parseHdrMode("auto") == xbox::HdrMode::automatic);
-        CHECK(xbox::parseHdrMode("0") == xbox::HdrMode::off);
-        CHECK(xbox::parseHdrMode("1") == xbox::HdrMode::on);
-
         const auto l = xbox::parseHdrLuminance("0.005,800,400");
         CHECK(l && l->min_tone_map_luminance == 0.005f && l->max_tone_map_luminance == 800.0f &&
               l->max_full_frame_tone_map_luminance == 400.0f);
@@ -733,11 +717,8 @@ namespace
     bool testPresenter()
     {
         d3d::VkConfig cfg{};
-        if (const char* v = std::getenv("AME_VK_DEVICE"))
-        {
-            cfg.preferred_device = v;
-        }
-        cfg.validation = std::getenv("AME_VK_VALIDATION") && std::getenv("AME_VK_VALIDATION")[0] == '1';
+        cfg.preferred_device = ame::config().vk.device;
+        cfg.validation = ame::config().vk.validation;
         cfg.instance_extensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
         cfg.offscreen_surface = true;
         cfg.create_surface = [](VkInstance instance) {
@@ -819,10 +800,7 @@ namespace
     {
         std::string err;
         d3d::VkConfig cfg{};
-        if (const char* v = std::getenv("AME_VK_DEVICE"))
-        {
-            cfg.preferred_device = v;
-        }
+        cfg.preferred_device = ame::config().vk.device;
         auto vk = d3d::VkBackend::create(cfg, &err);
         if (!vk)
         {

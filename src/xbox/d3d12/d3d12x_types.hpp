@@ -1303,8 +1303,30 @@ namespace ame::xbox::d3d12
         kIndirectArgumentXboxDescriptorTable = 102,
         kIndirectArgumentXboxPipelineState = 103,
         kIndirectArgumentXboxDispatchX = 104,
-        kIndirectArgumentXboxDispatchSingle = 105,
+        kIndirectArgumentXboxDispatchSingle = 105, // = D3D12XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2
+        kIndirectArgumentXboxDpbbBreakBatch = 106,
+        kIndirectArgumentXboxDispatchMeshX = 107,
+        kIndirectArgumentXboxFlushPipelineX = 108,
+        kIndirectArgumentXboxComputeShaderLaunchParametersX = 109,
     };
+
+    struct DispatchXArguments // D3D12XBOX_DISPATCHX_ARGUMENTS
+    {
+        uint32_t thread_group_count_x;
+        uint32_t thread_group_count_y;
+        uint32_t thread_group_count_z;
+        uint32_t flags; // D3D12XBOX_DISPATCH_FLAGS
+    };
+    static_assert(sizeof(DispatchXArguments) == 16);
+
+    struct DispatchMeshXArguments // D3D12XBOX_DISPATCH_MESH_X_ARGUMENTS
+    {
+        uint32_t thread_group_count_x;
+        uint32_t reserved0;
+        uint32_t payload_addr_39_36; // Reserved1_And_PayloadAddr_39_36
+        uint32_t payload_addr_35_4;
+    };
+    static_assert(sizeof(DispatchMeshXArguments) == 16);
 
     struct IndirectArgumentDesc // D3D12_INDIRECT_ARGUMENT_DESC
     {
@@ -1415,6 +1437,187 @@ namespace ame::xbox::d3d12
     };
     static_assert(sizeof(PipelineStateFields) == 48);
     static_assert(offsetof(PipelineStateFields, packet) == 16);
+
+    // DXR structures as XboxBvhBuilder.dll takes them (d3d12_xs.h, "Raytracing" section).
+    enum : uint32_t // D3D12_RAYTRACING_GEOMETRY_TYPE
+    {
+        kRaytracingGeometryTypeTriangles = 0,
+        kRaytracingGeometryTypeProceduralPrimitiveAabbs = 1,
+    };
+
+    enum : uint32_t // D3D12_RAYTRACING_GEOMETRY_FLAGS
+    {
+        kRaytracingGeometryFlagOpaque = 0x1,
+        kRaytracingGeometryFlagNoDuplicateAnyhitInvocation = 0x2,
+    };
+
+    enum : uint32_t // D3D12_RAYTRACING_INSTANCE_FLAGS
+    {
+        kRaytracingInstanceFlagTriangleCullDisable = 0x1,
+        kRaytracingInstanceFlagTriangleFrontCounterclockwise = 0x2,
+        kRaytracingInstanceFlagForceOpaque = 0x4,
+        kRaytracingInstanceFlagForceNonOpaque = 0x8,
+        kRaytracingInstanceFlagXboxTapuMask = 0xC0, // D3D12XBOX_RAYTRACING_INSTANCE_FLAG_TAPU4 / TAPU16
+    };
+
+    enum : uint32_t // D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS
+    {
+        kRaytracingBuildFlagAllowUpdate = 0x01,
+        kRaytracingBuildFlagAllowCompaction = 0x02,
+        kRaytracingBuildFlagPreferFastTrace = 0x04,
+        kRaytracingBuildFlagPreferFastBuild = 0x08,
+        kRaytracingBuildFlagMinimizeMemory = 0x10,
+        kRaytracingBuildFlagPerformUpdate = 0x20,
+        kRaytracingBuildFlagXboxDehydrate = 0x40000000,
+    };
+
+    enum : uint32_t // D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE
+    {
+        kRaytracingCopyModeClone = 0x0,
+        kRaytracingCopyModeCompact = 0x1,
+        kRaytracingCopyModeVisualizationDecodeForTools = 0x2,
+        kRaytracingCopyModeSerialize = 0x3,
+        kRaytracingCopyModeDeserialize = 0x4,
+    };
+
+    enum : uint32_t // D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE
+    {
+        kRaytracingTypeTopLevel = 0x0,
+        kRaytracingTypeBottomLevel = 0x1,
+    };
+
+    enum : uint32_t // D3D12_ELEMENTS_LAYOUT
+    {
+        kElementsLayoutArray = 0x0,
+        kElementsLayoutArrayOfPointers = 0x1,
+    };
+
+    enum : uint32_t // D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE
+    {
+        kRaytracingPostbuildCompactedSize = 0x0,
+        kRaytracingPostbuildToolsVisualization = 0x1,
+        kRaytracingPostbuildSerialization = 0x2,
+        kRaytracingPostbuildCurrentSize = 0x3,
+        kRaytracingPostbuildXboxOfflineStatistics = 0x10,
+    };
+
+    constexpr uint64_t kRaytracingAccelerationStructureByteAlignment = 256;
+
+    struct GpuVaAndStride // D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE
+    {
+        GpuVa start_address;
+        uint64_t stride_in_bytes;
+    };
+    static_assert(sizeof(GpuVaAndStride) == 16);
+
+    struct RaytracingGeometryTrianglesDesc // D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC
+    {
+        GpuVa transform3x4;
+        uint32_t index_format;  // DXGI_FORMAT
+        uint32_t vertex_format; // DXGI_FORMAT
+        uint32_t index_count;
+        uint32_t vertex_count;
+        GpuVa index_buffer;
+        GpuVaAndStride vertex_buffer;
+    };
+    static_assert(sizeof(RaytracingGeometryTrianglesDesc) == 48);
+    static_assert(offsetof(RaytracingGeometryTrianglesDesc, index_buffer) == 24);
+    static_assert(offsetof(RaytracingGeometryTrianglesDesc, vertex_buffer) == 32);
+
+    struct RaytracingGeometryAabbsDesc // D3D12_RAYTRACING_GEOMETRY_AABBS_DESC
+    {
+        uint64_t aabb_count;
+        GpuVaAndStride aabbs;
+    };
+    static_assert(sizeof(RaytracingGeometryAabbsDesc) == 24);
+
+    struct RaytracingGeometryDesc // D3D12_RAYTRACING_GEOMETRY_DESC
+    {
+        uint32_t type;  // D3D12_RAYTRACING_GEOMETRY_TYPE
+        uint32_t flags; // D3D12_RAYTRACING_GEOMETRY_FLAGS
+        union
+        {
+            RaytracingGeometryTrianglesDesc triangles;
+            RaytracingGeometryAabbsDesc aabbs;
+        };
+    };
+    static_assert(sizeof(RaytracingGeometryDesc) == 56);
+    static_assert(offsetof(RaytracingGeometryDesc, triangles) == 8);
+
+    struct RaytracingInstanceDesc // D3D12_RAYTRACING_INSTANCE_DESC
+    {
+        float transform[3][4];
+        uint32_t instance_id_and_mask;                // InstanceID : 24, InstanceMask : 8
+        uint32_t contribution_to_hit_group_and_flags; // InstanceContributionToHitGroupIndex : 24, Flags : 8
+        GpuVa acceleration_structure;
+    };
+    static_assert(sizeof(RaytracingInstanceDesc) == 64);
+    static_assert(offsetof(RaytracingInstanceDesc, instance_id_and_mask) == 48);
+    static_assert(offsetof(RaytracingInstanceDesc, acceleration_structure) == 56);
+
+    struct BuildRaytracingAccelerationStructureInputs // D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS
+    {
+        uint32_t type;  // D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE
+        uint32_t flags; // D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS
+        uint32_t num_descs;
+        uint32_t descs_layout; // D3D12_ELEMENTS_LAYOUT
+        // InstanceDescs (a GPU VA) for a TLAS; pGeometryDescs or ppGeometryDescs (CPU pointers) for a BLAS.
+        uint64_t descs;
+    };
+    static_assert(sizeof(BuildRaytracingAccelerationStructureInputs) == 24);
+    static_assert(offsetof(BuildRaytracingAccelerationStructureInputs, descs) == 16);
+
+    struct BuildRaytracingAccelerationStructureDesc // D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC
+    {
+        GpuVa dest_acceleration_structure_data;
+        BuildRaytracingAccelerationStructureInputs inputs;
+        GpuVa source_acceleration_structure_data;
+        GpuVa scratch_acceleration_structure_data;
+    };
+    static_assert(sizeof(BuildRaytracingAccelerationStructureDesc) == 48);
+    static_assert(offsetof(BuildRaytracingAccelerationStructureDesc, source_acceleration_structure_data) == 32);
+
+    struct RaytracingPostbuildInfoDesc // D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC
+    {
+        GpuVa dest_buffer;
+        uint32_t info_type; // D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE
+        uint32_t pad;
+    };
+    static_assert(sizeof(RaytracingPostbuildInfoDesc) == 16);
+
+    struct RaytracingPrebuildInfo // D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO
+    {
+        uint64_t result_data_max_size_in_bytes;
+        uint64_t scratch_data_size_in_bytes;
+        uint64_t update_scratch_data_size_in_bytes;
+    };
+    static_assert(sizeof(RaytracingPrebuildInfo) == 24);
+
+    struct RaytracingPostbuildSerializationDesc // ..._POSTBUILD_INFO_SERIALIZATION_DESC
+    {
+        uint64_t serialized_size_in_bytes;
+        uint64_t num_bottom_level_acceleration_structure_pointers;
+    };
+    static_assert(sizeof(RaytracingPostbuildSerializationDesc) == 16);
+
+    struct XdxrStreamDesc // D3D12XBOX_XDXR_STREAM_DESC
+    {
+        uint64_t size_in_bytes;
+        uint64_t xdxr_stream_desc; // const void*
+    };
+    static_assert(sizeof(XdxrStreamDesc) == 16);
+
+    struct BuildRaytracingAccelerationStructureBatchedDesc2 // D3D12XBOX_..._BATCHED_DESC2
+    {
+        BuildRaytracingAccelerationStructureDesc desc;
+        uint32_t num_postbuild_info_descs;
+        uint32_t pad;
+        uint64_t postbuild_info_descs; // const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*
+        XdxrStreamDesc extra_options;
+    };
+    static_assert(sizeof(BuildRaytracingAccelerationStructureBatchedDesc2) == 80);
+    static_assert(offsetof(BuildRaytracingAccelerationStructureBatchedDesc2, num_postbuild_info_descs) == 48);
+    static_assert(offsetof(BuildRaytracingAccelerationStructureBatchedDesc2, postbuild_info_descs) == 56);
 
     // CBV descriptors as the inline CreateConstantBufferView writes them (RDNA2 V#, 16-byte stride).
     constexpr uint64_t kCbvNativeFormat = 0x0002403C00000000ull; // D3D12XBOX_DESCRIPTOR_CONSTANT_BUFFER_VIEW_NATIVE_FORMAT

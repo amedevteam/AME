@@ -1,7 +1,9 @@
 #include "apps/dev/diff_shaders.hpp"
 
+#include "common/config.hpp"
 #include "apps/dev/diff_runner.hpp"
 #include "apps/dev/shader_archive.hpp"
+#include "common/log.hpp"
 #include "shader/compiler.hpp"
 #include "shader/dxbc.hpp"
 #include "shader/lane_analysis.hpp"
@@ -36,7 +38,7 @@ namespace ame::dev
         // Loop turns per invocation when AME_SHADER_LOOP_BUDGET is not set: random inputs can keep a search loop
         // from ever finding its exit, and the translator's own default lets such a dispatch run for too long.
         constexpr const char* kLoopBudgetEnv = "AME_SHADER_LOOP_BUDGET";
-        constexpr const char* kDefaultLoopBudget = "65536";
+        constexpr uint32_t kDefaultLoopBudget = 65536;
 
         enum class Result : uint8_t
         {
@@ -88,6 +90,10 @@ namespace ame::dev
             // Candidate: the wave64 program in two banks of 32 lanes (as on the RTX), not per thread; the reference
             // keeps 64-wide subgroups, so this needs the Radeon.
             bool dual_bank{false};
+            // Candidate: the wave64 program in TIR on 32-wide subgroups, each wave split in two (as on the RTX);
+            // the reference keeps 64-wide subgroups where the device has them.
+            bool split{false};
+            bool recipes{true}; // the built-in inputs of known programs (kRecipes)
         };
 
         using Job = DiffJob;
@@ -102,14 +108,70 @@ namespace ame::dev
             size_t compared_dwords{0};
             size_t written_dwords{0}; // of those, the ones the reference changed
             DiffDifference diff{};
+            std::string_view recipe{}; // the built-in inputs the runs used
         };
 
+        // Inputs found by reading each program's disassembly (shader-info) that make its output independent of the
+        // order its waves run in, in diff-rt's --groups / --patch syntax. The first entry whose name is in the
+        // program's name applies.
+        struct Recipe
+        {
+            std::string_view program;
+            std::string_view args;
+        };
+        constexpr Recipe kRecipes[] = {
+            // In-place backward compaction: b0 word 8 counts the records (1024 per loop turn); lane t of turn k moves
+            // b2[s - 1024k - t] (0xFFFFFFFF: no record) to b2[s - base - rank], s = b1 word 2 * word 3 - 1, where
+            // base is the wave's LDS ds_add_rtn result and so follows the order the waves run in. One workgroup
+            // (they all compact the same records); s = 4095 keeps 4 turns of loads in bounds, and every 64-record
+            // block the same (lane numbers, the turn in bits 8+, 20 lanes without a record) so that the order of
+            // the blocks does not show.
+            {"CS_CompactVectorizedClassification_9bab7524",
+             "--groups 1x1x1 --patch 0:32=4096 --patch 1:8=1024,4 --patch 2:0@4=#%64|#/1024<<8 --patch "
+             "2:4@16=0xffffffff --patch 2:40@256=0xffffffff,0xffffffff,0xffffffff --patch 2:200@256=0xffffffff"},
+            // Same layout as the 9bab7524 one.
+            {"CS_CompactVectorizedClassification_92c2c97a",
+             "--groups 1x1x1 --patch 0:32=4096 --patch 1:8=1024,4 --patch 2:0@4=#%64|#/1024<<8 --patch "
+             "2:4@16=0xffffffff --patch 2:40@256=0xffffffff,0xffffffff,0xffffffff --patch 2:200@256=0xffffffff"},
+        };
+
+        // The recipe's workgroups and patches for `name`, or else none and the command line's workgroups; false on
+        // a recipe that does not parse.
+        bool recipeInputs(const Options& opt, std::string_view name, std::array<uint32_t, 3>& groups,
+                          std::vector<DiffPatch>& patches, std::string_view& recipe)
+        {
+            groups = opt.groups;
+            if (!opt.recipes) return true;
+            for (const Recipe& r : kRecipes)
+            {
+                if (name.find(r.program) == std::string_view::npos) continue;
+                recipe = r.args;
+                std::string_view rest = r.args;
+                while (!rest.empty())
+                {
+                    const size_t a_end = rest.find(' ');
+                    if (a_end == std::string_view::npos) return false;
+                    const std::string_view arg = rest.substr(0, a_end);
+                    rest = rest.substr(a_end + 1);
+                    const size_t v_end = rest.find(' ');
+                    const std::string_view v = rest.substr(0, v_end);
+                    rest = v_end == std::string_view::npos ? std::string_view{} : rest.substr(v_end + 1);
+                    const bool ok = arg == "--groups"  ? parseDiffGroups(v, groups)
+                                    : arg == "--patch" ? parseDiffPatch(v, patches.emplace_back())
+                                                       : false;
+                    if (!ok) return false;
+                }
+                return true;
+            }
+            return true;
+        }
+
         // False (with `r` filled in) when the run did not produce outputs.
-        bool runOnce(DiffRunner& runner, DiffRunner::Env& env, const DiffRunner::Pipeline& pipeline, const Options& opt,
-                     std::vector<DiffOutput>& outputs, ProgramResult& r)
+        bool runOnce(DiffRunner& runner, DiffRunner::Env& env, const DiffRunner::Pipeline& pipeline,
+                     const std::array<uint32_t, 3>& groups, std::vector<DiffOutput>& outputs, ProgramResult& r)
         {
             std::string err;
-            switch (runner.run(env, pipeline, opt.groups, kDispatchTimeoutNs, outputs, &err))
+            switch (runner.run(env, pipeline, groups, kDispatchTimeoutNs, outputs, &err))
             {
             case DiffRunStatus::ok: return true;
             case DiffRunStatus::timeout: r.result = Result::timeout; break;
@@ -156,6 +218,11 @@ namespace ame::dev
             {
                 features.subgroup64 = false;
             }
+            else if (opt.split)
+            {
+                features.subgroup64 = false;
+                features.per_thread = true;
+            }
             else
             {
                 features.per_thread = true;
@@ -173,13 +240,16 @@ namespace ame::dev
                                  : reference->spirv.dual_bank ? "dual_bank"
                                  : reference->spirv.half_wave ? "half_wave"
                                                               : "native";
+            const bool split_ok = candidate->spirv.tir && candidate->spirv.simt && candidate->spirv.subgroup_size == 32u;
             if (opt.dual_bank ? !candidate->spirv.dual_bank || reference->spirv.subgroup_size != 64u
+                : opt.split   ? !split_ok
                               : !candidate->spirv.per_thread && !candidate->spirv.simt)
             {
                 r.result = Result::not_per_thread;
                 return r;
             }
             r.candidate_layout = opt.dual_bank ? "dual_bank"
+                                 : opt.split   ? "tir_split"
                                  : candidate->spirv.tir ? (candidate->spirv.simt ? "tir_subgroup" : "tir_per_thread")
                                  : candidate->spirv.simt ? "simt"
                                                          : "per_thread";
@@ -192,12 +262,18 @@ namespace ame::dev
 
             // Both translations come from one resource analysis, so one environment serves both.
             DiffEnvLayout layout{};
+            std::array<uint32_t, 3> groups{};
+            if (!recipeInputs(opt, job.name, groups, layout.patches, r.recipe))
+            {
+                r.reason = "bad recipe: " + std::string(r.recipe);
+                return r;
+            }
             if (opt.partial_limits)
             {
                 for (size_t c = 0; c < 3u; ++c)
                 {
                     const uint32_t ws = std::max<uint32_t>(1u, job.program.threadgroup_size[c]);
-                    layout.thread_limits[c] = opt.groups[c] * ws - ws / 2u;
+                    layout.thread_limits[c] = groups[c] * ws - ws / 2u;
                 }
             }
             const auto env = runner.createEnv(reference->plan, opt.seed ^ job.code_hash, layout, &err);
@@ -227,7 +303,7 @@ namespace ame::dev
             std::vector<DiffOutput> out_a;
             std::vector<DiffOutput> out_b;
             std::vector<DiffOutput> again;
-            if (!runOnce(runner, *env, *pipe_a, opt, out_a, r) || !runOnce(runner, *env, *pipe_b, opt, out_b, r))
+            if (!runOnce(runner, *env, *pipe_a, groups, out_a, r) || !runOnce(runner, *env, *pipe_b, groups, out_b, r))
             {
                 return r;
             }
@@ -240,7 +316,7 @@ namespace ame::dev
             {
                 for (const bool is_reference : {true, false})
                 {
-                    if (!runOnce(runner, *env, is_reference ? *pipe_a : *pipe_b, opt, again, r))
+                    if (!runOnce(runner, *env, is_reference ? *pipe_a : *pipe_b, groups, again, r))
                     {
                         return r;
                     }
@@ -304,39 +380,9 @@ namespace ame::dev
             return buf;
         }
 
-        template <typename T>
-        bool parseNumber(std::string_view s, T& out)
-        {
-            const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
-            return ec == std::errc{} && end == s.data() + s.size();
-        }
-
-        // "N" (N x 1 x 1) or "XxYxZ".
-        bool parseGroups(std::string_view s, std::array<uint32_t, 3>& groups)
-        {
-            groups = {1, 1, 1};
-            for (size_t i = 0; i < 3; ++i)
-            {
-                const size_t x = s.find('x');
-                if (!parseNumber(s.substr(0, x), groups[i]) || groups[i] == 0u)
-                {
-                    return false;
-                }
-                if (x == std::string_view::npos)
-                {
-                    return true;
-                }
-                s = s.substr(x + 1);
-            }
-            return false;
-        }
-
         std::optional<int> parseOptions(int argc, char** argv, Options& opt)
         {
-            if (const char* env = std::getenv("AME_VK_DEVICE"); env != nullptr && env[0] != '\0')
-            {
-                opt.device = env;
-            }
+            opt.device = ame::config().vk.device;
             for (int a = 2; a < argc; ++a)
             {
                 const std::string_view arg = argv[a];
@@ -369,6 +415,14 @@ namespace ame::dev
                 {
                     opt.dual_bank = true;
                 }
+                else if (arg == "--split")
+                {
+                    opt.split = true;
+                }
+                else if (arg == "--no-recipes")
+                {
+                    opt.recipes = false;
+                }
                 else if (arg == "--name" || arg == "--names" || arg == "--device" || arg == "--out" ||
                          arg == "--dump-dir")
                 {
@@ -384,9 +438,9 @@ namespace ame::dev
                 {
                     const char* v = value();
                     if (v == nullptr) return 1;
-                    const bool ok = arg == "--seed" ? parseNumber(v, opt.seed)
-                                    : arg == "--groups" ? parseGroups(v, opt.groups)
-                                                        : parseNumber(v, opt.jobs);
+                    const bool ok = arg == "--seed" ? parseDiffNumber(v, opt.seed)
+                                    : arg == "--groups" ? parseDiffGroups(v, opt.groups)
+                                                        : parseDiffNumber(v, opt.jobs);
                     if (!ok)
                     {
                         std::fprintf(stderr, "error: bad value '%s' for %.*s\n", v, int(arg.size()), arg.data());
@@ -441,7 +495,7 @@ namespace ame::dev
               << (features.texel_buffers ? "true" : "false") << ",\n  \"seed\": " << opt.seed << ", \"groups\": ["
               << opt.groups[0] << ", " << opt.groups[1] << ", " << opt.groups[2] << "], \"self_check\": "
               << (opt.self_check ? "true" : "false") << ", \"no_contraction\": " << (opt.no_contraction ? "true" : "false")
-              << ", \"loop_budget\": \"" << jsonEscape(std::getenv(kLoopBudgetEnv))
+              << ", \"loop_budget\": \"" << ame::config().shader.loop_budget
               << "\",\n  \"programs\": " << programs << ", \"unique_programs\": " << jobs.size() << ",\n  \"counts\": {";
             for (size_t i = 0; i < kResultCount; ++i)
             {
@@ -468,6 +522,10 @@ namespace ame::dev
                 if (!r.reason.empty())
                 {
                     o << ", \"reason\": \"" << jsonEscape(r.reason) << "\"";
+                }
+                if (!r.recipe.empty())
+                {
+                    o << ", \"recipe\": \"" << jsonEscape(r.recipe) << "\"";
                 }
                 if (r.result == Result::identical || r.result == Result::different)
                 {
@@ -502,7 +560,7 @@ namespace ame::dev
                      "  --jobs N, -j N        translation and driver compile threads (default: up to 8); dispatches\n"
                      "                        are serialized\n"
                      "  --out FILE            write the JSON report to FILE\n"
-                     "  --groups N|XxYxZ      workgroups to dispatch (default 2)\n"
+                     "  --groups N|XxYxZ      workgroups to dispatch (default 2; a recipe sets its own)\n"
                      "  --seed N              seed of the resource contents (default 1)\n"
                      "  --no-self-check       do not run each model twice to rule out results that vary by themselves\n"
                      "  --no-contraction      decorate every float add / sub / mul NoContraction in both modules\n"
@@ -510,11 +568,15 @@ namespace ame::dev
                      "                        half (default: every lane runs)\n"
                      "  --dual-bank           compare wave64 programs with 64-wide subgroups against their two-bank\n"
                      "                        form with 32-wide subgroups (the RTX form); needs 64-wide subgroups\n"
+                     "  --split               compare wave64 programs against their TIR form on 32-wide subgroups, each\n"
+                     "                        wave split in two (the RTX form; with AME_SHADER_IR_CS=1)\n"
                      "  --dump-dir DIR        write both runs' resources, both modules and the disassembly of each\n"
                      "                        differing program to DIR/<code hash>/\n"
+                     "  --no-recipes          ignore the built-in inputs (workgroups, resource patches) of known\n"
+                     "                        programs\n"
                      "\n"
                      "A dispatch gets %u s; a timeout or a lost device ends the run, and the remaining programs are\n"
-                     "reported as not-run. %s is set to %s unless the environment sets it.\n",
+                     "reported as not-run. %s is set to %u unless the environment sets it.\n",
                      argv0, unsigned(kDispatchTimeoutNs / 1'000'000'000ull), kLoopBudgetEnv, kDefaultLoopBudget);
     }
 
@@ -525,7 +587,11 @@ namespace ame::dev
         {
             return *rc;
         }
-        setenv(kLoopBudgetEnv, kDefaultLoopBudget, 0);
+        ConfigOverride settings;
+        if (!settings->isSet(kLoopBudgetEnv))
+        {
+            settings->shader.loop_budget = kDefaultLoopBudget;
+        }
 
         size_t programs = 0;
         const auto jobs = loadDiffJobs(opt.input, opt.name_filter, opt.names_file, shader::HwStage::cs, programs);
@@ -543,9 +609,9 @@ namespace ame::dev
         const shader::TargetFeatures features = runner->targetFeatures();
         std::printf("Device: %s (64-wide subgroups: %s, texel buffers: %s)\n", runner->deviceName().c_str(),
                     features.subgroup64 ? "yes" : "no", features.texel_buffers ? "yes" : "no");
-        std::printf("Compute programs: %zu, %zu distinct by code; seed %" PRIu64 ", %ux%ux%u workgroups, loop budget %s\n",
+        std::printf("Compute programs: %zu, %zu distinct by code; seed %" PRIu64 ", %ux%ux%u workgroups, loop budget %u\n",
                     programs, jobs->size(), opt.seed, opt.groups[0], opt.groups[1], opt.groups[2],
-                    std::getenv(kLoopBudgetEnv));
+                    ame::config().shader.loop_budget);
         std::fflush(stdout);
 
         std::vector<ProgramResult> results(jobs->size());
@@ -650,6 +716,7 @@ namespace ame::dev
         if (!runner->usable())
         {
             // The device may still be busy with the dispatch that hung; tearing it down could wait on that forever.
+            log::flush();
             std::fflush(stdout);
             std::fflush(stderr);
             std::_Exit(2);

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "common/config.hpp"
+#include "nt/guest_clock.hpp"
+
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -41,16 +44,10 @@ namespace ame::nt
     // that thread, so this only delays it; once the work is done its ticks count again and a real hang still fires.
     namespace watchdog_hold
     {
-        using Clock = std::chrono::steady_clock;
+        // Guest time: the watchdog counts its ticks with QueryPerformanceCounter, and none pass while it is paused.
+        using Clock = GuestClock;
 
-        // AME_WATCHDOG: hold (default) = hold the watchdog while work is in flight, off = always hold it,
-        // normal = leave it alone.
-        enum class Mode
-        {
-            normal,
-            hold,
-            off,
-        };
+        using Mode = WatchdogMode;
         Mode modeFromEnv() noexcept;
         const char* modeName(Mode m) noexcept;
 

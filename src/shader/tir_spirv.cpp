@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // TIR -> SPIR-V. Values are SPIR-V ids; a value used in another block than its own, and every phi, goes through a
@@ -268,6 +269,58 @@ namespace ame::shader::tir
                 return id;
             }
 
+            uint32_t accelerationStructureType()
+            {
+                if (ty_accel_ == 0u)
+                {
+                    requireCap(spv::CapabilityRayQueryKHR);
+                    extensions_.insert("SPV_KHR_ray_query");
+                    ty_accel_ = allocId();
+                    pushInst(types_consts_, spv::OpTypeAccelerationStructureKHR, {ty_accel_});
+                }
+                return ty_accel_;
+            }
+
+            // The Private OpTypeRayQueryKHR variable of a query slot (rq_trace / rq_get `a`).
+            uint32_t rayQueryVar(uint32_t slot)
+            {
+                if (const auto it = ray_queries_.find(slot); it != ray_queries_.end()) return it->second;
+                accelerationStructureType();
+                if (ty_ray_query_ == 0u)
+                {
+                    ty_ray_query_ = allocId();
+                    pushInst(types_consts_, spv::OpTypeRayQueryKHR, {ty_ray_query_});
+                }
+                const uint32_t id = allocId();
+                declareVar(id, spv::StorageClassPrivate, ty_ray_query_, "ray_query");
+                addEntryInterface(id);
+                ray_queries_.emplace(slot, id);
+                return id;
+            }
+
+            // Private bool of a query slot: rq_trace / rq_init initialized it (their predicate held and the TLAS
+            // address was in the acceleration structure table). Every other query op is skipped while it is false,
+            // since OpConvertUToAccelerationStructureKHR of 0 need not be a structure a query can trace.
+            uint32_t rayQueryValidVar(uint32_t slot)
+            {
+                if (const auto it = ray_query_valid_.find(slot); it != ray_query_valid_.end()) return it->second;
+                const uint32_t id = allocId();
+                pushInst(types_consts_, spv::OpVariable,
+                         {typePtr(spv::StorageClassPrivate, ty_bool_), id, spv::StorageClassPrivate, const_false_});
+                emitName(id, "ray_query_valid");
+                addEntryInterface(id);
+                ray_query_valid_.emplace(slot, id);
+                return id;
+            }
+
+            // The condition under which query op `in` (operand 0 its predicate) runs.
+            uint32_t rayQueryActive(const Inst& in)
+            {
+                const uint32_t pred = isTrue(in.operands[0]) ? 0u : value(in.operands[0]);
+                const uint32_t valid = emitLoad(ty_bool_, rayQueryValidVar(in.a));
+                return pred == 0u ? valid : emitBinop(spv::OpLogicalAnd, ty_bool_, pred, valid);
+            }
+
             // The SPIR-V id of `v` in the code being emitted.
             uint32_t value(uint32_t v)
             {
@@ -397,9 +450,9 @@ namespace ame::shader::tir
 
             // The emitter's emitAtomicRmw for kinds that are one instruction: device scope, acquire / release on
             // buffer memory, relaxed on image memory.
-            uint32_t atomicRmw(uint32_t kind, uint32_t ptr, bool image_mem, uint32_t val, uint32_t cmp)
+            uint32_t atomicRmw(uint32_t kind, uint32_t ptr, bool image_mem, uint32_t val, uint32_t cmp, uint32_t ity = 0u)
             {
-                const uint32_t u32 = typeId(kU32);
+                const uint32_t u32 = ity != 0u ? ity : typeId(kU32);
                 const uint32_t scope = constU32(spv::ScopeDevice);
                 const uint32_t sem = constU32(image_mem ? 0u : (spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask));
                 const uint32_t sem_load = constU32(image_mem ? 0u : (spv::MemorySemanticsAcquireMask | spv::MemorySemanticsUniformMemoryMask));
@@ -470,39 +523,28 @@ namespace ame::shader::tir
                     define(v, ops[1]);
                     return true;
                 }
+                case Op::rdna_f32:
+                {
+                    std::array<uint32_t, 3> a{};
+                    for (size_t i = 0; i < in.operands.size(); ++i) a[i] = value(in.operands[i]);
+                    const auto op = static_cast<RdnaF32>(in.a);
+                    if (in.operands.size() == 1u) define(v, emitRdnaF32(op, {a[0]}));
+                    else if (in.operands.size() == 2u) define(v, emitRdnaF32(op, {a[0], a[1]}));
+                    else define(v, emitRdnaF32(op, {a[0], a[1], a[2]}));
+                    return true;
+                }
                 case Op::mul_legacy:
                 {
-                    // (a == 0 || b == 0) ? +0 : a * b, as the emitter's emitMulLegacyF32; the compare of a nonzero
-                    // constant operand is false and left out.
-                    const uint32_t f32 = typeId(kF32);
-                    const uint32_t bty = typeId(kB1);
-                    const uint32_t zero = constBits(kF32, 0u);
-                    uint32_t either = 0;
-                    bool const_zero = false;
+                    // A constant zero factor makes it +0; otherwise the emitter's rdna_mul_legacy_f32.
                     for (const uint32_t o : in.operands)
                     {
-                        if (const auto k = fn_.constBits(o))
+                        if (const auto k = fn_.constBits(o); k && (*k & 0x7FFFFFFFu) == 0u)
                         {
-                            if ((*k & 0x7FFFFFFFu) == 0u) const_zero = true;
-                            continue;
+                            define(v, constBits(kF32, 0u));
+                            return true;
                         }
-                        const uint32_t eq = emitBinop(spv::OpFOrdEqual, bty, value(o), zero);
-                        either = either == 0u ? eq : emitBinop(spv::OpLogicalOr, bty, either, eq);
                     }
-                    if (const_zero)
-                    {
-                        define(v, zero);
-                        return true;
-                    }
-                    const uint32_t prod = emitBinop(spv::OpFMul, f32, value(in.operands[0]), value(in.operands[1]));
-                    if (either == 0u)
-                    {
-                        define(v, prod);
-                        return true;
-                    }
-                    const uint32_t id = allocId();
-                    pushInst(body_, spv::OpSelect, {f32, id, either, zero, prod});
-                    define(v, id);
+                    define(v, emitRdnaF32(RdnaF32::mul_legacy, {value(in.operands[0]), value(in.operands[1])}));
                     return true;
                 }
                 case Op::user_data:
@@ -651,6 +693,7 @@ namespace ame::shader::tir
                     const DescriptorInfo& d = descriptors_.at(in.a);
                     BufRef buf{};
                     buf.var = d.var;
+                    buf.binding = in.a;
                     buf.non_uniform = (in.d & kNonUniform) != 0u;
                     const size_t array_operand = in.op == Op::typed_load ? 4u : 8u;
                     const uint32_t array_index = in.operands.size() > array_operand ? value(in.operands[array_operand]) : 0u;
@@ -779,7 +822,8 @@ namespace ame::shader::tir
             uint32_t laneId()
             {
                 const uint32_t var = builtinVar(local_index_var_, spv::BuiltInLocalInvocationIndex, kU32, "gl_LocalInvocationIndex");
-                return emitBinop(spv::OpBitwiseAnd, typeId(kU32), emitLoad(typeId(kU32), var), constU32(31u));
+                return emitBinop(spv::OpBitwiseAnd, typeId(kU32), emitLoad(typeId(kU32), var),
+                                 constU32(opts_.wave32 ? 31u : 63u));
             }
 
             uint32_t ldsVar()
@@ -806,6 +850,14 @@ namespace ame::shader::tir
                 return access(typePtr(spv::StorageClassWorkgroup, u32), var, {safe});
             }
 
+            // What an access at dword `idx` reads: `value` in range, 0 past the allocation. Nothing zeroes the spare
+            // dwords (Workgroup memory starts undefined) and every out-of-range access of the workgroup shares them.
+            uint32_t ldsReadResult(uint32_t idx, uint32_t value)
+            {
+                const uint32_t oob = emitBinop(spv::OpUGreaterThanEqual, typeId(kB1), idx, constU32(lds_dwords_));
+                return emitSelect(typeId(kU32), oob, constU32(0u), value);
+            }
+
             uint32_t composite(Type t, const std::vector<uint32_t>& comps)
             {
                 if (comps.size() == 1u) return comps[0];
@@ -813,6 +865,51 @@ namespace ame::shader::tir
                 ops.insert(ops.end(), comps.begin(), comps.end());
                 pushInst(body_, spv::OpCompositeConstruct, ops);
                 return ops[1];
+            }
+
+            void workgroupBarrier()
+            {
+                pushInst(body_, spv::OpControlBarrier,
+                         {constU32(spv::ScopeWorkgroup), constU32(spv::ScopeWorkgroup),
+                          constU32(spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask)});
+            }
+
+            // The slots of Op::xchg: two sets of one per invocation of the workgroup (whole waves).
+            uint32_t xchgSlots() const
+            {
+                const uint32_t n = std::max<uint32_t>(1u, opts_.workgroup_size[0]) *
+                                   std::max<uint32_t>(1u, opts_.workgroup_size[1]) *
+                                   std::max<uint32_t>(1u, opts_.workgroup_size[2]);
+                return (n + 63u) & ~63u;
+            }
+            // The most exchanges one barrier serves: adjacent ones in a block, as far as 8 KiB of slots allow.
+            uint32_t xchgGroup()
+            {
+                if (xchg_group_ != 0u) return xchg_group_;
+                uint32_t longest = 1u;
+                for (const Block& blk : fn_.blocks)
+                {
+                    if (!blk.reachable) continue;
+                    uint32_t run = 0u;
+                    for (const uint32_t v : blk.insts)
+                    {
+                        run = fn_.at(v).op == Op::xchg ? run + 1u : 0u;
+                        longest = std::max(longest, run);
+                    }
+                }
+                xchg_group_ = std::clamp<uint32_t>(std::min<uint32_t>(longest, 8192u / (8u * xchgSlots())), 1u, 8u);
+                return xchg_group_;
+            }
+            uint32_t xchgVar()
+            {
+                if (xchg_var_ != 0u) return xchg_var_;
+                const uint32_t arr = typeArray(typeId(kU32), 2u * xchgGroup() * xchgSlots());
+                xchg_var_ = allocId();
+                pushInst(types_consts_, spv::OpVariable, {typePtr(spv::StorageClassWorkgroup, arr), xchg_var_, spv::StorageClassWorkgroup});
+                emitName(xchg_var_, "wave_xchg");
+                addEntryInterface(xchg_var_);
+                xchg_turn_var_ = functionVar(kU32);
+                return xchg_var_;
             }
 
             uint32_t subgroupScope()
@@ -845,7 +942,11 @@ namespace ame::shader::tir
                     Guard guard{};
                     const bool g = openGuard(in.operands[0], guard, in.type);
                     std::vector<uint32_t> comps;
-                    for (size_t i = 1; i < in.operands.size(); ++i) comps.push_back(emitLoad(u32, ldsPtr(value(in.operands[i]), false)));
+                    for (size_t i = 1; i < in.operands.size(); ++i)
+                    {
+                        const uint32_t idx = value(in.operands[i]);
+                        comps.push_back(ldsReadResult(idx, emitLoad(u32, ldsPtr(idx, false))));
+                    }
                     const uint32_t r = composite(in.type, comps);
                     define(v, g ? closeGuard(guard, r) : r);
                     return true;
@@ -867,7 +968,8 @@ namespace ame::shader::tir
                     prefetch(in);
                     Guard guard{};
                     const bool g = openGuard(in.operands[0], guard, kU32);
-                    const uint32_t ptr = ldsPtr(value(in.operands[1]), true);
+                    const uint32_t idx = value(in.operands[1]);
+                    const uint32_t ptr = ldsPtr(idx, true);
                     const uint32_t scope = constU32(spv::ScopeWorkgroup);
                     const uint32_t none = constU32(spv::MemorySemanticsMaskNone);
                     const uint32_t id = allocId();
@@ -896,7 +998,8 @@ namespace ame::shader::tir
                     {
                         pushInst(body_, opcode, {u32, id, ptr, scope, none, value(in.operands[2])});
                     }
-                    define(v, g ? closeGuard(guard, id) : id);
+                    const uint32_t old_val = ldsReadResult(idx, id);
+                    define(v, g ? closeGuard(guard, old_val) : old_val);
                     return true;
                 }
                 case Op::exit_unless:
@@ -912,12 +1015,59 @@ namespace ame::shader::tir
                     current_label_ = merge_lbl;
                     return true;
                 }
-                case Op::barrier:
-                    pushInst(body_, spv::OpControlBarrier,
-                             {constU32(spv::ScopeWorkgroup), constU32(spv::ScopeWorkgroup),
-                              constU32(spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask)});
+                case Op::barrier: workgroupBarrier(); return true;
+                case Op::xchg:
+                {
+                    // Adjacent exchanges (tir::splitWave64 groups those that do not depend on one another) publish
+                    // their values together, around one barrier, each in a slot set of its own. Two groups of sets
+                    // used in turn: a subgroup writing exchange k's has passed the barrier of exchange k - 1, which
+                    // the other one reached after reading exchange k - 2's from the same group.
+                    if (xchg_done_.contains(v)) return true;
+                    const auto& list = fn_.blocks[in.block].insts;
+                    auto at = std::find(list.begin(), list.end(), v);
+                    std::vector<uint32_t> group;
+                    for (; at != list.end() && fn_.at(*at).op == Op::xchg && group.size() < xchgGroup(); ++at)
+                    {
+                        const Inst& x = fn_.at(*at);
+                        if (std::find(group.begin(), group.end(), x.operands[0]) != group.end() ||
+                            std::find(group.begin(), group.end(), x.operands[1]) != group.end())
+                        {
+                            break;
+                        }
+                        group.push_back(*at);
+                    }
+                    const uint32_t var = xchgVar();
+                    const uint32_t ptr_u32 = typePtr(spv::StorageClassWorkgroup, u32);
+                    const uint32_t turn = emitLoad(u32, xchg_turn_var_);
+                    const uint32_t index = emitLoad(u32, builtinVar(local_index_var_, spv::BuiltInLocalInvocationIndex, kU32,
+                                                                    "gl_LocalInvocationIndex"));
+                    const uint32_t base = emitBinop(spv::OpIMul, u32, turn, constU32(xchgGroup() * xchgSlots()));
+                    for (size_t k = 0; k < group.size(); ++k)
+                    {
+                        const uint32_t set = emitBinop(spv::OpIAdd, u32, base, constU32(static_cast<uint32_t>(k) * xchgSlots()));
+                        emitStore(access(ptr_u32, var, {emitBinop(spv::OpIAdd, u32, set, index)}),
+                                  value(fn_.at(group[k]).operands[0]));
+                    }
+                    workgroupBarrier();
+                    const uint32_t wave = emitBinop(spv::OpBitwiseAnd, u32, index, constU32(~63u));
+                    for (size_t k = 0; k < group.size(); ++k)
+                    {
+                        const uint32_t set = emitBinop(spv::OpIAdd, u32, base, constU32(static_cast<uint32_t>(k) * xchgSlots()));
+                        const uint32_t lane = emitBinop(spv::OpBitwiseAnd, u32, value(fn_.at(group[k]).operands[1]), constU32(63u));
+                        const uint32_t src = emitBinop(spv::OpIAdd, u32, set, emitBinop(spv::OpBitwiseOr, u32, wave, lane));
+                        define(group[k], emitLoad(u32, access(ptr_u32, var, {src})));
+                        xchg_done_.insert(group[k]);
+                    }
+                    emitStore(xchg_turn_var_, emitBinop(spv::OpBitwiseXor, u32, turn, constU32(1u)));
                     return true;
+                }
                 case Op::lds_sync:
+                    // A split wave64's other subgroup is no part of this one's lockstep: both must meet.
+                    if (fn_.wave64_split)
+                    {
+                        workgroupBarrier();
+                        return true;
+                    }
                     // Wave-synchronous LDS code reads what other lanes just wrote, without s_barrier. The lanes run
                     // together (maximal reconvergence); this keeps the compiler from moving the reads above the
                     // writes. A control barrier would have to be reached by the whole subgroup, which per-thread
@@ -951,12 +1101,128 @@ namespace ame::shader::tir
                     define(v, g ? closeGuard(guard, r) : r);
                     return true;
                 }
+                case Op::rq_trace:
+                case Op::rq_init:
+                {
+                    prefetch(in);
+                    const uint32_t q = rayQueryVar(in.a);
+                    const uint32_t as_ty = accelerationStructureType();
+                    auto vec3 = [&](size_t first) {
+                        return composite(vec(kF32, 3), {value(in.operands[first]), value(in.operands[first + 1u]), value(in.operands[first + 2u])});
+                    };
+                    const uint32_t origin = vec3(5u);
+                    const uint32_t dir = vec3(9u);
+                    const uint32_t addr =
+                        emitAccelerationStructureAddress(makeU64(value(in.operands[1]), value(in.operands[2])));
+                    uint32_t valid = emitBinop(spv::OpINotEqual, ty_bool_, addr, constU64(0u));
+                    if (!isTrue(in.operands[0]))
+                    {
+                        valid = emitBinop(spv::OpLogicalAnd, ty_bool_, value(in.operands[0]), valid);
+                    }
+                    emitStore(rayQueryValidVar(in.a), valid);
+                    Guard guard{};
+                    openGuardId(valid, guard, kVoid);
+                    const uint32_t as = allocId();
+                    pushInst(body_, spv::OpConvertUToAccelerationStructureKHR, {as_ty, as, addr});
+                    pushInst(body_, spv::OpRayQueryInitializeKHR,
+                             {q, as, value(in.operands[3]), value(in.operands[4]), origin, value(in.operands[8]), dir,
+                              value(in.operands[12])});
+                    if (in.op == Op::rq_trace)
+                    {
+                        // while (rayQueryProceedEXT(q)) rayQueryConfirmIntersectionEXT(q);
+                        const uint32_t header = allocId();
+                        const uint32_t body = allocId();
+                        const uint32_t cont = allocId();
+                        const uint32_t merge = allocId();
+                        pushInst(body_, spv::OpBranch, {header});
+                        pushInst(body_, spv::OpLabel, {header});
+                        pushInst(body_, spv::OpLoopMerge, {merge, cont, 0u});
+                        pushInst(body_, spv::OpBranch, {body});
+                        pushInst(body_, spv::OpLabel, {body});
+                        const uint32_t more = allocId();
+                        pushInst(body_, spv::OpRayQueryProceedKHR, {ty_bool_, more, q});
+                        pushInst(body_, spv::OpBranchConditional, {more, cont, merge});
+                        pushInst(body_, spv::OpLabel, {cont});
+                        pushInst(body_, spv::OpRayQueryConfirmIntersectionKHR, {q});
+                        pushInst(body_, spv::OpBranch, {header});
+                        pushInst(body_, spv::OpLabel, {merge});
+                        current_label_ = merge;
+                    }
+                    closeGuard(guard, 0u);
+                    return true;
+                }
+                case Op::rq_proceed:
+                {
+                    const uint32_t q = rayQueryVar(in.a);
+                    Guard guard{};
+                    openGuardId(rayQueryActive(in), guard, kB1);
+                    const uint32_t more = allocId();
+                    pushInst(body_, spv::OpRayQueryProceedKHR, {ty_bool_, more, q});
+                    define(v, closeGuard(guard, more));
+                    return true;
+                }
+                case Op::rq_confirm:
+                case Op::rq_terminate:
+                {
+                    const uint32_t q = rayQueryVar(in.a);
+                    Guard guard{};
+                    openGuardId(rayQueryActive(in), guard, kVoid);
+                    pushInst(body_,
+                             in.op == Op::rq_confirm ? spv::OpRayQueryConfirmIntersectionKHR : spv::OpRayQueryTerminateKHR,
+                             {q});
+                    closeGuard(guard, 0u);
+                    return true;
+                }
+                case Op::rq_get:
+                {
+                    const uint32_t q = rayQueryVar(in.a);
+                    const uint32_t which = constU32(in.c != 0u ? 1u : 0u);
+                    // A query that was never initialized reads as one without an intersection: type 0, the rest 0.
+                    Guard guard{};
+                    openGuardId(rayQueryActive(in), guard, in.type);
+                    uint32_t r = allocId();
+                    switch (static_cast<RqGet>(in.b))
+                    {
+                    case RqGet::type:
+                        pushInst(body_, spv::OpRayQueryGetIntersectionTypeKHR, {ty, r, q, which});
+                        break;
+                    case RqGet::t:
+                        pushInst(body_, spv::OpRayQueryGetIntersectionTKHR, {ty, r, q, which});
+                        break;
+                    case RqGet::instance_custom_index:
+                        pushInst(body_, spv::OpRayQueryGetIntersectionInstanceCustomIndexKHR, {ty_i32_, r, q, which});
+                        r = emitUnop(spv::OpBitcast, ty, r);
+                        break;
+                    case RqGet::instance_id:
+                        pushInst(body_, spv::OpRayQueryGetIntersectionInstanceIdKHR, {ty_i32_, r, q, which});
+                        r = emitUnop(spv::OpBitcast, ty, r);
+                        break;
+                    case RqGet::geometry_index:
+                        pushInst(body_, spv::OpRayQueryGetIntersectionGeometryIndexKHR, {ty_i32_, r, q, which});
+                        r = emitUnop(spv::OpBitcast, ty, r);
+                        break;
+                    case RqGet::primitive_index:
+                        pushInst(body_, spv::OpRayQueryGetIntersectionPrimitiveIndexKHR, {ty_i32_, r, q, which});
+                        r = emitUnop(spv::OpBitcast, ty, r);
+                        break;
+                    case RqGet::bary_u:
+                    case RqGet::bary_v:
+                        pushInst(body_, spv::OpRayQueryGetIntersectionBarycentricsKHR, {ty_vec2_f32_, r, q, which});
+                        r = extract(ty, r, static_cast<RqGet>(in.b) == RqGet::bary_u ? 0u : 1u);
+                        break;
+                    case RqGet::front_face:
+                        pushInst(body_, spv::OpRayQueryGetIntersectionFrontFaceKHR, {ty, r, q, which});
+                        break;
+                    }
+                    define(v, closeGuard(guard, r));
+                    return true;
+                }
                 case Op::ballot:
                 {
                     requireCap(spv::CapabilityGroupNonUniformBallot);
                     const uint32_t id = allocId();
                     pushInst(body_, spv::OpGroupNonUniformBallot, {typeId(vec(kU32, 4)), id, subgroupScope(), value(in.operands[0])});
-                    define(v, extract(u32, id, 0u));
+                    define(v, extract(u32, id, in.a));
                     return true;
                 }
                 case Op::any:
@@ -1044,14 +1310,46 @@ namespace ame::shader::tir
                 const uint32_t first = store ? 0u : (in.d >> 8);
                 const uint32_t total = store ? in.a : std::max<uint32_t>(in.a, in.d & 0xFFu);
                 const uint32_t device = emitTranslateGuestAddress(va, 4u * total);
-                uint32_t hit = emitBinop(spv::OpINotEqual, bty, device, constU64(0u));
+                const uint32_t mapped = emitBinop(spv::OpINotEqual, bty, device, constU64(0u));
+                uint32_t hit = mapped;
                 if (!isTrue(in.operands[4])) hit = emitBinop(spv::OpLogicalAnd, bty, value(in.operands[4]), hit);
                 Guard inner{};
                 openGuardId(hit, inner, in.type);
                 const uint32_t base = (in.b & kGuestAlign) != 0u ? device : align4(device);
                 const uint32_t ptr_ty = typePtr(spv::StorageClassPhysicalStorageBuffer, u32);
-                std::vector<uint32_t> comps;
                 const bool coherent = (in.b & kGuestCoherent) != 0u;
+                // Dword k at `at`: the loaded value, 0 for a store.
+                auto access = [&](uint32_t k, uint32_t at) -> uint32_t {
+                    const uint32_t ptr = emitUnop(spv::OpConvertUToPtr, ptr_ty, at);
+                    if (store)
+                    {
+                        if (coherent)
+                        {
+                            pushInst(body_, spv::OpAtomicStore,
+                                     {ptr, constU32(spv::ScopeDevice),
+                                      constU32(spv::MemorySemanticsReleaseMask | spv::MemorySemanticsUniformMemoryMask),
+                                      value(in.operands[5u + k])});
+                        }
+                        else
+                        {
+                            pushInst(body_, spv::OpStore, {ptr, value(in.operands[5u + k]), spv::MemoryAccessAlignedMask, 4u});
+                        }
+                        return 0u;
+                    }
+                    const uint32_t val = allocId();
+                    if (coherent)
+                    {
+                        pushInst(body_, spv::OpAtomicLoad,
+                                 {u32, val, ptr, constU32(spv::ScopeDevice),
+                                  constU32(spv::MemorySemanticsAcquireMask | spv::MemorySemanticsUniformMemoryMask)});
+                    }
+                    else
+                    {
+                        pushInst(body_, spv::OpLoad, {u32, val, ptr, spv::MemoryAccessAlignedMask, 4u});
+                    }
+                    return val;
+                };
+                std::vector<uint32_t> comps;
                 if (!coherent && in.a > 1u)
                 {
                     // The dwords are consecutive: one vector access, aligned to 4 as each of them is.
@@ -1075,43 +1373,40 @@ namespace ame::shader::tir
                     for (uint32_t k = 0; k < in.a; ++k)
                     {
                         const uint32_t at = (first + k) == 0u ? base : emitBinop(spv::OpIAdd, u64, base, constU64(4u * (first + k)));
-                        const uint32_t ptr = emitUnop(spv::OpConvertUToPtr, ptr_ty, at);
-                        if (store)
-                        {
-                            if (coherent)
-                            {
-                                pushInst(body_, spv::OpAtomicStore,
-                                         {ptr, constU32(spv::ScopeDevice),
-                                          constU32(spv::MemorySemanticsReleaseMask | spv::MemorySemanticsUniformMemoryMask),
-                                          value(in.operands[5u + k])});
-                            }
-                            else
-                            {
-                                pushInst(body_, spv::OpStore, {ptr, value(in.operands[5u + k]), spv::MemoryAccessAlignedMask, 4u});
-                            }
-                            continue;
-                        }
-                        const uint32_t val = allocId();
-                        if (coherent)
-                        {
-                            pushInst(body_, spv::OpAtomicLoad,
-                                     {u32, val, ptr, constU32(spv::ScopeDevice),
-                                      constU32(spv::MemorySemanticsAcquireMask | spv::MemorySemanticsUniformMemoryMask)});
-                        }
-                        else
-                        {
-                            pushInst(body_, spv::OpLoad, {u32, val, ptr, spv::MemoryAccessAlignedMask, 4u});
-                        }
-                        comps.push_back(val);
+                        const uint32_t val = access(k, at);
+                        if (!store) comps.push_back(val);
                     }
+                }
+                uint32_t r = closeGuard(inner, store ? 0u : composite(in.type, comps));
+                if (total > 1u)
+                {
+                    // A span that missed the table as a whole may straddle two entries: its dwords then go one by
+                    // one (emitTranslateGuestDword), the loaded ones into the same result.
+                    uint32_t straddle = emitUnop(spv::OpLogicalNot, bty, mapped);
+                    if (!isTrue(in.operands[4])) straddle = emitBinop(spv::OpLogicalAnd, bty, value(in.operands[4]), straddle);
+                    Guard split{};
+                    openGuardId(straddle, split, kVoid);
+                    split.result_var = inner.result_var;
+                    split.type = inner.type;
+                    const uint32_t va_dw = (in.b & kGuestAlign) != 0u ? va : align4(va);
+                    comps.clear();
+                    for (uint32_t k = 0; k < in.a; ++k)
+                    {
+                        const uint32_t at = (first + k) == 0u ? va_dw : emitBinop(spv::OpIAdd, u64, va_dw, constU64(4u * (first + k)));
+                        const uint32_t dword = emitTranslateGuestDword(at);
+                        Guard dw{};
+                        openGuardId(emitBinop(spv::OpINotEqual, bty, dword, constU64(0u)), dw, store ? kVoid : kU32);
+                        const uint32_t val = access(k, dword);
+                        if (!store) comps.push_back(closeGuard(dw, val));
+                        else closeGuard(dw, 0u);
+                    }
+                    r = closeGuard(split, store ? 0u : composite(in.type, comps));
                 }
                 if (store)
                 {
-                    closeGuard(inner, 0u);
                     if (g) closeGuard(outer, 0u);
                     return true;
                 }
-                uint32_t r = closeGuard(inner, composite(in.type, comps));
                 if (g) r = closeGuard(outer, r);
                 define(v, r);
                 return true;
@@ -1140,12 +1435,28 @@ namespace ame::shader::tir
                             decorateNonUniform(img_ptr);
                         }
                     }
+                    const uint32_t ity = ii.atomic64 ? u64Type() : typeId(kU32);
+                    if (ii.atomic64) requireCap(spv::CapabilityInt64Atomics);
                     const uint32_t texel_ptr = allocId();
-                    pushInst(body_, spv::OpImageTexelPointer, {typePtr(spv::StorageClassImage, typeId(kU32)), texel_ptr, img_ptr,
+                    pushInst(body_, spv::OpImageTexelPointer, {typePtr(spv::StorageClassImage, ity), texel_ptr, img_ptr,
                                                                value(in.operands[k]), value(in.operands[k + 1u])});
                     if (ii.non_uniform) decorateNonUniform(texel_ptr);
-                    uint32_t old = atomicRmw(ii.atomic_kind, texel_ptr, true, value(in.operands[k + 2u]),
-                                             value(in.operands[k + 3u]));
+                    uint32_t old = 0u;
+                    if (ii.atomic64)
+                    {
+                        const uint32_t val = makeU64(value(in.operands[k + 2u]), value(in.operands[k + 3u]));
+                        const uint32_t cmp =
+                            static_cast<ir::AtomicKind>(ii.atomic_kind) == ir::AtomicKind::cmpswap
+                                ? makeU64(value(in.operands[k + 4u]), value(in.operands[k + 5u]))
+                                : 0u;
+                        old = emitUnop(spv::OpBitcast, typeId(in.type),
+                                       atomicRmw(ii.atomic_kind, texel_ptr, true, val, cmp, ity));
+                    }
+                    else
+                    {
+                        old = atomicRmw(ii.atomic_kind, texel_ptr, true, value(in.operands[k + 2u]),
+                                        value(in.operands[k + 3u]));
+                    }
                     if (g) old = closeGuard(guard, old);
                     define(v, old);
                     return true;
@@ -1255,6 +1566,7 @@ namespace ame::shader::tir
             bool emitCode(uint32_t b)
             {
                 local_.clear();
+                xchg_done_.clear();
                 const Block& blk = fn_.blocks[b];
                 for (const uint32_t v : blk.insts)
                 {
@@ -1317,6 +1629,23 @@ namespace ame::shader::tir
                 uint32_t loop_bail = 0;
                 uint32_t loop_bail_cond = 0;
                 const uint32_t bty = typeId(kB1);
+                // The branch ending each block (by label), for the loops whose back edge takes the budget check.
+                std::vector<const cfg::Step*> block_end(sp->labels, nullptr);
+                for (size_t i = 0, cur = SIZE_MAX; i < sp->steps.size(); ++i)
+                {
+                    const cfg::Step& s = sp->steps[i];
+                    if (s.kind == Sop::label) cur = s.a;
+                    else if (cur != SIZE_MAX && (s.kind == Sop::branch || s.kind == Sop::branch_cond ||
+                                                 s.kind == Sop::switch_default || s.kind == Sop::switch_pending ||
+                                                 s.kind == Sop::exit || s.kind == Sop::unreachable))
+                    {
+                        block_end[cur] = &s;
+                        cur = SIZE_MAX;
+                    }
+                }
+                // Continue label -> {header, merge} of the loops whose back edge leaves at the budget.
+                std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> latch_bail;
+                uint32_t current = 0;
                 for (const cfg::Step& s : sp->steps)
                 {
                     switch (s.kind)
@@ -1324,6 +1653,7 @@ namespace ame::shader::tir
                     case Sop::label:
                         pushInst(body_, spv::OpLabel, {labels[s.a]});
                         current_label_ = labels[s.a];
+                        current = s.a;
                         break;
                     case Sop::code:
                         if (!emitCode(s.a)) return false;
@@ -1359,6 +1689,14 @@ namespace ame::shader::tir
                             loop_bail = 0u;
                             break;
                         }
+                        if (const auto it = latch_bail.find(current);
+                            it != latch_bail.end() && it->second.first == s.a)
+                        {
+                            const uint32_t ok = emitBinop(spv::OpULessThan, bty, emitLoad(u32, budget_var),
+                                                          constU32(budget));
+                            pushInst(body_, spv::OpBranchConditional, {ok, labels[s.a], labels[it->second.second]});
+                            break;
+                        }
                         pushInst(body_, spv::OpBranch, {labels[s.a]});
                         break;
                     case Sop::branch_cond:
@@ -1368,14 +1706,27 @@ namespace ame::shader::tir
                         pushInst(body_, spv::OpSelectionMerge, {labels[s.a], 0u});
                         break;
                     case Sop::loop_merge:
-                        // The emitter's loop budget: past it, every loop is left at its header.
+                        // The emitter's loop budget: past it, every loop is left after at most one more turn.
                         if (budget != 0u && cfg::loopMergeReachable(*sp, s.a))
                         {
                             if (budget_var == 0u) budget_var = functionVar(kU32, constU32(0u));
                             const uint32_t turns = emitLoad(u32, budget_var);
                             emitStore(budget_var, emitBinop(spv::OpIAdd, u32, turns, constU32(1u)));
-                            loop_bail_cond = emitBinop(spv::OpULessThan, bty, turns, constU32(budget));
-                            loop_bail = labels[s.a];
+                            // Left at the back edge where it is a plain branch to the header: a bail-out at the
+                            // header would be a path around the whole body to the merge, on which every value the
+                            // body defines for use after the loop keeps the one from before it, so each of them
+                            // would be carried around the loop (and every enclosing one) as a phi. At the back
+                            // edge the body has run, as it has on the loop's own exits.
+                            const cfg::Step* back = block_end[s.b];
+                            if (back != nullptr && back->kind == Sop::branch && back->a == current)
+                            {
+                                latch_bail.emplace(s.b, std::pair{current, s.a});
+                            }
+                            else
+                            {
+                                loop_bail_cond = emitBinop(spv::OpULessThan, bty, turns, constU32(budget));
+                                loop_bail = labels[s.a];
+                            }
                         }
                         pushInst(body_, spv::OpLoopMerge, {labels[s.a], labels[s.b], 0u});
                         break;
@@ -1417,11 +1768,19 @@ namespace ame::shader::tir
             uint32_t workgroup_id_var_{0};
             uint32_t local_index_var_{0};
             uint32_t lds_var_{0};
+            uint32_t xchg_var_{0};
+            uint32_t xchg_turn_var_{0}; // the slot set the next xchg uses
+            uint32_t xchg_group_{0};    // xchgGroup()
+            std::unordered_set<uint32_t> xchg_done_{}; // exchanges published with an earlier one of their group
             uint32_t lds_dwords_{0};
             inline static const GraphicsEmitConfig kNoGraphics{};
             uint32_t code_var_{0};
             uint32_t code_base_words_{0};
             uint32_t code_words_{0};
+            uint32_t ty_accel_{0};
+            uint32_t ty_ray_query_{0};
+            std::unordered_map<uint32_t, uint32_t> ray_queries_{};
+            std::unordered_map<uint32_t, uint32_t> ray_query_valid_{};
         };
     } // namespace
 
@@ -1456,14 +1815,139 @@ namespace ame::shader::tir
                 }
             }
         }
+        // Lowers and optimizes `w`, takes the traversal census into `rt` and, with `rewrite`, replaces the traversals
+        // (rt_cut_measure, rt_native); returns the function and the traversals replaced.
+        Wave64Hints wave64_hints;
+        auto build = [&](const LowerConfig& cfg, ir::Program& w, RtCoverage& rt, bool rewrite,
+                         uint32_t& replaced) -> std::optional<Function> {
+            // The hints are about this lowering's value ids.
+            wave64_hints = {};
+            auto fn = lower(w, cfg, decline);
+            if (!fn) return std::nullopt;
+            optimize(*fn);
+            const std::vector<Traversal> traversals = findTraversals(*fn);
+            for (const Traversal& t : traversals)
+            {
+                ++rt.traversals;
+                if (t.shape == TraversalShape::short_stack) ++rt.short_stack;
+                if (traversalExit(*fn, t) != kNone) ++rt.one_exit;
+                if (t.resource_reads != 0u) ++rt.any_hit;
+                uint32_t unknown = 0u;
+                for (const LiveOut& lo : classifyLiveOuts(*fn, t, traversals))
+                {
+                    if (lo.kind == LiveOutKind::dead) continue;
+                    ++rt.live_outs;
+                    if (lo.kind == LiveOutKind::unknown) ++unknown;
+                }
+                rt.live_outs_unknown += unknown;
+                if (unknown == 0u) ++rt.classified;
+            }
+            for (const Block& blk : fn->blocks)
+            {
+                if (!blk.reachable) continue;
+                for (const uint32_t v : blk.insts)
+                {
+                    if (fn->at(v).op != Op::bvh) continue;
+                    ++rt.tir_sites;
+                    bool inside = false;
+                    for (const Traversal& t : traversals)
+                        inside = inside || std::find(t.sites.begin(), t.sites.end(), v) != t.sites.end();
+                    if (!inside) ++rt.sites_outside;
+                }
+            }
+            if (opts.features.rt_ray_log && rt.traversals != 0u && plan.addressTable() != nullptr)
+            {
+                logTraversalRays(*fn, opts.workgroup_size);
+            }
+            replaced = 0u;
+            if (!rewrite || rt.traversals == 0u) return fn;
+            if (opts.features.rt_cut_measure)
+            {
+                replaced = cutTraversalsForMeasurement(*fn, w);
+                optimize(*fn);
+            }
+            else
+            {
+                std::string why;
+                rt.lifted = liftTraversals(*fn, w, &why, &rt.order_dependent);
+                rt.lift_decline = std::move(why);
+                replaced = rt.lifted;
+                if (rt.lifted != 0u) optimize(*fn);
+            }
+            return fn;
+        };
+        // The traversal rewrites read each walk as per-lane loops: they take a lowering whose branches in and around
+        // the traversal loops stay per thread (LowerConfig::walk_blocks), the others, around them included, decided for
+        // the wave where the hardware needs it. When nothing is replaced, the program is lowered again with the
+        // hardware's branches everywhere.
+        // Native ray queries read the acceleration structure table, which the caller appends to its own plan the
+        // same way when info->as_table says so.
         LowerConfig cfg{&opts, &plan};
-        auto fn = lower(work, cfg, decline);
-        if (!fn) return std::nullopt;
-        optimize(*fn);
+        cfg.wave64 = &wave64_hints;
+        RtCoverage rt{};
+        uint32_t replaced = 0u;
+        std::optional<Function> fn;
+        const bool intersects = std::any_of(work.blocks.begin(), work.blocks.end(), [](const ir::BasicBlock& bb) {
+            return std::any_of(bb.insts.begin(), bb.insts.end(), [](const ir::Instruction& ins) {
+                return ins.op == ir::OpKind::image_bvh_intersect_ray;
+            });
+        });
+        if ((opts.features.rt_cut_measure || opts.features.rt_native) && intersects)
+        {
+            // The walks' blocks, from a lowering whose branches all stay per thread.
+            std::vector<uint8_t> walks(work.blocks.size(), 0u);
+            cfg.wave_branches = false;
+            auto per_thread = lower(work, cfg, decline);
+            if (!per_thread) return std::nullopt;
+            optimize(*per_thread);
+            for (const Traversal& t : findTraversals(*per_thread))
+            {
+                for (const uint32_t b : t.blocks)
+                {
+                    if (b < walks.size()) walks[b] = 1u;
+                }
+            }
+            ir::Program lifted = work;
+            cfg.wave_branches = true;
+            cfg.walk_blocks = &walks;
+            fn = build(cfg, lifted, rt, true, replaced);
+            cfg.walk_blocks = nullptr;
+            if (!fn) return std::nullopt;
+            if (replaced != 0u) work = std::move(lifted);
+            else fn.reset();
+        }
+        if (!fn)
+        {
+            RtCoverage again{};
+            fn = build(cfg, work, rt.traversals != 0u ? again : rt, false, replaced);
+            if (!fn) return std::nullopt;
+        }
+        ResourcePlan rq_plan{};
+        if (replaced != 0u)
+        {
+            rq_plan = plan;
+            addAsTableBinding(rq_plan);
+        }
         if (const std::string bad = verify(*fn); !bad.empty())
         {
             if (decline != nullptr) decline->reason = "verify: " + bad;
             return std::nullopt;
+        }
+        if (fn->wave64_split)
+        {
+            std::string why;
+            const uint32_t invocations = std::max<uint32_t>(1u, opts.workgroup_size[0]) *
+                                         std::max<uint32_t>(1u, opts.workgroup_size[1]) *
+                                         std::max<uint32_t>(1u, opts.workgroup_size[2]);
+            // A lifted traversal has rebuilt the code the hints are about.
+            if (replaced != 0u) wave64_hints = {};
+            if (!splitWave64(*fn, invocations, wave64_hints, &why))
+            {
+                if (decline != nullptr) decline->reason = std::move(why);
+                return std::nullopt;
+            }
+            // The exchanges and the subgroups' parts the split built repeat values it could not see.
+            optimize(*fn);
         }
         // The structurizer sees the branches the passes resolved as jumps.
         for (uint32_t b = 0; b < fn->blocks.size(); ++b)
@@ -1481,7 +1965,7 @@ namespace ame::shader::tir
                 last.target_block = blk.succ[0];
             }
         }
-        auto words = emitSpirv(*fn, work, opts, plan, decline);
+        auto words = emitSpirv(*fn, work, opts, replaced != 0u ? rq_plan : plan, decline);
         if (!words) return std::nullopt;
         if (ssaPromotionEnabled())
         {
@@ -1507,6 +1991,8 @@ namespace ame::shader::tir
             info->thread_blockers = fn->thread_blockers;
             info->per_thread = !fn->subgroup;
             info->simt = fn->subgroup;
+            info->rt = rt;
+            info->as_table = replaced != 0u;
         }
         return words;
     }

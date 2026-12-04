@@ -4,6 +4,7 @@
 #include "xbox/hle_modules.hpp"
 
 #include "common/byte_writer.hpp"
+#include "common/interval_set.hpp"
 #include "common/mem_stats.hpp"
 #include "common/pe_image.hpp"
 
@@ -19,6 +20,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ame::xbox
@@ -135,6 +137,13 @@ namespace ame::xbox
             uint64_t flags{};
         };
 
+        struct MappedPage
+        {
+            uint64_t page{0};
+            platform::VmProt prot{};
+            bool freed{false}; // the page was freed (zeroed) since it was mapped here
+        };
+
         struct DefaultBlock
         {
             size_t size{};
@@ -152,13 +161,18 @@ namespace ame::xbox
             uint64_t allocated_pages{0};
 
             std::map<uint64_t, PlaceholderRegion> placeholders{};
-            // Which physical page each mapped 64 KiB virtual page shows (by VA / 64 KiB). GPU page-table copies
-            // (CopyPageMappingsX) look up their source pages here.
-            std::unordered_map<uint64_t, uint64_t> mapped_pages{};
-            std::unordered_multimap<uint64_t, uint64_t> page_views{}; // physical page -> every VA page showing it
+            // Which physical page each mapped 64 KiB virtual page shows (by VA / 64 KiB), and with which access. GPU
+            // page-table copies (CopyPageMappingsX) look up their source pages here.
+            std::unordered_map<uint64_t, MappedPage> mapped_pages{};
+            // The keys of mapped_pages as runs of pages, so that range queries take a tree lookup, not one per page.
+            IntervalSet mapped_runs{};
+            // Physical page -> every VA page showing it. A set per page: the null page alone shows in thousands of
+            // VAs, and a multimap made every unmap of one of them walk all the others.
+            std::unordered_map<uint64_t, std::unordered_set<uint64_t>> page_views{};
             uint64_t null_page{0}; // backs NULL_PAGES ranges, allocated on first use
             void (*page_release_hook)(uint64_t host){nullptr};
             void (*mapping_change_hook)(const XmemRange* ranges, size_t count){nullptr};
+            void (*gpu_alloc_hook)(uint64_t va, uint64_t size){nullptr};
             std::unordered_map<uint64_t, uint64_t> virtual_flags{}; // XMemVirtualAlloc base -> XMem flags
 
             std::unordered_map<void*, DefaultBlock> default_blocks{};
@@ -279,30 +293,55 @@ namespace ame::xbox
             {
                 return;
             }
-            auto [first, last] = st.page_views.equal_range(it->second);
-            for (auto v = first; v != last; ++v)
+            if (auto views = st.page_views.find(it->second.page); views != st.page_views.end())
             {
-                if (v->second == vpage)
+                views->second.erase(vpage);
+                if (views->second.empty())
                 {
-                    st.page_views.erase(v);
-                    break;
+                    st.page_views.erase(views);
                 }
             }
             st.mapped_pages.erase(it);
+            st.mapped_runs.subtract(vpage, vpage + 1u);
         }
 
-        void forgetMappingsLocked(XmemState& st, uint64_t va, uint64_t count)
+        // Appends [va, va + size) to `ranges`, extending the last range when it ends at va.
+        void appendRange(std::vector<XmemRange>& ranges, uint64_t va, uint64_t size)
+        {
+            if (!ranges.empty() && ranges.back().va + ranges.back().size == va)
+            {
+                ranges.back().size += size;
+                return;
+            }
+            ranges.push_back({va, size});
+        }
+
+        // Unmaps `count` pages from va; the ones that were mapped go to `changed`.
+        void forgetMappingsLocked(XmemState& st, uint64_t va, uint64_t count, std::vector<XmemRange>& changed)
         {
             for (uint64_t i = 0; i < count; ++i)
             {
-                unmapPageLocked(st, va / kPhysicalPageSize + i);
+                const uint64_t vpage = va / kPhysicalPageSize + i;
+                if (st.mapped_pages.contains(vpage))
+                {
+                    appendRange(changed, vpage * kPhysicalPageSize, kPhysicalPageSize);
+                }
+                unmapPageLocked(st, vpage);
             }
         }
 
+        // Maps `count` pages from va to the frames `pfns`. Pages that already show their frame with the same access
+        // keep their mapping (their contents, write tracking and GPU views stay valid); the others go to `changed`.
         bool mapPagesLocked(XmemState& st, uint64_t va, size_t count, const uint64_t* pfns,
+                              std::vector<XmemRange>& changed,
                               std::optional<platform::VmProt> prot_override = std::nullopt, bool register_uffd = true)
         {
             const platform::VmProt prot = prot_override.value_or(hostProt(regionProtectLocked(st, va)));
+            auto unchanged = [&](size_t index, uint64_t page) {
+                const auto it = st.mapped_pages.find(va / kPhysicalPageSize + index);
+                return it != st.mapped_pages.end() && it->second.page == page && it->second.prot == prot &&
+                       !it->second.freed;
+            };
             size_t i = 0;
             while (i < count)
             {
@@ -313,13 +352,18 @@ namespace ame::xbox
                                  static_cast<unsigned long long>(pfns[i]));
                     return false;
                 }
+                if (unchanged(i, page))
+                {
+                    ++i;
+                    continue;
+                }
                 // Coalesce runs of consecutive pages in one chunk into a single host view.
                 size_t run = 1;
                 while (i + run < count)
                 {
                     uint64_t next = 0;
                     if (!pageOfFrameLocked(st, pfns[i + run], next) || next != page + run ||
-                        next / kChunkPages != page / kChunkPages)
+                        next / kChunkPages != page / kChunkPages || unchanged(i + run, next))
                     {
                         break;
                     }
@@ -336,9 +380,11 @@ namespace ame::xbox
                 {
                     const uint64_t vpage = va / kPhysicalPageSize + i + k;
                     unmapPageLocked(st, vpage);
-                    st.mapped_pages.emplace(vpage, page + k);
-                    st.page_views.emplace(page + k, vpage);
+                    st.mapped_pages.emplace(vpage, MappedPage{page + k, prot});
+                    st.page_views[page + k].insert(vpage);
                 }
+                st.mapped_runs.insert(va / kPhysicalPageSize + i, va / kPhysicalPageSize + i + run);
+                appendRange(changed, va + i * kPhysicalPageSize, run * kPhysicalPageSize);
                 i += run;
             }
             if (register_uffd && count > 0)
@@ -376,6 +422,27 @@ namespace ame::xbox
         AddressWindow graphicsWindow()
         {
             return {kFourGiB, state().graphics_end.load(std::memory_order_relaxed)};
+        }
+
+        bool isGraphicsMemory(uint64_t xmem_flags)
+        {
+            return (xmem_flags & kXMemGraphics) == kXMemGraphics;
+        }
+
+        // Committed GPU-visible memory the title allocated (outside xmem's lock): raw pointers stored in memory can
+        // reach it before any descriptor names it.
+        void noteGpuAllocation(uint64_t va, uint64_t size)
+        {
+            void (*hook)(uint64_t, uint64_t) = nullptr;
+            {
+                auto& st = state();
+                std::lock_guard lock(st.mutex);
+                hook = st.gpu_alloc_hook;
+            }
+            if (hook)
+            {
+                hook(va, size);
+            }
         }
 
         // XMemVirtualAlloc: graphics memory in the graphics window, other memory below the address bits it asks for.
@@ -491,11 +558,6 @@ namespace ame::xbox
             reportMappingChanges(ranges);
         }
 
-        void notifyMappingChange(uint64_t va, uint64_t size)
-        {
-            notifyMappingChanges({XmemRange{va, size}});
-        }
-
         void releaseCommitted(void* ptr, size_t size)
         {
             const uint64_t aligned_size = alignUp(size, kPageSize);
@@ -556,12 +618,20 @@ namespace ame::xbox
                 return nullptr;
             }
             auto& st = state();
-            std::lock_guard lock(st.mutex);
-            st.default_blocks[ptr] = block;
-            st.default_ranges[reinterpret_cast<uint64_t>(ptr)] = actual;
-            st.default_bytes += actual;
-            mem_stats::add(mem_stats::Category::xmem_default, static_cast<int64_t>(actual));
-            noteUsageLocked(st);
+            void (*hook)(uint64_t, uint64_t) = nullptr;
+            {
+                std::lock_guard lock(st.mutex);
+                st.default_blocks[ptr] = block;
+                st.default_ranges[reinterpret_cast<uint64_t>(ptr)] = actual;
+                st.default_bytes += actual;
+                mem_stats::add(mem_stats::Category::xmem_default, static_cast<int64_t>(actual));
+                noteUsageLocked(st);
+                hook = block.vm ? st.gpu_alloc_hook : nullptr;
+            }
+            if (hook)
+            {
+                hook(reinterpret_cast<uint64_t>(ptr), actual);
+            }
             return ptr;
         }
 
@@ -764,6 +834,14 @@ namespace ame::xbox
                         platform::vmSectionDiscard(chunk.handle, (page % kChunkPages) * kPhysicalPageSize,
                                                      kPhysicalPageSize);
                     }
+                    // Its contents changed unreported: mapping it there again is a change too.
+                    if (const auto views = st.page_views.find(page); views != st.page_views.end())
+                    {
+                        for (const uint64_t vpage : views->second)
+                        {
+                            st.mapped_pages[vpage].freed = true;
+                        }
+                    }
                     freed_pages.push_back(static_cast<uint32_t>(page));
                     if (hook)
                     {
@@ -808,21 +886,27 @@ namespace ame::xbox
                 platform::WriteTracker::instance().unregisterRegion(va, total_size);
             }
 
+            std::vector<XmemRange> changed;
             {
                 std::lock_guard lock(st.mutex);
                 if (!page_array)
                 {
-                    forgetMappingsLocked(st, va, number_of_pages);
+                    forgetMappingsLocked(st, va, number_of_pages, changed);
                     ok = platform::vmUnmapView(virtual_address, total_size, true);
                 }
                 else
                 {
-                    ok = mapPagesLocked(st, va, number_of_pages, page_array, std::nullopt, false);
+                    ok = mapPagesLocked(st, va, number_of_pages, page_array, changed, std::nullopt, false);
                 }
             }
 
-            // Retire stale GPU imports immediately before UFFDIO_REGISTER (which takes mmap_write_lock).
-            notifyMappingChange(va, total_size);
+            // Retire stale GPU imports immediately before UFFDIO_REGISTER (which takes mmap_write_lock). After a
+            // failure any page may have changed.
+            if (!ok)
+            {
+                changed = {XmemRange{va, total_size}};
+            }
+            notifyMappingChanges(std::move(changed));
 
             // Only mapped views are pre-registered with uffd_wp; unmaps leave unregistered placeholders and must
             // never acquire mmap_write_lock via UFFDIO_REGISTER.
@@ -878,6 +962,7 @@ namespace ame::xbox
             auto& st = state();
             uint64_t done = 0;
             bool ok = true;
+            std::vector<XmemRange> changed;
             {
                 std::lock_guard lock(st.mutex);
                 for (; done < number_of_pages; ++done)
@@ -892,7 +977,7 @@ namespace ame::xbox
                     const uint64_t pfn = page_array ? page_array[done] : 0;
                     if (pfn == 0)
                     {
-                        forgetMappingsLocked(st, va, 1);
+                        forgetMappingsLocked(st, va, 1, changed);
                         if (!platform::vmUnmapView(virtual_address_array[done], kPhysicalPageSize, true))
                         {
                             ok = false;
@@ -901,29 +986,17 @@ namespace ame::xbox
                     }
                     else
                     {
-                        if (!mapPagesLocked(st, va, 1, &pfn, std::nullopt, false))
+                        if (!mapPagesLocked(st, va, 1, &pfn, changed, std::nullopt, false))
                         {
+                            appendRange(changed, va, kPhysicalPageSize);
                             ok = false;
                             break;
                         }
                     }
                 }
             }
-            // Consecutive addresses are reported as one range, all in one notification, outside st.mutex before
-            // UFFDIO_REGISTER runs.
-            std::vector<XmemRange> changed;
-            for (uint64_t i = 0; i < done;)
-            {
-                const uint64_t va = reinterpret_cast<uint64_t>(virtual_address_array[i]);
-                uint64_t n = 1;
-                while (i + n < done &&
-                       reinterpret_cast<uint64_t>(virtual_address_array[i + n]) == va + n * kPhysicalPageSize)
-                {
-                    ++n;
-                }
-                changed.push_back({va, n * kPhysicalPageSize});
-                i += n;
-            }
+            // The pages whose mapping changed, consecutive ones as one range, all in one notification, outside
+            // st.mutex before UFFDIO_REGISTER runs.
             notifyMappingChanges(std::move(changed));
             // Consecutive mapped addresses are pre-registered outside st.mutex; unmaps never call registerRegion().
             if (page_array)
@@ -984,6 +1057,19 @@ namespace ame::xbox
                         return nullptr;
                     }
                     platform::WriteTracker::instance().registerRegion(base, region);
+                    uint64_t reservation_flags = 0;
+                    if (nt::MemoryBasicInformation mbi{}; mem->query(base, mbi) == nt::kStatusSuccess)
+                    {
+                        std::lock_guard lock(st.mutex);
+                        if (auto f = st.virtual_flags.find(mbi.allocation_base); f != st.virtual_flags.end())
+                        {
+                            reservation_flags = f->second;
+                        }
+                    }
+                    if (isGraphicsMemory(xmem_flags | reservation_flags))
+                    {
+                        noteGpuAllocation(base, region);
+                    }
                     return reinterpret_cast<void*>(base);
                 }
                 const uint64_t commit_size = alignUp(size, kPageSize);
@@ -1022,8 +1108,14 @@ namespace ame::xbox
                              static_cast<unsigned long long>(xmem_flags), page_protection);
                 return nullptr;
             }
-            std::lock_guard lock(st.mutex);
-            st.virtual_flags[reinterpret_cast<uint64_t>(ptr)] = xmem_flags;
+            {
+                std::lock_guard lock(st.mutex);
+                st.virtual_flags[reinterpret_cast<uint64_t>(ptr)] = xmem_flags;
+            }
+            if ((allocation_type & kMemCommit) != 0 && isGraphicsMemory(xmem_flags))
+            {
+                noteGpuAllocation(reinterpret_cast<uint64_t>(ptr), aligned_size);
+            }
             return ptr;
         }
 
@@ -1166,17 +1258,20 @@ namespace ame::xbox
                 if (to_physical)
                 {
                     std::memcpy(phys, bytes + done, n);
-                    auto [first, last] = st.page_views.equal_range(page);
-                    for (auto v = first; v != last; ++v)
+                    if (const auto views = st.page_views.find(page); views != st.page_views.end())
                     {
-                        const uint64_t dst_va = v->second * kPhysicalPageSize + offset;
-                        if (!written_views.empty() && written_views.back().addr + written_views.back().size == dst_va)
+                        for (const uint64_t view : views->second)
                         {
-                            written_views.back().size += n;
-                        }
-                        else
-                        {
-                            written_views.push_back({dst_va, n});
+                            const uint64_t dst_va = view * kPhysicalPageSize + offset;
+                            if (!written_views.empty() &&
+                                written_views.back().addr + written_views.back().size == dst_va)
+                            {
+                                written_views.back().size += n;
+                            }
+                            else
+                            {
+                                written_views.push_back({dst_va, n});
+                            }
                         }
                     }
                 }
@@ -1230,14 +1325,8 @@ namespace ame::xbox
         }
         auto& st = state();
         std::lock_guard lock(st.mutex);
-        for (size_t i = 0; i < pages; ++i)
-        {
-            if (!st.mapped_pages.contains(va / kPhysicalPageSize + i))
-            {
-                return false;
-            }
-        }
-        return true;
+        const uint64_t first_page = va / kPhysicalPageSize;
+        return pages == 0 || st.mapped_runs.contains(first_page, first_page + pages);
     }
 
     XmemMappingState xmemRangeMappingState(uint64_t va, uint64_t size) noexcept
@@ -1260,19 +1349,8 @@ namespace ame::xbox
             }
             if (in_placeholder || st.mapped_pages.contains(first_page))
             {
-                uint64_t mapped = 0;
+                const uint64_t mapped = st.mapped_runs.coveredLength(first_page, last_page + 1u);
                 const uint64_t total = last_page - first_page + 1u;
-                for (uint64_t p = first_page; p <= last_page; ++p)
-                {
-                    if (st.mapped_pages.contains(p))
-                    {
-                        ++mapped;
-                    }
-                    else if (mapped != 0)
-                    {
-                        return XmemMappingState::partial;
-                    }
-                }
                 if (mapped == total)
                 {
                     return XmemMappingState::full;
@@ -1334,11 +1412,7 @@ namespace ame::xbox
             if (in_placeholder || st.mapped_pages.contains(first_page))
             {
                 const uint64_t page_end = (placeholder_end - 1u) / kPhysicalPageSize;
-                uint64_t p = first_page;
-                while (p <= page_end && st.mapped_pages.contains(p))
-                {
-                    ++p;
-                }
+                const uint64_t p = std::min(st.mapped_runs.endOfIntervalAt(first_page), page_end + 1u);
                 if (p == first_page)
                 {
                     return 0u;
@@ -1362,6 +1436,61 @@ namespace ame::xbox
         return 0u;
     }
 
+    std::string xmemDescribe(uint64_t va)
+    {
+        char buf[160];
+        {
+            auto& st = state();
+            std::lock_guard lock(st.mutex);
+            const bool physical = st.mapped_pages.contains(va / kPhysicalPageSize);
+            if (auto it = st.placeholders.upper_bound(va); it != st.placeholders.begin())
+            {
+                --it;
+                if (va < it->first + it->second.size)
+                {
+                    std::snprintf(buf, sizeof(buf), "%s in placeholder 0x%llX+0x%llX",
+                                  physical ? "physical page" : "unmapped page",
+                                  static_cast<unsigned long long>(it->first),
+                                  static_cast<unsigned long long>(it->second.size));
+                    return buf;
+                }
+            }
+            if (physical)
+            {
+                return "physical page";
+            }
+            if (auto it = st.default_ranges.upper_bound(va); it != st.default_ranges.begin())
+            {
+                --it;
+                if (va < it->first + it->second)
+                {
+                    std::snprintf(buf, sizeof(buf), "XMemAllocDefault block 0x%llX+0x%llX",
+                                  static_cast<unsigned long long>(it->first),
+                                  static_cast<unsigned long long>(it->second));
+                    return buf;
+                }
+            }
+        }
+        nt::MemorySpace* mem = environment().memory;
+        if (!mem || mem->queryCommittedDataSpan(va, 1) == 0)
+        {
+            return "unmapped";
+        }
+        nt::MemoryBasicInformation mbi{};
+        if (mem->query(va, mbi) != nt::kStatusSuccess)
+        {
+            return "committed";
+        }
+        auto& st = state();
+        std::lock_guard lock(st.mutex);
+        const auto f = st.virtual_flags.find(mbi.allocation_base);
+        std::snprintf(buf, sizeof(buf), "committed in %s 0x%llX (flags 0x%llX)",
+                      f != st.virtual_flags.end() ? "XMemVirtualAlloc" : "VirtualAlloc",
+                      static_cast<unsigned long long>(mbi.allocation_base),
+                      static_cast<unsigned long long>(f != st.virtual_flags.end() ? f->second : 0));
+        return buf;
+    }
+
     bool xmemPageViews(uint64_t va, size_t pages, XmemPageView* views) noexcept
     {
         if (va % kPhysicalPageSize != 0)
@@ -1380,7 +1509,7 @@ namespace ame::xbox
                 all = false;
                 continue;
             }
-            const uint64_t page = it->second;
+            const uint64_t page = it->second.page;
             views[i] = XmemPageView{reinterpret_cast<uint64_t>(hostPageLocked(st, page)),
                                       st.chunks[page / kChunkPages].handle, (page % kChunkPages) * kPhysicalPageSize};
         }
@@ -1404,6 +1533,30 @@ namespace ame::xbox
         base = it->first;
         size = it->second.size;
         return true;
+    }
+
+    bool xmemAllocationRegion(uint64_t va, uint64_t& base, uint64_t& size) noexcept
+    {
+        if (xmemPlaceholderRegion(va, base, size))
+        {
+            return true;
+        }
+        {
+            auto& st = state();
+            std::lock_guard lock(st.mutex);
+            if (auto it = st.default_ranges.upper_bound(va); it != st.default_ranges.begin())
+            {
+                --it;
+                if (va < it->first + it->second)
+                {
+                    base = it->first;
+                    size = it->second;
+                    return true;
+                }
+            }
+        }
+        nt::MemorySpace* mem = environment().memory;
+        return mem != nullptr && mem->allocationRange(va, base, size);
     }
 
     void xmemPinBacking(uint64_t host, uint64_t size) noexcept
@@ -1450,7 +1603,7 @@ namespace ame::xbox
             auto it = st.mapped_pages.find(vpage);
             // The null page backs every NULL_PAGES mapping (thousands of VAs, GPU writes land there): its bytes are
             // undefined, and watching all its views made each image over one watch hundreds of ranges.
-            if (it == st.mapped_pages.end() || (st.null_page != 0 && it->second == st.null_page))
+            if (it == st.mapped_pages.end() || (st.null_page != 0 && it->second.page == st.null_page))
             {
                 continue;
             }
@@ -1469,12 +1622,14 @@ namespace ame::xbox
             };
             // Writes through host_view only occur in xmemCopyPhysical(), which notifies WriteTracker directly;
             // only additional guest virtual mappings of the same physical page need separate page-table watches.
-            auto [first, last] = st.page_views.equal_range(it->second);
-            for (auto v = first; v != last; ++v)
+            if (const auto views = st.page_views.find(it->second.page); views != st.page_views.end())
             {
-                if (v->second != vpage)
+                for (const uint64_t view : views->second)
                 {
-                    add(v->second * kPhysicalPageSize);
+                    if (view != vpage)
+                    {
+                        add(view * kPhysicalPageSize);
+                    }
                 }
             }
         }
@@ -1497,6 +1652,49 @@ namespace ame::xbox
         st.page_release_hook = hook;
     }
 
+    std::vector<XmemRange> xmemGpuAllocations()
+    {
+        std::vector<XmemRange> out;
+        std::vector<uint64_t> graphics;
+        {
+            auto& st = state();
+            std::lock_guard lock(st.mutex);
+            for (const auto& [va, size] : st.default_ranges)
+            {
+                if (auto b = st.default_blocks.find(reinterpret_cast<void*>(va)); b != st.default_blocks.end() &&
+                                                                                  b->second.vm)
+                {
+                    out.push_back({va, size});
+                }
+            }
+            for (const auto& [base, flags] : st.virtual_flags)
+            {
+                if (isGraphicsMemory(flags))
+                {
+                    graphics.push_back(base);
+                }
+            }
+        }
+        nt::MemorySpace* mem = environment().memory;
+        for (const uint64_t base : graphics)
+        {
+            uint64_t alloc_base = 0;
+            uint64_t size = 0;
+            if (mem && mem->allocationRange(base, alloc_base, size))
+            {
+                out.push_back({alloc_base, size});
+            }
+        }
+        return out;
+    }
+
+    void xmemSetGpuAllocHook(void (*hook)(uint64_t va, uint64_t size)) noexcept
+    {
+        auto& st = state();
+        std::lock_guard lock(st.mutex);
+        st.gpu_alloc_hook = hook;
+    }
+
     void xmemSetMappingChangeHook(void (*hook)(const XmemRange* ranges, size_t count)) noexcept
     {
         auto& st = state();
@@ -1504,7 +1702,8 @@ namespace ame::xbox
         st.mapping_change_hook = hook;
     }
 
-    static bool aliasPages(uint64_t destination_va, std::span<const uint64_t> source_vas) noexcept
+    static bool aliasPages(uint64_t destination_va, std::span<const uint64_t> source_vas,
+                           std::vector<XmemRange>& changed) noexcept
     {
         if (destination_va % kPhysicalPageSize != 0)
         {
@@ -1546,18 +1745,25 @@ namespace ame::xbox
                              static_cast<unsigned long long>(source_vas[i]));
                 return false;
             }
-            pfns[i] = it->second * kFramesPerPage;
+            pfns[i] = it->second.page * kFramesPerPage;
         }
         // On the console the destination is GPU-only (its CPU protection may be PAGE_NOACCESS). Here the GPU reaches
         // it through the host mapping, so these views are always read/write.
-        return mapPagesLocked(st, destination_va, pfns.size(), pfns.data(),
+        return mapPagesLocked(st, destination_va, pfns.size(), pfns.data(), changed,
                                 platform::VmProt::read | platform::VmProt::write, false);
     }
 
     bool xmemAliasPages(uint64_t destination_va, std::span<const uint64_t> source_vas) noexcept
     {
-        const bool ok = aliasPages(destination_va, source_vas);
-        notifyMappingChange(destination_va, source_vas.size() * kPhysicalPageSize);
+        std::vector<XmemRange> changed;
+        const bool ok = aliasPages(destination_va, source_vas, changed);
+        // Pages mapped again to the page they showed keep their mapping and are not reported; after a failure any
+        // page may have changed.
+        if (!ok)
+        {
+            changed = {XmemRange{destination_va, source_vas.size() * kPhysicalPageSize}};
+        }
+        notifyMappingChanges(std::move(changed));
         if (ok && !source_vas.empty())
         {
             platform::WriteTracker::instance().registerRegion(destination_va, source_vas.size() * kPhysicalPageSize);

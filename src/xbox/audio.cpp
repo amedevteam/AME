@@ -6,6 +6,8 @@
 #include "xbox/xapu_opus.hpp"
 
 #include "common/byte_writer.hpp"
+#include "common/config.hpp"
+#include "nt/guest_clock.hpp"
 #include "platform/host_vm.hpp"
 
 #include <algorithm>
@@ -464,11 +466,7 @@ namespace ame::xbox
 
         bool audioTrace()
         {
-            static const bool on = [] {
-                const char* v = std::getenv("AME_AUDIO_TRACE");
-                return v && *v && *v != '0';
-            }();
-            return on;
+            return ame::config().xbox.audio_trace;
         }
 
         std::string hexBytes(const void* data, size_t n)
@@ -542,12 +540,16 @@ namespace ame::xbox
             {
                 std::shared_ptr<shape::XmaEngine> xma = a.xma;
                 lock.unlock();
-                if (xma)
+                // No audio frames pass while guest time is paused.
+                if (!nt::guestTimeline().paused())
                 {
-                    std::lock_guard xma_lock(xma->mutex());
-                    xma->processFrame();
+                    if (xma)
+                    {
+                        std::lock_guard xma_lock(xma->mutex());
+                        xma->processFrame();
+                    }
+                    a.audio_frame.fetch_add(1, std::memory_order_release);
                 }
-                a.audio_frame.fetch_add(1, std::memory_order_release);
                 next += kAudioFramePeriod;
                 const auto now = std::chrono::steady_clock::now();
                 if (now - next > std::chrono::milliseconds(50))
@@ -693,8 +695,7 @@ namespace ame::xbox
 
         uint32_t nowUsec()
         {
-            using namespace std::chrono;
-            return static_cast<uint32_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+            return static_cast<uint32_t>(nt::guestTimeline().now() / 1000);
         }
 
         void postMessageLocked(AcpClient& c, AcpMessage m)

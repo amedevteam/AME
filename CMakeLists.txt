@@ -34,6 +34,7 @@ option(AME_BUILD_TESTS "Build basic unit tests" ON)
 option(VALIDATION_TESTS "Build comprehensive shader and hardware validation test suites" OFF)
 option(AME_ENABLE_RDNA2_ORACLE "Build Linux libdrm_amdgpu RDNA2 hardware oracle UMD" ON)
 option(AME_SDL3 "Build the SDL3 host window, input and audio output (vendored SDL3); OFF runs `ame` headless" ON)
+option(AME_NVTX "NVTX ranges on CPU phases (translation, uploads, submits) for Nsight Systems" OFF)
 
 find_package(Threads REQUIRED)
 find_package(Vulkan REQUIRED)
@@ -127,12 +128,27 @@ add_library(ame_dragonbox STATIC
 target_include_directories(ame_dragonbox PUBLIC third_party/dragonbox/include)
 
 add_library(ame_common STATIC
+    src/common/config.cpp
+    src/common/log.cpp
     src/common/mem_stats.cpp
     src/common/pe_image.cpp
 )
 target_include_directories(ame_common PUBLIC src)
-target_link_libraries(ame_common PUBLIC ame_dragonbox)
+target_link_libraries(ame_common PUBLIC ame_dragonbox Threads::Threads)
 ame_configure_warnings(ame_common)
+# NVTX ranges on the CPU phases (src/common/nvtx.hpp) for Nsight Systems timelines. The headers come with Nsight
+# Systems or CUDA (AME_NVTX_INCLUDE_DIR overrides); OFF compiles the ranges out.
+if(AME_NVTX)
+    file(GLOB AME_NVTX_HINTS LIST_DIRECTORIES true "/opt/nvidia/nsight-systems/*/target-linux-x64/nvtx/include"
+         "/usr/local/cuda*/include")
+    find_path(AME_NVTX_INCLUDE_DIR nvtx3/nvToolsExt.h HINTS ${AME_NVTX_HINTS})
+    if(NOT AME_NVTX_INCLUDE_DIR)
+        message(FATAL_ERROR "AME_NVTX: nvtx3/nvToolsExt.h not found; set AME_NVTX_INCLUDE_DIR")
+    endif()
+    target_include_directories(ame_common SYSTEM PUBLIC "${AME_NVTX_INCLUDE_DIR}")
+    target_compile_definitions(ame_common PUBLIC AME_NVTX=1)
+    target_link_libraries(ame_common PUBLIC ${CMAKE_DL_LIBS})
+endif()
 
 if(WIN32)
     set(PLATFORM_SOURCES
@@ -174,6 +190,7 @@ ame_configure_warnings(ame_platform)
 add_library(ame_nt STATIC
     src/nt/apiset.cpp
     src/nt/handle_table.cpp
+    src/nt/guest_clock.cpp
     src/nt/sync_objects.cpp
     src/nt/vfs.cpp
     src/nt/kusd.cpp
@@ -212,12 +229,16 @@ add_library(ame_xbox STATIC
     src/xbox/mmdevapi.cpp
     src/xbox/shape_xma.cpp
     src/xbox/d3d12/bindless_heap.cpp
+    src/xbox/d3d12/bvh_builder.cpp
     src/xbox/d3d12/bvh_check.cpp
     src/xbox/d3d12/command_descriptors.cpp
     src/xbox/d3d12/command_execute.cpp
     src/xbox/d3d12/command_graphics.cpp
+    src/xbox/d3d12/command_indirect.cpp
     src/xbox/d3d12/command_list.cpp
+    src/xbox/d3d12/command_queries.cpp
     src/xbox/d3d12/command_queue_exec.cpp
+    src/xbox/d3d12/descriptor_audit.cpp
     src/xbox/d3d12/descriptors.cpp
     src/xbox/d3d12/device.cpp
     src/xbox/d3d12/frame_dump.cpp
@@ -229,6 +250,7 @@ add_library(ame_xbox STATIC
     src/xbox/d3d12/root_signature.cpp
     src/xbox/d3d12/shader_dump.cpp
     src/xbox/d3d12/submission_crumbs.cpp
+    src/xbox/d3d12/native_rt.cpp
     src/xbox/d3d12/texture_blit.cpp
     src/xbox/d3d12/texture_layout.cpp
     src/xbox/d3d12/translation_cache.cpp
@@ -253,6 +275,7 @@ add_library(ame_xbox STATIC
     src/xbox/xdisplay.cpp
     src/xbox/xgamesave.cpp
     src/xbox/xpersistentlocalstorage.cpp
+    src/xbox/xstore.cpp
     src/xbox/xma2.cpp
     src/xbox/xma2_tables.cpp
     src/xbox/xmem.cpp
@@ -272,11 +295,22 @@ add_library(ame_shader STATIC
     src/shader/xbox_container.cpp
     src/shader/gfx10_isa.cpp
     src/shader/resource_tracker.cpp
+    src/shader/image_class_inference.cpp
     src/shader/ir.cpp
     src/shader/structurize.cpp
     src/shader/lane_analysis.cpp
     src/shader/spirv_emit.cpp
+    src/shader/spirv_emit_f64.cpp
+    src/shader/spirv_emit_graphics.cpp
+    src/shader/spirv_emit_image.cpp
+    src/shader/spirv_emit_lds.cpp
+    src/shader/spirv_emit_memory.cpp
+    src/shader/spirv_emit_operands.cpp
+    src/shader/spirv_emit_salu.cpp
+    src/shader/spirv_emit_valu.cpp
+    src/shader/spirv_emit_wave.cpp
     src/shader/spirv_module.cpp
+    src/shader/spirv_softbvh.cpp
     src/shader/compiler.cpp
     src/shader/graphics.cpp
     src/shader/spirv_optimize.cpp
@@ -284,8 +318,18 @@ add_library(ame_shader STATIC
     src/shader/serialize.cpp
     src/shader/tir.cpp
     src/shader/tir_lower.cpp
+    src/shader/tir_lower_graphics.cpp
+    src/shader/tir_lower_image.cpp
+    src/shader/tir_lower_memory.cpp
+    src/shader/tir_lower_operands.cpp
+    src/shader/tir_lower_salu.cpp
+    src/shader/tir_lower_subgroup.cpp
+    src/shader/tir_lower_valu.cpp
     src/shader/tir_passes.cpp
+    src/shader/tir_raylog.cpp
+    src/shader/tir_raytrace.cpp
     src/shader/tir_spirv.cpp
+    src/shader/tir_wave64.cpp
 )
 # The SPIR-V optimizer runs on every translated module at PSO creation, so it is part of the runtime.
 target_link_libraries(ame_shader PUBLIC ame_common ZLIB::ZLIB PRIVATE SPIRV-Headers::SPIRV-Headers SPIRV-Tools-opt)
@@ -361,15 +405,20 @@ ame_configure_warnings(ame-convert)
 
 # 3. Developer inspection, coverage census, and hardware oracle CLI
 add_executable(ame-dev
+    src/apps/dev/diff_accel.cpp
     src/apps/dev/diff_graphics.cpp
+    src/apps/dev/diff_rt.cpp
     src/apps/dev/diff_runner.cpp
     src/apps/dev/diff_shaders.cpp
+    src/apps/dev/rt_scene.cpp
     src/apps/dev/main.cpp
+    src/apps/dev/replay_bink.cpp
     src/apps/dev/shader_archive.cpp
+    src/apps/dev/time_shaders.cpp
     src/apps/dev/validate_shaders.cpp
 )
-target_link_libraries(ame-dev PRIVATE ame_xbox ame_shader ame_shader_validate SPIRV-Headers::SPIRV-Headers Vulkan::Vulkan
-                                      ZLIB::ZLIB)
+target_link_libraries(ame-dev PRIVATE ame_xbox ame_shader ame_shader_validate SPIRV-Headers::SPIRV-Headers
+                                      SPIRV-Tools-static Vulkan::Vulkan ZLIB::ZLIB)
 # bench-shaders forks per driver compile and reads perf counters and /proc.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(ame-dev PRIVATE src/apps/dev/bench_shaders.cpp)
@@ -401,6 +450,27 @@ if(AME_BUILD_TESTS)
         set_tests_properties(detile_spirv_up_to_date PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
+    # Environment variable parsing (common/env.hpp): flags, numbers, choices and their warnings.
+    add_executable(test_env tests/test_env.cpp)
+    target_link_libraries(test_env PRIVATE ame_common)
+    ame_configure_warnings(test_env)
+    add_test(NAME env COMMAND test_env)
+
+    # Settings (common/config.hpp): loading, the startup line, the translation key, overrides, documentation.
+    add_executable(test_config tests/test_config.cpp)
+    target_link_libraries(test_config PRIVATE ame_common)
+    target_compile_definitions(test_config PRIVATE "AME_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\"")
+    ame_configure_warnings(test_config)
+    add_test(NAME config COMMAND test_config)
+
+    if(NOT WIN32)
+        # Queued logger (common/log.hpp): order, format, drop accounting, flush on exit and on fatal paths.
+        add_executable(test_log tests/test_log.cpp)
+        target_link_libraries(test_log PRIVATE ame_common)
+        ame_configure_warnings(test_log)
+        add_test(NAME log COMMAND test_log)
+    endif()
+
     # Present overlay: PSO compile counters and overlay show / hide timing.
     add_executable(test_d3d12_overlay tests/test_d3d12_overlay.cpp)
     target_link_libraries(test_d3d12_overlay PRIVATE ame_xbox)
@@ -412,6 +482,12 @@ if(AME_BUILD_TESTS)
     target_link_libraries(test_d3d12_frame_statistics PRIVATE ame_xbox)
     ame_configure_warnings(test_d3d12_frame_statistics)
     add_test(NAME d3d12_frame_statistics COMMAND test_d3d12_frame_statistics)
+
+    # Buffer V# checks as RDNA2 untyped MUBUF accesses read the descriptor.
+    add_executable(test_d3d12_buffer_descriptor tests/test_d3d12_buffer_descriptor.cpp)
+    target_link_libraries(test_d3d12_buffer_descriptor PRIVATE ame_xbox)
+    ame_configure_warnings(test_d3d12_buffer_descriptor)
+    add_test(NAME d3d12_buffer_descriptor COMMAND test_d3d12_buffer_descriptor)
 
     # Opt-in FidelityFX upscaler HLE stub (AME_UPSCALER=native|noop|passthrough) and D3D12 passthrough blit.
     add_executable(test_fidelityfx tests/test_fidelityfx.cpp)
@@ -452,6 +528,12 @@ if(AME_BUILD_TESTS)
     ame_configure_warnings(test_title_quirks)
     add_test(NAME title_quirks COMMAND test_title_quirks)
 
+    # Guest time: pause arithmetic, monotonic reads under concurrent pauses, NT timeouts shifted by a pause.
+    add_executable(test_guest_clock tests/test_guest_clock.cpp)
+    target_link_libraries(test_guest_clock PRIVATE ame_nt)
+    ame_configure_warnings(test_guest_clock)
+    add_test(NAME guest_clock COMMAND test_guest_clock)
+
     # Page write tracking (platform::write_tracker): private memory, section views and aliases, overlapping watches,
     # remaps, soft-dirty epochs, and the off switch callers fall back from.
     add_executable(test_write_tracker tests/test_write_tracker.cpp)
@@ -464,6 +546,8 @@ if(AME_BUILD_TESTS)
     endif()
     add_test(NAME write_tracker_off COMMAND test_write_tracker)
     set_tests_properties(write_tracker_off PROPERTIES ENVIRONMENT AME_WRITE_TRACKER=off)
+    add_test(NAME write_tracker_no_fault_gate COMMAND test_write_tracker)
+    set_tests_properties(write_tracker_no_fault_gate PROPERTIES ENVIRONMENT AME_HARVEST_FAULT_GATE=0)
     # WriteTracker cost at tens of thousands of watches; prints timings, skips (77) without uffd_wp.
     add_executable(test_write_tracker_bench tests/test_write_tracker_bench.cpp)
     target_link_libraries(test_write_tracker_bench PRIVATE ame_platform)
@@ -483,6 +567,21 @@ if(AME_BUILD_TESTS)
     target_include_directories(test_bvh_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     ame_configure_warnings(test_bvh_check)
     add_test(NAME bvh_check COMMAND test_bvh_check)
+    # diff-rt's CPU-written XDXR structures against brute force on the intersection unit model; shadow tables.
+    add_executable(test_rt_scene tests/test_rt_scene.cpp src/apps/dev/rt_scene.cpp)
+    target_include_directories(test_rt_scene PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_rt_scene PRIVATE Vulkan::Vulkan)
+    ame_configure_warnings(test_rt_scene)
+    add_test(NAME rt_scene COMMAND test_rt_scene)
+    add_executable(test_raw_cells tests/test_raw_cells.cpp)
+    target_include_directories(test_raw_cells PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    ame_configure_warnings(test_raw_cells)
+    add_test(NAME raw_cells COMMAND test_raw_cells)
+    # The best-fit suballocator of VkImageCache's memory blocks, and the block-size simulation.
+    add_executable(test_range_allocator tests/test_range_allocator.cpp)
+    target_include_directories(test_range_allocator PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    ame_configure_warnings(test_range_allocator)
+    add_test(NAME range_allocator COMMAND test_range_allocator)
 
     # XMA2 decoder: codebooks, transforms, crafted bitstreams, fuzzing and the reference vectors.
     add_executable(test_xma2 tests/test_xma2.cpp)
@@ -510,6 +609,13 @@ if(AME_BUILD_TESTS)
     ame_configure_warnings(test_native_exec)
     add_test(NAME native_exec COMMAND test_native_exec)
 
+    if(NOT WIN32)
+        add_executable(test_host_fault_report tests/test_host_fault_report.cpp)
+        target_link_libraries(test_host_fault_report PRIVATE ame_xbox)
+        ame_configure_warnings(test_host_fault_report)
+        add_test(NAME host_fault_report COMMAND test_host_fault_report)
+    endif()
+
     # Input snapshot buffer, SDL event translation (synthetic events, no display) and GameInput mapping.
     add_executable(test_host_input tests/test_host_input.cpp)
     target_link_libraries(test_host_input PRIVATE ame_xbox ame_host_ui)
@@ -536,7 +642,9 @@ if(AME_BUILD_TESTS)
     target_link_libraries(test_vk_address_table PRIVATE ame_xbox)
     ame_configure_warnings(test_vk_address_table)
     add_test(NAME vk_address_table COMMAND test_vk_address_table)
-    set_tests_properties(vk_address_table PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME vk_address_table_tir COMMAND test_vk_address_table)
+    set_tests_properties(vk_address_table vk_address_table_tir PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_address_table_tir PROPERTIES ENVIRONMENT "AME_SHADER_IR=1;AME_SHADER_IR_CS=1")
 
     # Per-page host-pointer imports against sparse rebinds into one long-lived import (prints the costs).
     add_executable(test_vk_import_bench tests/test_vk_import_bench.cpp)
@@ -559,6 +667,26 @@ if(AME_BUILD_TESTS)
     set_tests_properties(vk_memory_residency_vvl PROPERTIES ENVIRONMENT
         "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
 
+    # AME_VK_VALIDATION=threads: the layer's thread-safety checks alone report a command pool shared by two threads.
+    add_executable(test_vk_thread_safety tests/test_vk_thread_safety.cpp)
+    target_link_libraries(test_vk_thread_safety PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_thread_safety)
+    add_test(NAME vk_thread_safety COMMAND test_vk_thread_safety)
+    add_test(NAME vk_thread_safety_amd COMMAND test_vk_thread_safety)
+    set_tests_properties(vk_thread_safety vk_thread_safety_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_thread_safety_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # Dedicated image allocations spilled to host memory from several threads at once, as during the title's load.
+    add_executable(test_vk_overflow_alloc_stress tests/test_vk_overflow_alloc_stress.cpp)
+    target_link_libraries(test_vk_overflow_alloc_stress PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_overflow_alloc_stress)
+    add_test(NAME vk_overflow_alloc_stress COMMAND test_vk_overflow_alloc_stress)
+    add_test(NAME vk_overflow_alloc_stress_amd COMMAND test_vk_overflow_alloc_stress)
+    set_tests_properties(vk_overflow_alloc_stress vk_overflow_alloc_stress_amd PROPERTIES SKIP_RETURN_CODE 77
+        ENVIRONMENT "AME_STRESS_SECONDS=5;AME_VK_ADDRESS_REPORT=1")
+    set_tests_properties(vk_overflow_alloc_stress_amd PROPERTIES ENVIRONMENT
+        "AME_STRESS_SECONDS=5;AME_VK_ADDRESS_REPORT=1;AME_VK_DEVICE=AMD")
+
     # RGB9E5 images held as B10G11R11 (forced on any device): which images, conversion on upload and readback.
     add_executable(test_rgb9e5_substitute tests/test_rgb9e5_substitute.cpp)
     target_link_libraries(test_rgb9e5_substitute PRIVATE ame_xbox)
@@ -567,6 +695,207 @@ if(AME_BUILD_TESTS)
     add_test(NAME rgb9e5_substitute_amd COMMAND test_rgb9e5_substitute)
     set_tests_properties(rgb9e5_substitute rgb9e5_substitute_amd PROPERTIES SKIP_RETURN_CODE 77)
     set_tests_properties(rgb9e5_substitute_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # CPU-staged uploads hold guest memory as of their submission: writes after the staging copy are staged again.
+    add_executable(test_vk_restage tests/test_vk_restage.cpp)
+    target_link_libraries(test_vk_restage PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_restage)
+    add_test(NAME vk_restage COMMAND test_vk_restage)
+    add_test(NAME vk_restage_amd COMMAND test_vk_restage)
+    set_tests_properties(vk_restage vk_restage_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_restage_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # LINEAR textures whose row pitch is wider than their rows upload row for row, staged by the CPU or copied by the GPU.
+    add_executable(test_vk_linear_pitch tests/test_vk_linear_pitch.cpp)
+    target_link_libraries(test_vk_linear_pitch PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_linear_pitch)
+    add_test(NAME vk_linear_pitch COMMAND test_vk_linear_pitch)
+    add_test(NAME vk_linear_pitch_amd COMMAND test_vk_linear_pitch)
+    set_tests_properties(vk_linear_pitch vk_linear_pitch_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_linear_pitch_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # Reported writes (DirectStorage, XMem copies) upload only the levels they touch; other writes every level.
+    add_executable(test_vk_partial_reload tests/test_vk_partial_reload.cpp)
+    target_link_libraries(test_vk_partial_reload PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_partial_reload)
+    add_test(NAME vk_partial_reload COMMAND test_vk_partial_reload)
+    add_test(NAME vk_partial_reload_amd COMMAND test_vk_partial_reload)
+    set_tests_properties(vk_partial_reload vk_partial_reload_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_partial_reload_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # A streamed texture array whose top level is unmapped loads its mapped levels, slice by slice.
+    add_executable(test_vk_partial_array tests/test_vk_partial_array.cpp)
+    target_link_libraries(test_vk_partial_array PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_partial_array)
+    add_test(NAME vk_partial_array COMMAND test_vk_partial_array)
+    add_test(NAME vk_partial_array_amd COMMAND test_vk_partial_array)
+    set_tests_properties(vk_partial_array vk_partial_array_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_partial_array_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # Unmapped levels of an image in memory another image used before read zero, not that image's bytes.
+    add_executable(test_vk_image_stale_memory tests/test_vk_image_stale_memory.cpp)
+    target_link_libraries(test_vk_image_stale_memory PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_image_stale_memory)
+    add_test(NAME vk_image_stale_memory COMMAND test_vk_image_stale_memory)
+    add_test(NAME vk_image_stale_memory_amd COMMAND test_vk_image_stale_memory)
+    set_tests_properties(vk_image_stale_memory vk_image_stale_memory_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_image_stale_memory_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # At the VRAM budget images take other buckets' device-local block space, and mostly free host blocks drain.
+    add_executable(test_vk_image_placement tests/test_vk_image_placement.cpp)
+    target_link_libraries(test_vk_image_placement PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_image_placement)
+    add_test(NAME vk_image_placement COMMAND test_vk_image_placement)
+    add_test(NAME vk_image_placement_amd COMMAND test_vk_image_placement)
+    set_tests_properties(vk_image_placement vk_image_placement_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_image_placement_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # Translations share the guest-write harvest that started after the point their work was submitted at.
+    add_executable(test_vk_harvest_points tests/test_vk_harvest_points.cpp)
+    target_link_libraries(test_vk_harvest_points PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_harvest_points)
+    add_test(NAME vk_harvest_points COMMAND test_vk_harvest_points)
+    add_test(NAME vk_harvest_points_amd COMMAND test_vk_harvest_points)
+    set_tests_properties(vk_harvest_points vk_harvest_points_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_harvest_points_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # Guest-write harvests walking GiBs of watched textures in scattered views: five queue threads taking them under
+    # the image cache's lock vs before it, and a modelled frame needing harvests after each translation's start vs
+    # after its ExecuteCommandLists. Prints timings; skips (77) without uffd_wp or a Vulkan device.
+    add_executable(test_image_harvest_bench tests/test_image_harvest_bench.cpp)
+    target_link_libraries(test_image_harvest_bench PRIVATE ame_xbox)
+    ame_configure_warnings(test_image_harvest_bench)
+    add_test(NAME image_harvest_bench COMMAND test_image_harvest_bench)
+    set_tests_properties(image_harvest_bench PROPERTIES SKIP_RETURN_CODE 77)
+
+    # Image ids stay unique across replacements at the same VA, also when the driver reuses a destroyed handle.
+    add_executable(test_vk_image_identity tests/test_vk_image_identity.cpp)
+    target_link_libraries(test_vk_image_identity PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_image_identity)
+    add_test(NAME vk_image_identity COMMAND test_vk_image_identity)
+    add_test(NAME vk_image_identity_amd COMMAND test_vk_image_identity)
+    set_tests_properties(vk_image_identity vk_image_identity_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_image_identity_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # Idle sampled images evicted under the VRAM budget and reloaded, never while in flight or bindless-referenced.
+    add_executable(test_vk_image_eviction tests/test_vk_image_eviction.cpp)
+    target_link_libraries(test_vk_image_eviction PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_image_eviction)
+    add_test(NAME vk_image_eviction COMMAND test_vk_image_eviction)
+    add_test(NAME vk_image_eviction_amd COMMAND test_vk_image_eviction)
+    add_test(NAME vk_image_eviction_vvl COMMAND test_vk_image_eviction)
+    set_tests_properties(vk_image_eviction vk_image_eviction_amd vk_image_eviction_vvl PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_image_eviction_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+    set_tests_properties(vk_image_eviction_vvl PROPERTIES ENVIRONMENT
+        "AME_VK_DEVICE=AMD;AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
+
+    # Images and views made off VkImageCache's lock, publish races, pinned lifetimes, slabs allocated ahead.
+    add_executable(test_vk_image_off_lock tests/test_vk_image_off_lock.cpp)
+    target_link_libraries(test_vk_image_off_lock PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_image_off_lock)
+    add_test(NAME vk_image_off_lock COMMAND test_vk_image_off_lock)
+    add_test(NAME vk_image_off_lock_amd COMMAND test_vk_image_off_lock)
+    add_test(NAME vk_image_off_lock_vvl COMMAND test_vk_image_off_lock)
+    set_tests_properties(vk_image_off_lock vk_image_off_lock_amd vk_image_off_lock_vvl PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_image_off_lock_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+    set_tests_properties(vk_image_off_lock_vvl PROPERTIES ENVIRONMENT
+        "AME_VK_DEVICE=AMD;AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
+
+    # Image memory under streaming churn: dedicated requirements, driver calls per image, held/live bytes, and
+    # ranges of forgotten images in flight never handed out again.
+    add_executable(test_vk_image_churn tests/test_vk_image_churn.cpp)
+    target_link_libraries(test_vk_image_churn PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_image_churn)
+    add_test(NAME vk_image_churn COMMAND test_vk_image_churn)
+    add_test(NAME vk_image_churn_amd COMMAND test_vk_image_churn)
+    add_test(NAME vk_image_churn_vvl COMMAND test_vk_image_churn)
+    set_tests_properties(vk_image_churn vk_image_churn_amd vk_image_churn_vvl PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_image_churn_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+    set_tests_properties(vk_image_churn_vvl PROPERTIES ENVIRONMENT
+        "AME_VK_DEVICE=AMD;AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
+
+    # Bindless syncs on five threads making their new images in batches off the locks: where the time goes.
+    add_executable(test_vk_image_batch_bench tests/test_vk_image_batch_bench.cpp)
+    target_link_libraries(test_vk_image_batch_bench PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_image_batch_bench)
+    add_test(NAME vk_image_batch_bench COMMAND test_vk_image_batch_bench)
+    add_test(NAME vk_image_batch_bench_amd COMMAND test_vk_image_batch_bench)
+    set_tests_properties(vk_image_batch_bench vk_image_batch_bench_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_image_batch_bench_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # VkImageCache's lock knows its holder: taking it again aborts instead of hanging.
+    add_executable(test_image_cache_mutex tests/test_image_cache_mutex.cpp)
+    target_link_libraries(test_image_cache_mutex PRIVATE ame_xbox)
+    ame_configure_warnings(test_image_cache_mutex)
+    add_test(NAME image_cache_mutex COMMAND test_image_cache_mutex)
+
+    # A texture wave uploaded while other threads take the image lock: their waits.
+    add_executable(test_vk_image_upload_lock_bench tests/test_vk_image_upload_lock_bench.cpp)
+    target_link_libraries(test_vk_image_upload_lock_bench PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_image_upload_lock_bench)
+    add_test(NAME vk_image_upload_lock_bench COMMAND test_vk_image_upload_lock_bench)
+    add_test(NAME vk_image_upload_lock_bench_amd COMMAND test_vk_image_upload_lock_bench)
+    set_tests_properties(vk_image_upload_lock_bench vk_image_upload_lock_bench_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_image_upload_lock_bench_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # AME_VK_ADDRESS_REPORT=1 keeps small sampled images in slabs, recorded at the slab address plus their offset.
+    add_executable(test_vk_image_slab_addresses tests/test_vk_image_slab_addresses.cpp)
+    target_link_libraries(test_vk_image_slab_addresses PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_image_slab_addresses)
+    add_test(NAME vk_image_slab_addresses COMMAND test_vk_image_slab_addresses)
+    add_test(NAME vk_image_slab_addresses_amd COMMAND test_vk_image_slab_addresses)
+    set_tests_properties(vk_image_slab_addresses vk_image_slab_addresses_amd PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_image_slab_addresses_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # Stencil SRVs of a depth/stencil target: resolve to the target and view its stencil aspect.
+    add_executable(test_vk_stencil_view tests/test_vk_stencil_view.cpp)
+    target_link_libraries(test_vk_stencil_view PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_stencil_view)
+    add_test(NAME vk_stencil_view COMMAND test_vk_stencil_view)
+    add_test(NAME vk_stencil_view_amd COMMAND test_vk_stencil_view)
+    add_test(NAME vk_stencil_view_vvl COMMAND test_vk_stencil_view)
+    set_tests_properties(vk_stencil_view vk_stencil_view_amd vk_stencil_view_vvl PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_stencil_view_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+    set_tests_properties(vk_stencil_view_vvl PROPERTIES ENVIRONMENT
+        "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
+
+    # Compute UAVs of depth/stencil planes store to plane images filled from, and copied back into, the target.
+    add_executable(test_vk_depth_planes tests/test_vk_depth_planes.cpp)
+    target_link_libraries(test_vk_depth_planes PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_depth_planes)
+    add_test(NAME vk_depth_planes COMMAND test_vk_depth_planes)
+    add_test(NAME vk_depth_planes_amd COMMAND test_vk_depth_planes)
+    add_test(NAME vk_depth_planes_vvl COMMAND test_vk_depth_planes)
+    set_tests_properties(vk_depth_planes vk_depth_planes_amd vk_depth_planes_vvl PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_depth_planes_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+    set_tests_properties(vk_depth_planes_vvl PROPERTIES ENVIRONMENT
+        "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
+
+    # AME_DESCRIPTOR_AUDIT on commands naming images directly: images a held plane fill names stay, and early
+    # destruction is reported.
+    add_executable(test_vk_image_references tests/test_vk_image_references.cpp)
+    target_link_libraries(test_vk_image_references PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_image_references)
+    add_test(NAME vk_image_references COMMAND test_vk_image_references)
+    add_test(NAME vk_image_references_amd COMMAND test_vk_image_references)
+    add_test(NAME vk_image_references_vvl COMMAND test_vk_image_references)
+    set_tests_properties(vk_image_references vk_image_references_amd vk_image_references_vvl PROPERTIES
+        SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_image_references_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+    set_tests_properties(vk_image_references_vvl PROPERTIES ENVIRONMENT
+        "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
+
+    # Traced dispatches' buffer dumps: copies right before and after a write see the contents of those moments.
+    add_executable(test_vk_buffer_readback tests/test_vk_buffer_readback.cpp)
+    target_link_libraries(test_vk_buffer_readback PRIVATE ame_xbox)
+    ame_configure_warnings(test_vk_buffer_readback)
+    add_test(NAME vk_buffer_readback COMMAND test_vk_buffer_readback)
+    add_test(NAME vk_buffer_readback_amd COMMAND test_vk_buffer_readback)
+    add_test(NAME vk_buffer_readback_vvl COMMAND test_vk_buffer_readback)
+    set_tests_properties(vk_buffer_readback vk_buffer_readback_amd vk_buffer_readback_vvl PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vk_buffer_readback_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+    set_tests_properties(vk_buffer_readback_vvl PROPERTIES ENVIRONMENT
+        "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
 
     # Runtime-format typed buffers as storage buffers (as on NVIDIA) against the static-format path, on the default
     # device and on an AMD one when present; skipped (77) without a usable device.
@@ -595,6 +924,34 @@ if(AME_BUILD_TESTS)
     add_test(NAME vk_float_atomics_amd COMMAND test_vk_float_atomics)
     set_tests_properties(vk_float_atomics vk_float_atomics_amd PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     set_tests_properties(vk_float_atomics_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # Byte and short stores into shared dwords: native 8/16-bit stores and the atomic pair, exact on both GPUs.
+    add_executable(test_vk_narrow_stores tests/test_vk_narrow_stores.cpp)
+    target_link_libraries(test_vk_narrow_stores PRIVATE ame_xbox ame_shader_validate SPIRV-Headers::SPIRV-Headers)
+    ame_configure_warnings(test_vk_narrow_stores)
+    add_test(NAME vk_narrow_stores COMMAND test_vk_narrow_stores)
+    add_test(NAME vk_narrow_stores_amd COMMAND test_vk_narrow_stores)
+    set_tests_properties(vk_narrow_stores vk_narrow_stores_amd PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    set_tests_properties(vk_narrow_stores_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    add_executable(test_vk_ray_query tests/test_vk_ray_query.cpp)
+    target_link_libraries(test_vk_ray_query PRIVATE ame_common Vulkan::Vulkan)
+    ame_configure_warnings(test_vk_ray_query)
+    add_test(NAME vk_ray_query COMMAND test_vk_ray_query)
+    add_test(NAME vk_ray_query_amd COMMAND test_vk_ray_query)
+    set_tests_properties(vk_ray_query vk_ray_query_amd PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    set_tests_properties(vk_ray_query_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+    # HLE XboxBvhBuilder.dll with AME_RT_NATIVE=1: the hooked exports build native acceleration structures and
+    # their shadow tables, traced against brute force. Only on the GPU AME_VK_DEVICE names.
+    add_executable(test_native_rt_builder tests/test_native_rt_builder.cpp src/apps/dev/rt_scene.cpp)
+    target_link_libraries(test_native_rt_builder PRIVATE ame_xbox Vulkan::Vulkan)
+    ame_configure_warnings(test_native_rt_builder)
+    add_test(NAME native_rt_builder_amd COMMAND test_native_rt_builder)
+    add_test(NAME native_rt_builder_nvidia COMMAND test_native_rt_builder)
+    set_tests_properties(native_rt_builder_amd native_rt_builder_nvidia PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    set_tests_properties(native_rt_builder_amd PROPERTIES ENVIRONMENT "AME_VK_DEVICE=AMD;AME_RT_NATIVE=1")
+    set_tests_properties(native_rt_builder_nvidia PROPERTIES ENVIRONMENT "AME_VK_DEVICE=NVIDIA;AME_RT_NATIVE=1")
 
     # Sync primitive stress test: host backends directly, plus guest kernelbase/ntdll paths when the
     # sysroot is vendored. AME_SYNC_STRESS_ITERS scales it up for soak runs.
@@ -775,6 +1132,25 @@ if(AME_BUILD_TESTS)
         set_tests_properties(d3d12_page_mapping d3d12_page_mapping_amd PROPERTIES SKIP_RETURN_CODE 77)
         set_tests_properties(d3d12_page_mapping_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
 
+        # UAV clears (R32_UINT whole/rect, R16_UINT, R32_FLOAT), float clears of integer render targets and UAVs, and
+        # texture CopyResource over GPU-written contents, read back with CopyTextureRegion; skipped (77) without Vulkan.
+        ame_fixture_object(D3D12_CLEAR_COPY_OBJ "${CMAKE_C_COMPILER}" d3d12_clear_copy_win64.c
+            d3d12_clear_copy_win64.obj)
+        ame_fixture_link(D3D12_CLEAR_COPY_EXE d3d12_clear_copy_win64.exe
+            FLAGS /subsystem:console /entry:main_entry
+            INPUTS "${D3D12_CLEAR_COPY_OBJ}" "${D3D12XS_LIB}")
+        add_custom_target(d3d12_clear_copy_win64_fixture DEPENDS "${D3D12_CLEAR_COPY_EXE}")
+        add_executable(test_d3d12_clear_copy tests/test_d3d12_clear_copy.cpp)
+        add_dependencies(test_d3d12_clear_copy d3d12_clear_copy_win64_fixture)
+        target_link_libraries(test_d3d12_clear_copy PRIVATE ame_xbox)
+        target_compile_definitions(test_d3d12_clear_copy PRIVATE
+            "AME_D3D12_CLEAR_COPY_EXE=\"${D3D12_CLEAR_COPY_EXE}\"")
+        ame_configure_warnings(test_d3d12_clear_copy)
+        add_test(NAME d3d12_clear_copy COMMAND test_d3d12_clear_copy)
+        add_test(NAME d3d12_clear_copy_amd COMMAND test_d3d12_clear_copy)
+        set_tests_properties(d3d12_clear_copy d3d12_clear_copy_amd PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(d3d12_clear_copy_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
         # Wait32/64BitValueX across queues (memory_wait.hpp); skipped (77) without Vulkan. The unsatisfied wait is
         # released after a short timeout.
         ame_fixture_object(D3D12_MEMORY_WAIT_OBJ "${CMAKE_C_COMPILER}" d3d12_memory_wait_win64.c
@@ -794,6 +1170,26 @@ if(AME_BUILD_TESTS)
         set_tests_properties(d3d12_memory_wait d3d12_memory_wait_amd PROPERTIES SKIP_RETURN_CODE 77)
         set_tests_properties(d3d12_memory_wait PROPERTIES ENVIRONMENT AME_GPU_WAIT_TIMEOUT_MS=1000)
         set_tests_properties(d3d12_memory_wait_amd PROPERTIES ENVIRONMENT "AME_VK_DEVICE=AMD;AME_GPU_WAIT_TIMEOUT_MS=1000")
+
+        # Write*BitValueTopOfPipeX / BottomOfShaderX / BottomOfPipe2X and Signal2X / WaitX releasing waits on other
+        # queues, and a wait that must not pass on stale memory; skipped (77) without Vulkan. No wait timeout: a lost
+        # write holds the consumer, and the test timeout reports it.
+        ame_fixture_object(D3D12_VALUE_WRITE_OBJ "${CMAKE_C_COMPILER}" d3d12_value_write_win64.c
+            d3d12_value_write_win64.obj)
+        ame_fixture_link(D3D12_VALUE_WRITE_EXE d3d12_value_write_win64.exe
+            FLAGS /subsystem:console /entry:main_entry
+            INPUTS "${D3D12_VALUE_WRITE_OBJ}" "${D3D12XS_LIB}")
+        add_custom_target(d3d12_value_write_win64_fixture DEPENDS "${D3D12_VALUE_WRITE_EXE}")
+        add_executable(test_d3d12_value_write tests/test_d3d12_value_write.cpp)
+        add_dependencies(test_d3d12_value_write d3d12_value_write_win64_fixture)
+        target_link_libraries(test_d3d12_value_write PRIVATE ame_xbox)
+        target_compile_definitions(test_d3d12_value_write PRIVATE
+            "AME_D3D12_VALUE_WRITE_EXE=\"${D3D12_VALUE_WRITE_EXE}\"")
+        ame_configure_warnings(test_d3d12_value_write)
+        add_test(NAME d3d12_value_write COMMAND test_d3d12_value_write)
+        add_test(NAME d3d12_value_write_amd COMMAND test_d3d12_value_write)
+        set_tests_properties(d3d12_value_write d3d12_value_write_amd PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+        set_tests_properties(d3d12_value_write_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
 
         # Whole-heap bindless descriptor arrays past slot 256 (SSBO, typed/texel buffer, UAV image, sampled image,
         # sampler, OOB null, CopyDescriptorsSimple, direct guest writes); skipped (77) without Vulkan.
@@ -819,6 +1215,132 @@ if(AME_BUILD_TESTS)
 
         # Mesh shaders end to end (DispatchMesh, ExecuteIndirect(DispatchMesh) fed by bindless s_buffer_load,
         # root SRV > 64 KiB, PerVertexKHR PS, depth-only MS); skipped (77) without Vulkan + VK_EXT_mesh_shader.
+        # Compute parameter spill tables (user data past dword 15 behind s[0:1]) across back-to-back dispatches and
+        # reused chunks, also with every dispatch ordered after the previous one (AME_SERIALIZE_DISPATCHES).
+        add_executable(test_d3d12_spill tests/test_d3d12_spill.cpp)
+        target_link_libraries(test_d3d12_spill PRIVATE ame_xbox ZLIB::ZLIB)
+        ame_configure_warnings(test_d3d12_spill)
+        set(SPILL_TESTS d3d12_spill d3d12_spill_serialized d3d12_spill_amd d3d12_spill_amd_serialized)
+        foreach(t IN LISTS SPILL_TESTS)
+            add_test(NAME ${t} COMMAND test_d3d12_spill)
+        endforeach()
+        set_tests_properties(${SPILL_TESTS} PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(d3d12_spill_serialized PROPERTIES ENVIRONMENT AME_SERIALIZE_DISPATCHES=1)
+        set_tests_properties(d3d12_spill_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+        set_tests_properties(d3d12_spill_amd_serialized PROPERTIES ENVIRONMENT
+            "AME_VK_DEVICE=AMD;AME_SERIALIZE_DISPATCHES=1")
+        # Storage buffers off the device's offset alignment (offset entries): the default device (the RTX) at 16
+        # and at 64 bytes, through the emitter and TIR, and the Radeon without and with forced alignments.
+        add_executable(test_d3d12_ssbo_offsets tests/test_d3d12_ssbo_offsets.cpp)
+        target_link_libraries(test_d3d12_ssbo_offsets PRIVATE ame_xbox ame_shader_validate ZLIB::ZLIB)
+        ame_configure_warnings(test_d3d12_ssbo_offsets)
+        set(SSBO_OFFSET_TESTS d3d12_ssbo_offsets d3d12_ssbo_offsets_tir d3d12_ssbo_offsets_64 d3d12_ssbo_offsets_amd
+            d3d12_ssbo_offsets_amd_16 d3d12_ssbo_offsets_amd_64)
+        foreach(t IN LISTS SSBO_OFFSET_TESTS)
+            add_test(NAME ${t} COMMAND test_d3d12_ssbo_offsets)
+        endforeach()
+        set_tests_properties(${SSBO_OFFSET_TESTS} PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(d3d12_ssbo_offsets_tir PROPERTIES ENVIRONMENT "AME_SHADER_IR=1;AME_SHADER_IR_CS=1")
+        set_tests_properties(d3d12_ssbo_offsets_64 PROPERTIES ENVIRONMENT AME_VK_MIN_SSBO_ALIGN=64)
+        set_tests_properties(d3d12_ssbo_offsets_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+        set_tests_properties(d3d12_ssbo_offsets_amd_16 PROPERTIES ENVIRONMENT
+            "AME_VK_DEVICE=AMD;AME_VK_MIN_SSBO_ALIGN=16")
+        set_tests_properties(d3d12_ssbo_offsets_amd_64 PROPERTIES ENVIRONMENT
+            "AME_VK_DEVICE=AMD;AME_VK_MIN_SSBO_ALIGN=64;AME_SHADER_IR=1;AME_SHADER_IR_CS=1")
+
+        # 8- and 16-bit UINT/SINT images stored and loaded through the views and shader variants d3d12_xs picks for
+        # them, in compute and in a mesh + pixel shader draw, on both GPUs.
+        add_executable(test_d3d12_int_images tests/test_d3d12_int_images.cpp)
+        target_link_libraries(test_d3d12_int_images PRIVATE ame_xbox ame_shader_validate ZLIB::ZLIB)
+        ame_configure_warnings(test_d3d12_int_images)
+        add_test(NAME d3d12_int_images COMMAND test_d3d12_int_images)
+        add_test(NAME d3d12_int_images_amd COMMAND test_d3d12_int_images)
+        set_tests_properties(d3d12_int_images d3d12_int_images_amd PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(d3d12_int_images_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+        # 64-bit image atomics (DMASK 0x3, cmpswap 0xF) on R32G32 UAVs through R64_UINT views, from the emitter and
+        # from TIR, on both GPUs.
+        add_executable(test_d3d12_image_atomic64 tests/test_d3d12_image_atomic64.cpp)
+        target_link_libraries(test_d3d12_image_atomic64 PRIVATE ame_xbox ame_shader_validate ZLIB::ZLIB)
+        ame_configure_warnings(test_d3d12_image_atomic64)
+        add_test(NAME d3d12_image_atomic64 COMMAND test_d3d12_image_atomic64)
+        add_test(NAME d3d12_image_atomic64_ir COMMAND test_d3d12_image_atomic64)
+        add_test(NAME d3d12_image_atomic64_amd COMMAND test_d3d12_image_atomic64)
+        add_test(NAME d3d12_image_atomic64_amd_ir COMMAND test_d3d12_image_atomic64)
+        set_tests_properties(d3d12_image_atomic64 d3d12_image_atomic64_ir d3d12_image_atomic64_amd
+            d3d12_image_atomic64_amd_ir PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(d3d12_image_atomic64_ir PROPERTIES ENVIRONMENT AME_SHADER_IR_CS=1)
+        set_tests_properties(d3d12_image_atomic64_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+        set_tests_properties(d3d12_image_atomic64_amd_ir PROPERTIES ENVIRONMENT "AME_VK_DEVICE=AMD;AME_SHADER_IR_CS=1")
+
+        # SRVs of a depth target that allows unordered access read its depth plane: a read on a COMPUTE queue after
+        # a fence wait sees the depth a DIRECT queue cleared, while a plane fill the DIRECT queue recorded is held.
+        add_executable(test_d3d12_depth_plane tests/test_d3d12_depth_plane.cpp)
+        target_link_libraries(test_d3d12_depth_plane PRIVATE ame_xbox ZLIB::ZLIB)
+        ame_configure_warnings(test_d3d12_depth_plane)
+        add_test(NAME d3d12_depth_plane COMMAND test_d3d12_depth_plane)
+        add_test(NAME d3d12_depth_plane_amd COMMAND test_d3d12_depth_plane)
+        add_test(NAME d3d12_depth_plane_vvl COMMAND test_d3d12_depth_plane)
+        set_tests_properties(d3d12_depth_plane d3d12_depth_plane_amd d3d12_depth_plane_vvl PROPERTIES
+            SKIP_RETURN_CODE 77)
+        set_tests_properties(d3d12_depth_plane_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+        set_tests_properties(d3d12_depth_plane_vvl PROPERTIES ENVIRONMENT
+            "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
+
+        # A bindless heap V# over physical pages mapped and unmapped under it after it was bound (bound short, then
+        # null): the slot follows the mappings without the descriptor being written again.
+        add_executable(test_d3d12_bindless_remap tests/test_d3d12_bindless_remap.cpp)
+        target_link_libraries(test_d3d12_bindless_remap PRIVATE ame_xbox)
+        ame_configure_warnings(test_d3d12_bindless_remap)
+        add_test(NAME d3d12_bindless_remap COMMAND test_d3d12_bindless_remap)
+        add_test(NAME d3d12_bindless_remap_amd COMMAND test_d3d12_bindless_remap)
+        set_tests_properties(d3d12_bindless_remap d3d12_bindless_remap_amd PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(d3d12_bindless_remap_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+        # A slot whose image is retired (guest memory freed) while work that may read it is in flight, and made again by
+        # the next sync: the old slot keeps its bytes until the work is done, the entry leads to a new one.
+        add_executable(test_d3d12_bindless_inflight tests/test_d3d12_bindless_inflight.cpp)
+        target_link_libraries(test_d3d12_bindless_inflight PRIVATE ame_xbox)
+        ame_configure_warnings(test_d3d12_bindless_inflight)
+        add_test(NAME d3d12_bindless_inflight COMMAND test_d3d12_bindless_inflight)
+        add_test(NAME d3d12_bindless_inflight_amd COMMAND test_d3d12_bindless_inflight)
+        add_test(NAME d3d12_bindless_inflight_vvl COMMAND test_d3d12_bindless_inflight)
+        set_tests_properties(d3d12_bindless_inflight d3d12_bindless_inflight_amd d3d12_bindless_inflight_vvl
+            PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(d3d12_bindless_inflight_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+        set_tests_properties(d3d12_bindless_inflight_vvl PROPERTIES ENVIRONMENT
+            "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
+
+        add_executable(test_d3d12_image_lock_bench tests/test_d3d12_image_lock_bench.cpp)
+        target_link_libraries(test_d3d12_image_lock_bench PRIVATE ame_xbox)
+        ame_configure_warnings(test_d3d12_image_lock_bench)
+        add_test(NAME d3d12_image_lock_bench COMMAND test_d3d12_image_lock_bench)
+        add_test(NAME d3d12_image_lock_bench_amd COMMAND test_d3d12_image_lock_bench)
+        set_tests_properties(d3d12_image_lock_bench d3d12_image_lock_bench_amd PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(d3d12_image_lock_bench_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
+        # AME_DESCRIPTOR_AUDIT on a streamed texture replaced under work in flight.
+        add_executable(test_d3d12_descriptor_audit tests/test_d3d12_descriptor_audit.cpp)
+        target_link_libraries(test_d3d12_descriptor_audit PRIVATE ame_xbox)
+        ame_configure_warnings(test_d3d12_descriptor_audit)
+        add_test(NAME d3d12_descriptor_audit COMMAND test_d3d12_descriptor_audit)
+        add_test(NAME d3d12_descriptor_audit_amd COMMAND test_d3d12_descriptor_audit)
+        add_test(NAME d3d12_descriptor_audit_amd_vvl COMMAND test_d3d12_descriptor_audit)
+        set_tests_properties(d3d12_descriptor_audit d3d12_descriptor_audit_amd d3d12_descriptor_audit_amd_vvl
+            PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(d3d12_descriptor_audit_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+        set_tests_properties(d3d12_descriptor_audit_amd_vvl PROPERTIES ENVIRONMENT
+            "AME_VK_DEVICE=AMD;AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
+
+        # Bindless resource heap sync cost with many slots (prints the times per sync).
+        add_executable(test_d3d12_bindless_sync_bench tests/test_d3d12_bindless_sync_bench.cpp)
+        target_link_libraries(test_d3d12_bindless_sync_bench PRIVATE ame_xbox)
+        ame_configure_warnings(test_d3d12_bindless_sync_bench)
+        add_test(NAME d3d12_bindless_sync_bench COMMAND test_d3d12_bindless_sync_bench)
+        add_test(NAME d3d12_bindless_sync_bench_amd COMMAND test_d3d12_bindless_sync_bench)
+        set_tests_properties(d3d12_bindless_sync_bench d3d12_bindless_sync_bench_amd PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(d3d12_bindless_sync_bench_amd PROPERTIES ENVIRONMENT AME_VK_DEVICE=AMD)
+
         add_executable(test_d3d12_mesh tests/test_d3d12_mesh.cpp)
         target_link_libraries(test_d3d12_mesh PRIVATE ame_xbox ZLIB::ZLIB)
         ame_configure_warnings(test_d3d12_mesh)
@@ -865,10 +1387,14 @@ if(AME_BUILD_TESTS)
             add_executable(test_d3d12_graphics tests/test_d3d12_graphics.cpp src/apps/dev/shader_archive.cpp)
             add_dependencies(test_d3d12_graphics d3d12_graphics_win64_fixture)
             target_link_libraries(test_d3d12_graphics PRIVATE ame_xbox ZLIB::ZLIB)
-            target_compile_definitions(test_d3d12_graphics PRIVATE "AME_D3D12_GRAPHICS_EXE=\"${D3D12_GRAPHICS_EXE}\"")
+            target_compile_definitions(test_d3d12_graphics PRIVATE "AME_D3D12_GRAPHICS_EXE=\"${D3D12_GRAPHICS_EXE}\""
+                "AME_TEST_SCRATCH_DIR=\"${CMAKE_CURRENT_BINARY_DIR}/test_scratch/d3d12_graphics_dump\"")
             ame_configure_warnings(test_d3d12_graphics)
             add_test(NAME d3d12_graphics COMMAND test_d3d12_graphics)
             set_tests_properties(d3d12_graphics PROPERTIES SKIP_RETURN_CODE 77)
+            # Per-draw frame dump with a readback cap of 0: each draw's readback is written before the next.
+            add_test(NAME d3d12_graphics_dump_draws COMMAND test_d3d12_graphics --dump-draws)
+            set_tests_properties(d3d12_graphics_dump_draws PROPERTIES SKIP_RETURN_CODE 77)
             add_test(NAME d3d12_graphics_spirv_opt COMMAND test_d3d12_graphics)
             set_tests_properties(d3d12_graphics_spirv_opt PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT AME_SPIRV_OPT=1)
             add_test(NAME d3d12_graphics_amd COMMAND test_d3d12_graphics)
@@ -878,6 +1404,30 @@ if(AME_BUILD_TESTS)
             add_test(NAME d3d12_graphics_vvl COMMAND test_d3d12_graphics)
             set_tests_properties(d3d12_graphics_vvl PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT
                 "AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
+
+            # Nested, binary and memory-wait-spanning queries (query segments, command_queries.cpp). _split cuts
+            # the list after every draw, so open queries continue across submissions.
+            ame_fixture_object(D3D12_QUERY_OBJ "${CMAKE_C_COMPILER}" d3d12_query_win64.c d3d12_query_win64.obj)
+            ame_fixture_link(D3D12_QUERY_EXE d3d12_query_win64.exe
+                FLAGS /subsystem:console /entry:main_entry
+                INPUTS "${D3D12_QUERY_OBJ}" "${D3D12XS_LIB}")
+            add_custom_target(d3d12_query_win64_fixture DEPENDS "${D3D12_QUERY_EXE}")
+            add_executable(test_d3d12_query tests/test_d3d12_query.cpp src/apps/dev/shader_archive.cpp)
+            add_dependencies(test_d3d12_query d3d12_query_win64_fixture)
+            target_link_libraries(test_d3d12_query PRIVATE ame_xbox ZLIB::ZLIB)
+            target_compile_definitions(test_d3d12_query PRIVATE "AME_D3D12_QUERY_EXE=\"${D3D12_QUERY_EXE}\"")
+            ame_configure_warnings(test_d3d12_query)
+            add_test(NAME d3d12_query COMMAND test_d3d12_query)
+            add_test(NAME d3d12_query_split COMMAND test_d3d12_query)
+            add_test(NAME d3d12_query_amd COMMAND test_d3d12_query)
+            add_test(NAME d3d12_query_vvl COMMAND test_d3d12_query)
+            set_tests_properties(d3d12_query d3d12_query_split d3d12_query_amd d3d12_query_vvl PROPERTIES
+                SKIP_RETURN_CODE 77 TIMEOUT 120)
+            set_tests_properties(d3d12_query PROPERTIES ENVIRONMENT AME_GPU_WAIT_TIMEOUT_MS=5000)
+            set_tests_properties(d3d12_query_split PROPERTIES ENVIRONMENT "AME_SUBMIT_SPLIT=1;AME_GPU_WAIT_TIMEOUT_MS=5000")
+            set_tests_properties(d3d12_query_amd PROPERTIES ENVIRONMENT "AME_VK_DEVICE=AMD;AME_GPU_WAIT_TIMEOUT_MS=5000")
+            set_tests_properties(d3d12_query_vvl PROPERTIES ENVIRONMENT
+                "AME_GPU_WAIT_TIMEOUT_MS=5000;AME_VK_VALIDATION=1;VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK")
         endif()
     endif()
 
@@ -921,6 +1471,10 @@ if(AME_BUILD_TESTS)
             COMMAND ame-dev validate-shaders --skip-if-missing --stage ms --target nvidia --min-ok "${AME_SHADER_CORPUS_MIN_OK_MS}" --top 10)
         set_tests_properties(shader_corpus_validation_subgroup32 shader_corpus_validation_ms_subgroup32 PROPERTIES
             SKIP_RETURN_CODE 77 ENVIRONMENT AME_SPIRV_OPT=1)
+        # The Bink intro's YUV->RGB pass drawn as the runtime draws it, on the AME_VK_DEVICE GPU: its chroma must
+        # follow the rows (NVIDIA read one row when sample results were selected on HelperInvocation).
+        add_test(NAME replay_bink_chroma COMMAND ame-dev replay-bink)
+        set_tests_properties(replay_bink_chroma PROPERTIES SKIP_RETURN_CODE 77)
 
         if(AME_ENABLE_RDNA2_ORACLE)
             add_executable(test_rdna2_oracle tests/test_rdna2_oracle.cpp tests/test_rdna2_oracle_bvh.cpp)
@@ -930,6 +1484,9 @@ if(AME_BUILD_TESTS)
             # Bit-exact against the CPU reference with the optimizer on, too.
             add_test(NAME rdna2_oracle_validation_spirv_opt COMMAND test_rdna2_oracle)
             set_tests_properties(rdna2_oracle_validation_spirv_opt PROPERTIES ENVIRONMENT AME_SPIRV_OPT=1)
+            # With storage buffer offset entries, as on the RTX (bound at offset 0, so every entry holds 0).
+            add_test(NAME rdna2_oracle_validation_ssbo_offsets COMMAND test_rdna2_oracle)
+            set_tests_properties(rdna2_oracle_validation_ssbo_offsets PROPERTIES ENVIRONMENT AME_VK_MIN_SSBO_ALIGN=16)
         endif()
     endif()
 endif()

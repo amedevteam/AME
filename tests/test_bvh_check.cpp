@@ -1,6 +1,7 @@
 // bvh_check (AME_BVH_CHECK): a well-formed binary tree in XboxBvhBuilder.dll's layout passes; non-zero counters,
 // a parent cycle, a parent pointing outside the internal nodes and inconsistent child links are each reported.
 
+#include "check.hpp"
 #include "xbox/d3d12/bvh_check.hpp"
 
 #include <cstdio>
@@ -8,18 +9,6 @@
 
 namespace
 {
-    int g_failures = 0;
-
-#define CHECK(expr)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(expr))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, __LINE__, #expr);                       \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
-
     namespace bvh = ame::xbox::d3d12::bvh_check;
 
     struct Tree
@@ -111,7 +100,7 @@ namespace
     void parentOutOfRange()
     {
         Tree t = makeTree(10);
-        // An encoded node pointer where a node index belongs (what the refit leaves behind).
+        // An encoded node pointer where a node index belongs (what Construct leaves behind).
         const uint32_t leaf = bvh::internalCount(10) + 4u;
         t.parent[leaf] = 0x12345u;
         const bvh::Report r = t.check();

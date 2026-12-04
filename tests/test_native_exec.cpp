@@ -1,6 +1,7 @@
 // Native guest execution: GS TEB/PEB, patched syscall stubs, Win64 ABI trampolines, KUSER_SHARED_DATA, file
 // and section syscalls, cross-thread events, host VM views and memory accounting.
 
+#include "check.hpp"
 #include "common/mem_stats.hpp"
 #include "common/pe_image.hpp"
 #include "common/types.hpp"
@@ -38,19 +39,6 @@
 
 namespace
 {
-    int g_failures = 0;
-
-#define CHECK(expr)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(expr))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, __LINE__, #expr);                       \
-            ++g_failures;                                                                                              \
-            return false;                                                                                              \
-        }                                                                                                              \
-    } while (false)
-
     struct CodeBuf
     {
         std::vector<uint8_t> bytes{};
@@ -383,11 +371,11 @@ namespace
         const uint64_t expected_teb = reinterpret_cast<uint64_t>(&rt.mainTeb());
         const uint64_t expected_peb = reinterpret_cast<uint64_t>(&rt.peb());
 
-        CHECK(ret == expected_teb);
-        CHECK(out_ptrs[0] == expected_teb);
-        CHECK(out_ptrs[1] == expected_peb);
+        REQUIRE(ret == expected_teb);
+        REQUIRE(out_ptrs[0] == expected_teb);
+        REQUIRE(out_ptrs[1] == expected_peb);
 #if defined(__linux__)
-        CHECK(ame::platform::readGuestGsBase() == &rt.mainTeb());
+        REQUIRE(ame::platform::readGuestGsBase() == &rt.mainTeb());
 #endif
         std::printf("[PASS] test_teb_peb_gs_segment (TEB=0x%016" PRIX64 ", PEB=0x%016" PRIX64 ")\n", out_ptrs[0],
                     out_ptrs[1]);
@@ -413,8 +401,8 @@ namespace
         auto synth_ntdll_bytes = buildSyntheticPe32plus(kNtdllExports);
         std::string pe_err;
         auto synth_ntdll = ame::pe::Image::parse(synth_ntdll_bytes, &pe_err);
-        CHECK(synth_ntdll.has_value());
-        CHECK(rt.syscalls().registerFromNtdll(*synth_ntdll) == 5);
+        REQUIRE(synth_ntdll.has_value());
+        REQUIRE(rt.syscalls().registerFromNtdll(*synth_ntdll) == 5);
 
         // Bind custom 6-argument echo syscall at SSN 0x777.
         rt.syscalls().bindSsn(0x777, "NtEcho6Args", &sysCustomEcho6);
@@ -424,9 +412,9 @@ namespace
         int64_t freq = 0;
         const auto qpc_status = static_cast<ame::nt::Ntstatus>(rt.executeEntry(
             stub_qpc_va, reinterpret_cast<uint64_t>(&counter), reinterpret_cast<uint64_t>(&freq)));
-        CHECK(qpc_status == ame::nt::kStatusSuccess);
-        CHECK(counter > 0);
-        CHECK(freq == 10'000'000);
+        REQUIRE(qpc_status == ame::nt::kStatusSuccess);
+        REQUIRE(counter > 0);
+        REQUIRE(freq == 10'000'000);
 
         // 2) Virtual memory syscall lifecycle: Allocate -> Write pattern -> Query -> Protect -> Free
         uint64_t vm_base = 0;
@@ -442,15 +430,15 @@ namespace
         };
         const auto alloc_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(trampoline_va, reinterpret_cast<uint64_t>(&alloc_call)));
-        CHECK(alloc_st == ame::nt::kStatusSuccess);
-        CHECK(vm_base != 0);
-        CHECK(vm_size >= 0x2000);
+        REQUIRE(alloc_st == ame::nt::kStatusSuccess);
+        REQUIRE(vm_base != 0);
+        REQUIRE(vm_size >= 0x2000);
 
         // Write pattern to guest-allocated memory from guest x86_64 code
         constexpr uint64_t kPattern = 0xDEADBEEFCAFEBABEULL;
         const uint64_t readback = rt.executeEntry(write_read_va, vm_base, kPattern);
-        CHECK(readback == kPattern);
-        CHECK(*reinterpret_cast<const uint64_t*>(vm_base) == kPattern);
+        REQUIRE(readback == kPattern);
+        REQUIRE(*reinterpret_cast<const uint64_t*>(vm_base) == kPattern);
 
         // NtQueryVirtualMemory
         ame::nt::MemoryBasicInformation mbi{};
@@ -466,11 +454,11 @@ namespace
         };
         const auto query_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(trampoline_va, reinterpret_cast<uint64_t>(&query_call)));
-        CHECK(query_st == ame::nt::kStatusSuccess);
-        CHECK(ret_len == sizeof(mbi));
-        CHECK(mbi.allocation_base == vm_base);
-        CHECK(mbi.state == ame::nt::kMemCommit);
-        CHECK(mbi.protect == ame::nt::kPageReadWrite);
+        REQUIRE(query_st == ame::nt::kStatusSuccess);
+        REQUIRE(ret_len == sizeof(mbi));
+        REQUIRE(mbi.allocation_base == vm_base);
+        REQUIRE(mbi.state == ame::nt::kMemCommit);
+        REQUIRE(mbi.protect == ame::nt::kPageReadWrite);
 
         // NtProtectVirtualMemory -> PAGE_READONLY
         uint64_t prot_base = vm_base;
@@ -487,16 +475,16 @@ namespace
         };
         const auto prot_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(trampoline_va, reinterpret_cast<uint64_t>(&prot_call)));
-        CHECK(prot_st == ame::nt::kStatusSuccess);
-        CHECK(old_prot == ame::nt::kPageReadWrite);
-        CHECK(*reinterpret_cast<const uint64_t*>(vm_base) == kPattern);
+        REQUIRE(prot_st == ame::nt::kStatusSuccess);
+        REQUIRE(old_prot == ame::nt::kPageReadWrite);
+        REQUIRE(*reinterpret_cast<const uint64_t*>(vm_base) == kPattern);
 
         // Verify query now reports PAGE_READONLY
         mbi = {};
         const auto query2_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(trampoline_va, reinterpret_cast<uint64_t>(&query_call)));
-        CHECK(query2_st == ame::nt::kStatusSuccess);
-        CHECK(mbi.protect == ame::nt::kPageReadOnly);
+        REQUIRE(query2_st == ame::nt::kStatusSuccess);
+        REQUIRE(mbi.protect == ame::nt::kPageReadOnly);
 
         // NtFreeVirtualMemory(MEM_RELEASE)
         uint64_t free_base = vm_base;
@@ -512,7 +500,7 @@ namespace
         };
         const auto free_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(trampoline_va, reinterpret_cast<uint64_t>(&free_call)));
-        CHECK(free_st == ame::nt::kStatusSuccess);
+        REQUIRE(free_st == ame::nt::kStatusSuccess);
 
         // 3) Custom 6-argument syscall verifying R10, RDX, R8, R9, [rsp+0x28], [rsp+0x30]
         g_echo_syscall_args = {};
@@ -527,21 +515,21 @@ namespace
         };
         const auto echo_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(trampoline_va, reinterpret_cast<uint64_t>(&echo_call)));
-        CHECK(echo_st == ame::nt::kStatusSuccess);
-        CHECK(g_echo_syscall_calls == 1);
+        REQUIRE(echo_st == ame::nt::kStatusSuccess);
+        REQUIRE(g_echo_syscall_calls == 1);
         for (size_t i = 0; i < 6; ++i)
         {
-            CHECK(g_echo_syscall_args[i] == kExpectedArgs[i]);
+            REQUIRE(g_echo_syscall_args[i] == kExpectedArgs[i]);
         }
 
         // 4) Regular host Linux syscalls outside GuestExecScope continue working seamlessly
         struct timespec ts{};
-        CHECK(::clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+        REQUIRE(::clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
         void* host_map = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        CHECK(host_map != MAP_FAILED);
+        REQUIRE(host_map != MAP_FAILED);
         std::memset(host_map, 0x5A, 4096);
-        CHECK(::munmap(host_map, 4096) == 0);
-        CHECK(std::fprintf(stdout,
+        REQUIRE(::munmap(host_map, 4096) == 0);
+        REQUIRE(std::fprintf(stdout,
                            "[PASS] test_native_windows_syscalls (QPC=%" PRId64 ", freq=%" PRId64
                            ", host syscalls OK)\n",
                            counter, freq) > 0);
@@ -569,10 +557,10 @@ namespace
         };
         const uint64_t ret = rt.executeEntry(trampoline_va, reinterpret_cast<uint64_t>(&call6));
         const uint64_t expected_ret = (kArgs[0] ^ kArgs[1]) + (kArgs[2] ^ kArgs[3]) + (kArgs[4] ^ kArgs[5]);
-        CHECK(ret == expected_ret);
+        REQUIRE(ret == expected_ret);
         for (size_t i = 0; i < 6; ++i)
         {
-            CHECK(g_winabi_args[i] == kArgs[i]);
+            REQUIRE(g_winabi_args[i] == kArgs[i]);
         }
 
         // 2) Built-in Xbox HLE exports from HleRegistry (XSystemGetDeviceType, XMemAlloc, XMemFree)
@@ -580,35 +568,35 @@ namespace
         ame::pe::ImportSymbol sym_dev{};
         sym_dev.name = "XSystemGetDeviceType";
         const uint64_t xsys_dev_va = registry.resolve("xgameruntime.dll", sym_dev);
-        CHECK(xsys_dev_va != 0);
+        REQUIRE(xsys_dev_va != 0);
 
         ame::pe::ImportSymbol sym_alloc{};
         sym_alloc.name = "XMemAlloc";
         const uint64_t xmem_alloc_va = registry.resolve("xmem.dll", sym_alloc);
-        CHECK(xmem_alloc_va != 0);
+        REQUIRE(xmem_alloc_va != 0);
 
         ame::pe::ImportSymbol sym_free{};
         sym_free.name = "XMemFree";
         const uint64_t xmem_free_va = registry.resolve("xmem.dll", sym_free);
-        CHECK(xmem_free_va != 0);
+        REQUIRE(xmem_free_va != 0);
 
         Win64Call6Args dev_call{xsys_dev_va, 0, 0, 0, 0, 0, 0};
         const uint64_t dev_type = rt.executeEntry(trampoline_va, reinterpret_cast<uint64_t>(&dev_call));
-        CHECK(dev_type == 6); // XSystemDeviceType::XboxScarlettLockhart (default Series S profile)
+        REQUIRE(dev_type == 6); // XSystemDeviceType::XboxScarlettLockhart (default Series S profile)
 
         // Pre-warm host allocator tcache chunk so std::calloc/free inside GuestExecScope stays in userspace.
         void* warm = std::calloc(1, 256);
-        CHECK(warm != nullptr);
+        REQUIRE(warm != nullptr);
         std::free(warm);
 
         Win64Call6Args xalloc_call{xmem_alloc_va, 256, 0, 0, 0, 0, 0};
         const uint64_t mem_ptr = rt.executeEntry(trampoline_va, reinterpret_cast<uint64_t>(&xalloc_call));
-        CHECK(mem_ptr != 0);
+        REQUIRE(mem_ptr != 0);
 
         auto* bytes = reinterpret_cast<uint8_t*>(mem_ptr);
         for (size_t i = 0; i < 256; ++i)
         {
-            CHECK(bytes[i] == 0);
+            REQUIRE(bytes[i] == 0);
         }
         bytes[0] = 0xAB;
         bytes[255] = 0xCD;
@@ -632,41 +620,41 @@ namespace
 
         std::string err;
         auto img = ame::pe::Image::parse(pe_bytes, &err);
-        CHECK(img.has_value());
-        CHECK(img->machine == 0x8664);
-        CHECK(img->sections.size() == 1);
-        CHECK(img->sections[0].name == ".text");
-        CHECK(img->exports.size() == 1);
+        REQUIRE(img.has_value());
+        REQUIRE(img->machine == 0x8664);
+        REQUIRE(img->sections.size() == 1);
+        REQUIRE(img->sections[0].name == ".text");
+        REQUIRE(img->exports.size() == 1);
 
         auto exp = img->findExport("NtTest");
-        CHECK(exp.has_value());
-        CHECK((*exp)->rva == 0x1000);
+        REQUIRE(exp.has_value());
+        REQUIRE((*exp)->rva == 0x1000);
 
         auto stub_off = img->rvaToFileOffset((*exp)->rva);
-        CHECK(stub_off.has_value());
+        REQUIRE(stub_off.has_value());
         static constexpr uint8_t kExpectedStub[11] = {0x4C, 0x8B, 0xD1, 0xB8, 0x42, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3};
-        CHECK(*stub_off + sizeof(kExpectedStub) <= img->raw_bytes.size());
-        CHECK(std::memcmp(img->raw_bytes.data() + *stub_off, kExpectedStub, sizeof(kExpectedStub)) == 0);
+        REQUIRE(*stub_off + sizeof(kExpectedStub) <= img->raw_bytes.size());
+        REQUIRE(std::memcmp(img->raw_bytes.data() + *stub_off, kExpectedStub, sizeof(kExpectedStub)) == 0);
 
         ame::nt::SyscallDispatcher disp{};
-        CHECK(disp.registerFromNtdll(*img) == 1);
+        REQUIRE(disp.registerFromNtdll(*img) == 1);
 
         static constexpr SyntheticStubExport kCloseExport[] = {
             {"NtClose", 0x42},
         };
         auto close_pe_bytes = buildSyntheticPe32plus(kCloseExport);
         auto close_img = ame::pe::Image::parse(close_pe_bytes, &err);
-        CHECK(close_img.has_value());
+        REQUIRE(close_img.has_value());
 
         ame::nt::SyscallDispatcher disp_close{};
-        CHECK(disp_close.registerFromNtdll(*close_img) == 1);
+        REQUIRE(disp_close.registerFromNtdll(*close_img) == 1);
 
         ame::platform::SyscallFrame frame{};
         frame.rax = 0x42;
-        CHECK(disp_close.dispatch(rt, frame) == ame::nt::kStatusSuccess);
+        REQUIRE(disp_close.dispatch(rt, frame) == ame::nt::kStatusSuccess);
 
         frame.rax = 0x43;
-        CHECK(disp_close.dispatch(rt, frame) == ame::nt::kStatusNotImplemented);
+        REQUIRE(disp_close.dispatch(rt, frame) == ame::nt::kStatusNotImplemented);
 
         std::printf("[PASS] test_synthetic_pe32plus_parser_and_ntdll_ssn (NtTest SSN=0x42 discovered)\n");
         return true;
@@ -676,10 +664,10 @@ namespace
     bool testKusdAt7ffe0000(ame::nt::WindowsRuntime& rt, uint64_t read_kusd_va)
     {
         const uint64_t kusd_addr = rt.sharedData().mappedAddress();
-        CHECK(kusd_addr != 0);
+        REQUIRE(kusd_addr != 0);
         if (rt.sharedData().isAtCanonicalAddress())
         {
-            CHECK(kusd_addr == ame::nt::Kusd::kCanonicalAddress);
+            REQUIRE(kusd_addr == ame::nt::Kusd::kCanonicalAddress);
         }
 
         uint64_t fields[5] = {};
@@ -691,11 +679,11 @@ namespace
         const uint64_t system_time = fields[3];
         const uint64_t interrupt_time = fields[4];
 
-        CHECK(nt_major == 10);
-        CHECK(nt_build == 26100);
-        CHECK(qpc_freq == 10'000'000);
-        CHECK(system_time != 0);
-        CHECK(interrupt_time != 0);
+        REQUIRE(nt_major == 10);
+        REQUIRE(nt_build == 26100);
+        REQUIRE(qpc_freq == 10'000'000);
+        REQUIRE(system_time != 0);
+        REQUIRE(interrupt_time != 0);
 
         std::printf("[PASS] test_kusd_at_7ffe0000 (addr=0x%" PRIX64 ", major=%" PRIu64 ", build=%" PRIu64
                     ", qpc=%" PRIu64 ")\n",
@@ -714,7 +702,7 @@ namespace
 #else
         std::error_code ec;
         const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path(ec);
-        CHECK(!ec);
+        REQUIRE(!ec);
         rt.filesystem().mountDrive('T', tmp_dir);
 
         const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -754,10 +742,10 @@ namespace
         };
         const auto create_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(trampoline12_va, reinterpret_cast<uint64_t>(&create_call)));
-        CHECK(create_st == ame::nt::kStatusSuccess);
-        CHECK(file_handle != 0);
-        CHECK((file_handle & 3ULL) == 0);
-        CHECK(iosb.information == ame::nt::kFileCreated);
+        REQUIRE(create_st == ame::nt::kStatusSuccess);
+        REQUIRE(file_handle != 0);
+        REQUIRE((file_handle & 3ULL) == 0);
+        REQUIRE(iosb.information == ame::nt::kFileCreated);
 
         // 2) NtWriteFile
         static constexpr std::string_view kPayload = "AME-NT-VFS-Roundtrip-Payload-2026!";
@@ -781,16 +769,16 @@ namespace
         };
         const auto write_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(trampoline12_va, reinterpret_cast<uint64_t>(&write_call)));
-        CHECK(write_st == ame::nt::kStatusSuccess);
-        CHECK(iosb.information == kPayload.size());
+        REQUIRE(write_st == ame::nt::kStatusSuccess);
+        REQUIRE(iosb.information == kPayload.size());
 
         // 3) NtClose
         const auto close1_st = static_cast<ame::nt::Ntstatus>(rt.executeEntry(stub_close_va, file_handle));
-        CHECK(close1_st == ame::nt::kStatusSuccess);
+        REQUIRE(close1_st == ame::nt::kStatusSuccess);
 
         // Verify double-close returns STATUS_INVALID_HANDLE
         const auto close_dup_st = static_cast<ame::nt::Ntstatus>(rt.executeEntry(stub_close_va, file_handle));
-        CHECK(close_dup_st == ame::nt::kStatusInvalidHandle);
+        REQUIRE(close_dup_st == ame::nt::kStatusInvalidHandle);
 
         // 4) NtOpenFile with uppercase filename to exercise case-insensitive Linux resolution
         std::string upper_fname = fname;
@@ -832,8 +820,8 @@ namespace
         };
         const auto open_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(trampoline12_va, reinterpret_cast<uint64_t>(&open_call)));
-        CHECK(open_st == ame::nt::kStatusSuccess);
-        CHECK(open_handle != 0);
+        REQUIRE(open_st == ame::nt::kStatusSuccess);
+        REQUIRE(open_handle != 0);
 
         // 5) NtReadFile
         std::array<char, 128> read_buf{};
@@ -857,13 +845,13 @@ namespace
         };
         const auto read_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(trampoline12_va, reinterpret_cast<uint64_t>(&read_call)));
-        CHECK(read_st == ame::nt::kStatusSuccess);
-        CHECK(iosb.information == kPayload.size());
-        CHECK(std::string_view(read_buf.data(), static_cast<size_t>(iosb.information)) == kPayload);
+        REQUIRE(read_st == ame::nt::kStatusSuccess);
+        REQUIRE(iosb.information == kPayload.size());
+        REQUIRE(std::string_view(read_buf.data(), static_cast<size_t>(iosb.information)) == kPayload);
 
         // 6) NtClose
         const auto close2_st = static_cast<ame::nt::Ntstatus>(rt.executeEntry(stub_close_va, open_handle));
-        CHECK(close2_st == ame::nt::kStatusSuccess);
+        REQUIRE(close2_st == ame::nt::kStatusSuccess);
 
         std::filesystem::remove(host_cleanup_path, ec);
         std::printf("[PASS] test_nt_file_syscalls (Create/Write/Close/Open-icase/Read/Close, %zu bytes OK)\n",
@@ -901,8 +889,8 @@ namespace
         };
         const auto create_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(trampoline12_va, reinterpret_cast<uint64_t>(&create_ev_call)));
-        CHECK(create_st == ame::nt::kStatusSuccess);
-        CHECK(event_handle != 0);
+        REQUIRE(create_st == ame::nt::kStatusSuccess);
+        REQUIRE(event_handle != 0);
 
         std::atomic<ame::nt::Ntstatus> worker_status{ame::nt::kStatusNotImplemented};
         std::thread worker([&]() {
@@ -929,13 +917,93 @@ namespace
 
         worker.join();
 
-        CHECK(worker_status.load(std::memory_order_acquire) == ame::nt::kStatusSuccess);
-        CHECK(wait_st == ame::nt::kStatusSuccess);
+        REQUIRE(worker_status.load(std::memory_order_acquire) == ame::nt::kStatusSuccess);
+        REQUIRE(wait_st == ame::nt::kStatusSuccess);
 
         const auto close_st = static_cast<ame::nt::Ntstatus>(rt.executeEntry(stub_close_va, event_handle));
-        CHECK(close_st == ame::nt::kStatusSuccess);
+        REQUIRE(close_st == ame::nt::kStatusSuccess);
 
         std::printf("[PASS] test_nt_event_cross_thread (NtCreateEvent + worker NtSetEvent + NtWaitForSingleObject OK)\n");
+        return true;
+#endif
+    }
+
+    // Guest thread bodies for the NtTerminateThread test. They run as guest code: spin without syscalls.
+    struct SpinFlags
+    {
+        std::atomic<bool> started{false};
+        std::atomic<bool> release{false};
+    };
+
+    uint64_t AME_WINABI spinUntilReleased(uint64_t arg)
+    {
+        auto* flags = reinterpret_cast<SpinFlags*>(arg);
+        flags->started.store(true, std::memory_order_release);
+        while (!flags->release.load(std::memory_order_acquire))
+        {
+            __builtin_ia32_pause();
+        }
+        return 0;
+    }
+
+    uint64_t AME_WINABI returnAtOnce(uint64_t)
+    {
+        return 0;
+    }
+
+    // NtTerminateThread on a running thread marks it exited, but its host thread keeps running. Creating enough
+    // threads to reap the finished ones must not wait for it.
+    bool testTerminateRunningThread(ame::nt::WindowsRuntime& rt, uint64_t stub_terminate_va)
+    {
+#if !defined(__linux__)
+        std::printf("[SKIP] test_terminate_running_thread (Linux PR_SET_SYSCALL_USER_DISPATCH only)\n");
+        return true;
+#else
+        SpinFlags flags;
+        auto spinner = rt.createGuestThread(reinterpret_cast<uint64_t>(&spinUntilReleased),
+                                            reinterpret_cast<uint64_t>(&flags), false);
+        REQUIRE(spinner != nullptr);
+        while (!flags.started.load(std::memory_order_acquire))
+        {
+            std::this_thread::yield();
+        }
+        const uint64_t handle = rt.handles().insert(spinner);
+        REQUIRE(handle != 0);
+        const auto term_st = static_cast<ame::nt::Ntstatus>(rt.executeEntry(stub_terminate_va, handle, 0x1234));
+        REQUIRE(term_st == ame::nt::kStatusSuccess);
+        REQUIRE(spinner->hasExited());
+
+        std::atomic<bool> created{false};
+        std::atomic<uint32_t> failed{0};
+        std::thread creator([&] {
+            std::vector<std::shared_ptr<ame::nt::NtThread>> threads;
+            for (int i = 0; i < 80; ++i)
+            {
+                auto th = rt.createGuestThread(reinterpret_cast<uint64_t>(&returnAtOnce), 0, false);
+                if (!th)
+                {
+                    failed.fetch_add(1);
+                    continue;
+                }
+                th->join();
+                threads.push_back(std::move(th));
+            }
+            created.store(true, std::memory_order_release);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!created.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const bool created_while_running = created.load(std::memory_order_acquire);
+        flags.release.store(true, std::memory_order_release);
+        creator.join();
+        (void)rt.handles().close(handle);
+        REQUIRE(created_while_running);
+        REQUIRE(failed.load() == 0);
+
+        std::printf("[PASS] test_terminate_running_thread (thread creation does not wait for a terminated thread "
+                    "that still runs)\n");
         return true;
 #endif
     }
@@ -970,8 +1038,8 @@ namespace
         };
         const auto sec_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(trampoline12_va, reinterpret_cast<uint64_t>(&create_sec_call)));
-        CHECK(sec_st == ame::nt::kStatusSuccess);
-        CHECK(section_handle != 0);
+        REQUIRE(sec_st == ame::nt::kStatusSuccess);
+        REQUIRE(section_handle != 0);
 
         uint64_t view_base = 0;
         uint64_t view_size = 0;
@@ -994,24 +1062,24 @@ namespace
         };
         const auto map_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(trampoline12_va, reinterpret_cast<uint64_t>(&map_call)));
-        CHECK(map_st == ame::nt::kStatusSuccess);
-        CHECK(view_base != 0);
-        CHECK(view_size == 0x4000);
+        REQUIRE(map_st == ame::nt::kStatusSuccess);
+        REQUIRE(view_base != 0);
+        REQUIRE(view_size == 0x4000);
 
         // Write and read back through guest x86_64 code inside mapped section view
         constexpr uint64_t kSectionPattern = 0x11223344AABBCCDDULL;
         const uint64_t readback = rt.executeEntry(write_read_va, view_base + 0x1000, kSectionPattern);
-        CHECK(readback == kSectionPattern);
-        CHECK(*reinterpret_cast<const uint64_t*>(view_base + 0x1000) == kSectionPattern);
+        REQUIRE(readback == kSectionPattern);
+        REQUIRE(*reinterpret_cast<const uint64_t*>(view_base + 0x1000) == kSectionPattern);
 
         // NtUnmapViewOfSection
         const auto unmap_st = static_cast<ame::nt::Ntstatus>(
             rt.executeEntry(stub_unmap_view_va, ame::nt::kCurrentProcessHandle, view_base));
-        CHECK(unmap_st == ame::nt::kStatusSuccess);
+        REQUIRE(unmap_st == ame::nt::kStatusSuccess);
 
         // NtClose
         const auto close_st = static_cast<ame::nt::Ntstatus>(rt.executeEntry(stub_close_va, section_handle));
-        CHECK(close_st == ame::nt::kStatusSuccess);
+        REQUIRE(close_st == ame::nt::kStatusSuccess);
 
         std::printf("[PASS] test_nt_section_map_view (NtCreateSection + NtMapViewOfSection + R/W + Unmap + Close OK)\n");
         return true;
@@ -1038,82 +1106,82 @@ namespace
         using namespace ame::platform;
         constexpr VmProt kRw = VmProt::read | VmProt::write;
         const VmSectionHandle section = vmSectionCreate(4 * kViewUnit);
-        CHECK(section != kInvalidVmSection);
+        REQUIRE(section != kInvalidVmSection);
 
         // Two views of one section alias the same pages.
         void* a = vmMapView(section, 0, 4 * kViewUnit, nullptr, VmPlacement::anywhere, kRw);
         void* b = vmMapView(section, 0, 4 * kViewUnit, nullptr, VmPlacement::anywhere, kRw);
-        CHECK(a != nullptr && b != nullptr && a != b);
-        CHECK(loadU64(a, 0x10) == 0);
+        REQUIRE(a != nullptr && b != nullptr && a != b);
+        REQUIRE(loadU64(a, 0x10) == 0);
         storeU64(a, 0x10, 0x1111222233334444ULL);
-        CHECK(loadU64(b, 0x10) == 0x1111222233334444ULL);
+        REQUIRE(loadU64(b, 0x10) == 0x1111222233334444ULL);
         storeU64(b, kViewUnit + 0x20, 0x5555666677778888ULL);
-        CHECK(loadU64(a, kViewUnit + 0x20) == 0x5555666677778888ULL);
+        REQUIRE(loadU64(a, kViewUnit + 0x20) == 0x5555666677778888ULL);
         storeU64(a, 3 * kViewUnit, 0x3333333333333333ULL);
 
         // An exact view cannot land on occupied address space.
-        CHECK(vmMapView(section, 0, kViewUnit, a, VmPlacement::exact, kRw) == nullptr);
+        REQUIRE(vmMapView(section, 0, kViewUnit, a, VmPlacement::exact, kRw) == nullptr);
 
         // Views replace parts of a placeholder; a keep-placeholder unmap leaves the range reusable.
         auto* ph = static_cast<uint8_t*>(vmReservePlaceholder(4 * kViewUnit, kViewUnit));
-        CHECK(ph != nullptr);
-        CHECK(vmMapView(section, kViewUnit, 2 * kViewUnit, ph + kViewUnit, VmPlacement::replace, kRw) ==
+        REQUIRE(ph != nullptr);
+        REQUIRE(vmMapView(section, kViewUnit, 2 * kViewUnit, ph + kViewUnit, VmPlacement::replace, kRw) ==
               ph + kViewUnit);
-        CHECK(loadU64(ph + kViewUnit, 0x20) == 0x5555666677778888ULL);
+        REQUIRE(loadU64(ph + kViewUnit, 0x20) == 0x5555666677778888ULL);
         // Remapping one unit of an existing view only changes that unit.
-        CHECK(vmMapView(section, 3 * kViewUnit, kViewUnit, ph + 2 * kViewUnit, VmPlacement::replace, kRw) ==
+        REQUIRE(vmMapView(section, 3 * kViewUnit, kViewUnit, ph + 2 * kViewUnit, VmPlacement::replace, kRw) ==
               ph + 2 * kViewUnit);
-        CHECK(loadU64(ph + 2 * kViewUnit, 0) == 0x3333333333333333ULL);
-        CHECK(loadU64(ph + kViewUnit, 0x20) == 0x5555666677778888ULL);
-        CHECK(vmUnmapView(ph + kViewUnit, 2 * kViewUnit, true));
-        CHECK(vmMapView(section, 0, kViewUnit, ph + 2 * kViewUnit, VmPlacement::replace, kRw) ==
+        REQUIRE(loadU64(ph + 2 * kViewUnit, 0) == 0x3333333333333333ULL);
+        REQUIRE(loadU64(ph + kViewUnit, 0x20) == 0x5555666677778888ULL);
+        REQUIRE(vmUnmapView(ph + kViewUnit, 2 * kViewUnit, true));
+        REQUIRE(vmMapView(section, 0, kViewUnit, ph + 2 * kViewUnit, VmPlacement::replace, kRw) ==
               ph + 2 * kViewUnit);
-        CHECK(loadU64(ph + 2 * kViewUnit, 0x10) == 0x1111222233334444ULL);
+        REQUIRE(loadU64(ph + 2 * kViewUnit, 0x10) == 0x1111222233334444ULL);
         storeU64(ph + 2 * kViewUnit, 0x18, 0x0123456789ABCDEFULL);
-        CHECK(loadU64(a, 0x18) == 0x0123456789ABCDEFULL);
-        CHECK(vmReleasePlaceholder(ph, 4 * kViewUnit));
+        REQUIRE(loadU64(a, 0x18) == 0x0123456789ABCDEFULL);
+        REQUIRE(vmReleasePlaceholder(ph, 4 * kViewUnit));
 
         // Discarded pages read back as zero through every view.
         storeU64(a, 2 * kViewUnit + 0x40, 0xDEADBEEFDEADBEEFULL);
         vmSectionDiscard(section, 2 * kViewUnit, kViewUnit);
-        CHECK(loadU64(a, 2 * kViewUnit + 0x40) == 0);
-        CHECK(loadU64(b, 2 * kViewUnit + 0x40) == 0);
-        CHECK(loadU64(a, 0x10) == 0x1111222233334444ULL);
+        REQUIRE(loadU64(a, 2 * kViewUnit + 0x40) == 0);
+        REQUIRE(loadU64(b, 2 * kViewUnit + 0x40) == 0);
+        REQUIRE(loadU64(a, 0x10) == 0x1111222233334444ULL);
 
         // Copy-on-write views keep their writes private but still see untouched shared pages.
         void* cow = vmMapView(section, 0, 2 * kViewUnit, nullptr, VmPlacement::anywhere, kRw, true);
-        CHECK(cow != nullptr);
-        CHECK(loadU64(cow, 0x10) == 0x1111222233334444ULL);
+        REQUIRE(cow != nullptr);
+        REQUIRE(loadU64(cow, 0x10) == 0x1111222233334444ULL);
         storeU64(cow, 0x10, 0xC0C0C0C0C0C0C0C0ULL);
-        CHECK(loadU64(cow, 0x10) == 0xC0C0C0C0C0C0C0C0ULL);
-        CHECK(loadU64(a, 0x10) == 0x1111222233334444ULL);
+        REQUIRE(loadU64(cow, 0x10) == 0xC0C0C0C0C0C0C0C0ULL);
+        REQUIRE(loadU64(a, 0x10) == 0x1111222233334444ULL);
         storeU64(a, kViewUnit + 0x28, 0x2828282828282828ULL);
-        CHECK(loadU64(cow, kViewUnit + 0x28) == 0x2828282828282828ULL);
-        CHECK(vmUnmapView(cow, 2 * kViewUnit));
+        REQUIRE(loadU64(cow, kViewUnit + 0x28) == 0x2828282828282828ULL);
+        REQUIRE(vmUnmapView(cow, 2 * kViewUnit));
 
 #if defined(__linux__)
-        CHECK(vmSectionResize(section, 8 * kViewUnit));
+        REQUIRE(vmSectionResize(section, 8 * kViewUnit));
         void* grown = vmMapView(section, 4 * kViewUnit, 4 * kViewUnit, nullptr, VmPlacement::anywhere, kRw);
-        CHECK(grown != nullptr);
-        CHECK(loadU64(grown, 0) == 0);
-        CHECK(vmUnmapView(grown, 4 * kViewUnit));
+        REQUIRE(grown != nullptr);
+        REQUIRE(loadU64(grown, 0) == 0);
+        REQUIRE(vmUnmapView(grown, 4 * kViewUnit));
 #endif
 
-        CHECK(vmUnmapView(a, 4 * kViewUnit));
+        REQUIRE(vmUnmapView(a, 4 * kViewUnit));
         vmSectionClose(section);
         // Views outlive the handle.
-        CHECK(loadU64(b, 0x18) == 0x0123456789ABCDEFULL);
-        CHECK(vmUnmapView(b, 4 * kViewUnit));
+        REQUIRE(loadU64(b, 0x18) == 0x0123456789ABCDEFULL);
+        REQUIRE(vmUnmapView(b, 4 * kViewUnit));
 
         // An exact view lands on free address space.
         const VmSectionHandle small = vmSectionCreate(kViewUnit);
-        CHECK(small != kInvalidVmSection);
+        REQUIRE(small != kInvalidVmSection);
         void* hole = vmReserveAligned(kViewUnit, kViewUnit);
-        CHECK(hole != nullptr);
-        CHECK(vmRelease(hole, kViewUnit));
+        REQUIRE(hole != nullptr);
+        REQUIRE(vmRelease(hole, kViewUnit));
         void* placed = vmMapView(small, 0, kViewUnit, hole, VmPlacement::exact, kRw);
-        CHECK(placed == hole);
-        CHECK(vmUnmapView(placed, kViewUnit));
+        REQUIRE(placed == hole);
+        REQUIRE(vmUnmapView(placed, kViewUnit));
         vmSectionClose(small);
 
         std::printf("[PASS] test_host_vm_section_views (aliasing, placeholder replace/keep, discard, COW, exact)\n");
@@ -1127,10 +1195,10 @@ namespace
         using namespace ame::platform;
         const uint64_t want = 0x0123456789ABCDEFull;
         uint64_t got = 0;
-        CHECK(vmRead(reinterpret_cast<uint64_t>(&want), &got, sizeof(got)) && got == want);
+        REQUIRE(vmRead(reinterpret_cast<uint64_t>(&want), &got, sizeof(got)) && got == want);
         void* hole = vmReserve(nullptr, 1 << 16);
-        CHECK(hole != nullptr);
-        CHECK(!vmRead(reinterpret_cast<uint64_t>(hole), &got, sizeof(got)));
+        REQUIRE(hole != nullptr);
+        REQUIRE(!vmRead(reinterpret_cast<uint64_t>(hole), &got, sizeof(got)));
         vmRelease(hole, 1 << 16);
         std::printf("[PASS] testHostVmRead\n");
         return true;
@@ -1145,26 +1213,26 @@ namespace
         constexpr uint64_t kLow = 96ull << 30;
         constexpr uint64_t kHigh = kLow + 8 * kTwoMiB;
         void* blocker = vmReserve(reinterpret_cast<void*>(kLow), kTwoMiB, true);
-        CHECK(blocker != nullptr);
+        REQUIRE(blocker != nullptr);
         void* regions[7]{};
         for (void*& r : regions)
         {
             r = vmReserveAlignedIn(kTwoMiB, kTwoMiB, kLow, kHigh);
-            CHECK(r != nullptr);
+            REQUIRE(r != nullptr);
             const uint64_t va = reinterpret_cast<uint64_t>(r);
-            CHECK(va > kLow && va + kTwoMiB <= kHigh && va % kTwoMiB == 0);
+            REQUIRE(va > kLow && va + kTwoMiB <= kHigh && va % kTwoMiB == 0);
         }
-        CHECK(vmReserveAlignedIn(kTwoMiB, kTwoMiB, kLow, kHigh) == nullptr);
+        REQUIRE(vmReserveAlignedIn(kTwoMiB, kTwoMiB, kLow, kHigh) == nullptr);
         // Released space is found again after the search wraps around.
-        CHECK(vmRelease(regions[2], kTwoMiB));
+        REQUIRE(vmRelease(regions[2], kTwoMiB));
         void* again = vmReservePlaceholderIn(kTwoMiB, kTwoMiB, kLow, kHigh);
-        CHECK(again == regions[2]);
+        REQUIRE(again == regions[2]);
         regions[2] = again;
         for (void* r : regions)
         {
-            CHECK(vmRelease(r, kTwoMiB));
+            REQUIRE(vmRelease(r, kTwoMiB));
         }
-        CHECK(vmRelease(blocker, kTwoMiB));
+        REQUIRE(vmRelease(blocker, kTwoMiB));
         std::printf("[PASS] test_host_vm_reserve_in_window (bounds, alignment, occupied space, full window)\n");
         return true;
     }
@@ -1174,7 +1242,7 @@ namespace
         using namespace ame::platform;
         std::error_code ec;
         const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path(ec);
-        CHECK(!ec);
+        REQUIRE(!ec);
         const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
         const std::filesystem::path path = tmp_dir / ("ame_host_section_" + std::to_string(nonce) + ".bin");
 
@@ -1185,45 +1253,45 @@ namespace
         }
         {
             std::FILE* f = std::fopen(path.string().c_str(), "wb");
-            CHECK(f != nullptr);
+            REQUIRE(f != nullptr);
             const size_t written = std::fwrite(contents.data(), 1, contents.size(), f);
             std::fclose(f);
-            CHECK(written == contents.size());
+            REQUIRE(written == contents.size());
         }
 
         constexpr VmProt kRw = VmProt::read | VmProt::write;
         const VmSectionHandle file = vmSectionOpenFile(path, true);
-        CHECK(file != kInvalidVmSection);
+        REQUIRE(file != kInvalidVmSection);
         auto* view = static_cast<uint8_t*>(vmMapView(file, 0, contents.size(), nullptr, VmPlacement::anywhere, kRw));
-        CHECK(view != nullptr);
-        CHECK(std::memcmp(view, contents.data(), contents.size()) == 0);
+        REQUIRE(view != nullptr);
+        REQUIRE(std::memcmp(view, contents.data(), contents.size()) == 0);
         storeU64(view, kViewUnit + 8, 0xF11EF11EF11EF11EULL);
-        CHECK(vmUnmapView(view, contents.size()));
+        REQUIRE(vmUnmapView(view, contents.size()));
         vmSectionClose(file);
 
         // Read-only sections refuse shared writable views; copy-on-write views never reach the file.
         const VmSectionHandle ro = vmSectionOpenFile(path, false);
-        CHECK(ro != kInvalidVmSection);
-        CHECK(vmMapView(ro, 0, contents.size(), nullptr, VmPlacement::anywhere, kRw) == nullptr);
+        REQUIRE(ro != kInvalidVmSection);
+        REQUIRE(vmMapView(ro, 0, contents.size(), nullptr, VmPlacement::anywhere, kRw) == nullptr);
         auto* cow =
             static_cast<uint8_t*>(vmMapView(ro, 0, contents.size(), nullptr, VmPlacement::anywhere, kRw, true));
-        CHECK(cow != nullptr);
-        CHECK(loadU64(cow, kViewUnit + 8) == 0xF11EF11EF11EF11EULL);
+        REQUIRE(cow != nullptr);
+        REQUIRE(loadU64(cow, kViewUnit + 8) == 0xF11EF11EF11EF11EULL);
         storeU64(cow, 0, 0xC0C0C0C0C0C0C0C0ULL);
-        CHECK(vmUnmapView(cow, contents.size()));
+        REQUIRE(vmUnmapView(cow, contents.size()));
         vmSectionClose(ro);
 
         std::vector<uint8_t> reread(contents.size());
         {
             std::FILE* f = std::fopen(path.string().c_str(), "rb");
-            CHECK(f != nullptr);
+            REQUIRE(f != nullptr);
             const size_t got = std::fread(reread.data(), 1, reread.size(), f);
             std::fclose(f);
-            CHECK(got == reread.size());
+            REQUIRE(got == reread.size());
         }
         std::filesystem::remove(path, ec);
-        CHECK(loadU64(reread.data(), kViewUnit + 8) == 0xF11EF11EF11EF11EULL);
-        CHECK(std::memcmp(reread.data(), contents.data(), 0x100) == 0);
+        REQUIRE(loadU64(reread.data(), kViewUnit + 8) == 0xF11EF11EF11EF11EULL);
+        REQUIRE(std::memcmp(reread.data(), contents.data(), 0x100) == 0);
 
         std::printf("[PASS] test_host_vm_section_file_backed (file view reads file, shared writes reach it)\n");
         return true;
@@ -1241,37 +1309,37 @@ namespace
             ame::nt::MemorySpace mem;
             uint64_t base = 0;
             uint64_t size = 8 * kMiB;
-            CHECK(mem.allocate(base, size, ame::nt::kMemReserve, ame::nt::kPageReadWrite) == ame::nt::kStatusSuccess);
-            CHECK(priv.bytes.load() == before);
+            REQUIRE(mem.allocate(base, size, ame::nt::kMemReserve, ame::nt::kPageReadWrite) == ame::nt::kStatusSuccess);
+            REQUIRE(priv.bytes.load() == before);
             uint64_t commit_base = base + kMiB;
             uint64_t commit_size = 2 * kMiB;
-            CHECK(mem.allocate(commit_base, commit_size, ame::nt::kMemCommit, ame::nt::kPageReadWrite) ==
+            REQUIRE(mem.allocate(commit_base, commit_size, ame::nt::kMemCommit, ame::nt::kPageReadWrite) ==
                   ame::nt::kStatusSuccess);
-            CHECK(mem.allocate(commit_base, commit_size, ame::nt::kMemCommit, ame::nt::kPageReadWrite) ==
+            REQUIRE(mem.allocate(commit_base, commit_size, ame::nt::kMemCommit, ame::nt::kPageReadWrite) ==
                   ame::nt::kStatusSuccess);
-            CHECK(priv.bytes.load() == before + static_cast<int64_t>(2 * kMiB));
+            REQUIRE(priv.bytes.load() == before + static_cast<int64_t>(2 * kMiB));
             uint64_t decommit_base = base + kMiB;
             uint64_t decommit_size = kMiB;
-            CHECK(mem.free(decommit_base, decommit_size, ame::nt::kMemDecommit) == ame::nt::kStatusSuccess);
-            CHECK(priv.bytes.load() == before + static_cast<int64_t>(kMiB));
+            REQUIRE(mem.free(decommit_base, decommit_size, ame::nt::kMemDecommit) == ame::nt::kStatusSuccess);
+            REQUIRE(priv.bytes.load() == before + static_cast<int64_t>(kMiB));
             uint64_t release_base = base;
             uint64_t release_size = 0;
-            CHECK(mem.free(release_base, release_size, ame::nt::kMemRelease) == ame::nt::kStatusSuccess);
-            CHECK(priv.bytes.load() == before);
+            REQUIRE(mem.free(release_base, release_size, ame::nt::kMemRelease) == ame::nt::kStatusSuccess);
+            REQUIRE(priv.bytes.load() == before);
         }
 
         ame::mem_stats::setBound(Category::vk_arenas, 1);
         ame::mem_stats::add(Category::vk_arenas, 2);
-        CHECK(ame::mem_stats::checkBounds() >= 1);
+        REQUIRE(ame::mem_stats::checkBounds() >= 1);
         ame::mem_stats::sub(Category::vk_arenas, 2);
-        CHECK(ame::mem_stats::checkBounds() == 0);
+        REQUIRE(ame::mem_stats::checkBounds() == 0);
         ame::mem_stats::setBound(Category::vk_arenas, 0);
 
         ame::platform::VmProcessUsage start{};
-        CHECK(ame::platform::vmQueryProcessUsage(start));
-        CHECK(start.private_resident > 0);
+        REQUIRE(ame::platform::vmQueryProcessUsage(start));
+        REQUIRE(start.private_resident > 0);
         const uint64_t limit = ame::platform::vmMemoryLimit();
-        CHECK(limit > start.private_resident);
+        REQUIRE(limit > start.private_resident);
         // Every 64th block stays allocated, so the arena cannot shrink from its top and only a trim returns the
         // pages in between.
         std::vector<char*> kept;
@@ -1296,16 +1364,16 @@ namespace
             }
         }).join();
         ame::platform::VmProcessUsage freed{};
-        CHECK(ame::platform::vmQueryProcessUsage(freed));
+        REQUIRE(ame::platform::vmQueryProcessUsage(freed));
         ame::platform::vmTrimHeap();
         ame::platform::VmProcessUsage trimmed{};
-        CHECK(ame::platform::vmQueryProcessUsage(trimmed));
+        REQUIRE(ame::platform::vmQueryProcessUsage(trimmed));
         for (char* b : kept)
         {
             delete[] b;
         }
-        CHECK(freed.private_resident >= start.private_resident + 192 * kMiB);
-        CHECK(trimmed.private_resident + 128 * kMiB <= freed.private_resident);
+        REQUIRE(freed.private_resident >= start.private_resident + 192 * kMiB);
+        REQUIRE(trimmed.private_resident + 128 * kMiB <= freed.private_resident);
         std::printf("[PASS] test_memory_accounting (private RSS %llu MiB after free, %llu MiB after trim, limit %llu MiB)\n",
                     static_cast<unsigned long long>(freed.private_resident / kMiB),
                     static_cast<unsigned long long>(trimmed.private_resident / kMiB),
@@ -1350,6 +1418,7 @@ int main()
     const size_t off_stub_create_section = cb.emitNtdllSyscallStub(0x4A);
     const size_t off_stub_map_view = cb.emitNtdllSyscallStub(0x28);
     const size_t off_stub_unmap_view = cb.emitNtdllSyscallStub(0x2A);
+    const size_t off_stub_terminate_thread = cb.emitNtdllSyscallStub(0x53);
 
     uint64_t code_base = 0;
     uint64_t code_size = ame::kPageSize;
@@ -1374,13 +1443,14 @@ int main()
         {"NtOpenFile", 0x33},
         {"NtCreateEvent", 0x48},
         {"NtCreateSection", 0x4A},
+        {"NtTerminateThread", 0x53},
         {"NtCreateFile", 0x55},
     };
     {
         auto extra_bytes = buildSyntheticPe32plus(kExtraNtdllExports);
         std::string err;
         auto extra_img = ame::pe::Image::parse(extra_bytes, &err);
-        if (!extra_img || rt.syscalls().registerFromNtdll(*extra_img) != 11)
+        if (!extra_img || rt.syscalls().registerFromNtdll(*extra_img) != 12)
         {
             std::fprintf(stderr, "[FAIL] failed to register extended synthetic ntdll syscalls\n");
             return 1;
@@ -1410,6 +1480,7 @@ int main()
     (void)testNtSectionMapView(rt, code_base + off_trampoline12, code_base + off_write_read,
                                    code_base + off_stub_create_section, code_base + off_stub_map_view,
                                    code_base + off_stub_unmap_view, code_base + off_stub_close);
+    (void)testTerminateRunningThread(rt, code_base + off_stub_terminate_thread);
 
     uint64_t release_size = 0;
     (void)rt.memory().free(code_base, release_size, ame::nt::kMemRelease);

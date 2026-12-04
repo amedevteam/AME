@@ -1,5 +1,6 @@
 #include "xbox/d3d12/overlay.hpp"
 
+#include "common/config.hpp"
 #include "common/log.hpp"
 #include "xbox/display_hdr.hpp"
 
@@ -111,6 +112,8 @@ namespace ame::xbox::d3d12
         std::atomic<uint64_t> g_requested{0};
         std::atomic<uint64_t> g_finished{0};
         std::atomic<uint64_t> g_failed{0};
+        std::atomic<uint64_t> g_variants_requested{0};
+        std::atomic<uint64_t> g_variants_finished{0};
         std::atomic<uint64_t> g_unique_translations{0};
         std::atomic<uint64_t> g_unique_shaders{0};
         std::atomic<uint64_t> g_xlat_hits{0};
@@ -123,11 +126,8 @@ namespace ame::xbox::d3d12
         // watchdog, notes 41 and 42).
         void debugCompileDelay(uint64_t index) noexcept
         {
-            static const auto [delay_ms, at] = [] {
-                const char* ms = std::getenv("AME_DEBUG_COMPILE_DELAY_MS");
-                const char* n = std::getenv("AME_DEBUG_COMPILE_DELAY_AT");
-                return std::pair{ms ? std::strtoull(ms, nullptr, 10) : 0ull, n ? std::strtoull(n, nullptr, 10) : 0ull};
-            }();
+            const uint64_t delay_ms = ame::config().compile.delay_ms;
+            const uint64_t at = ame::config().compile.delay_at;
             if (delay_ms != 0 && (at == 0 || index == at))
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
@@ -174,6 +174,27 @@ namespace ame::xbox::d3d12
         }
     } // namespace
 
+    CompileHoldMode compileHoldMode() noexcept
+    {
+        return ame::config().compile.hold;
+    }
+
+    bool holdsAtPresent(CompileHoldMode mode, uint64_t last_frame_draws) noexcept
+    {
+        switch (mode)
+        {
+        case CompileHoldMode::off:
+            return false;
+        case CompileHoldMode::loading:
+            return last_frame_draws < kWorldFrameDraws;
+        case CompileHoldMode::scene:
+            return last_frame_draws >= kWorldFrameDraws;
+        case CompileHoldMode::always:
+            return true;
+        }
+        return false;
+    }
+
     void psoCompileBegin() noexcept
     {
         debugCompileDelay(g_requested.fetch_add(1, std::memory_order_relaxed) + 1);
@@ -186,6 +207,31 @@ namespace ame::xbox::d3d12
             g_failed.fetch_add(1, std::memory_order_relaxed);
         }
         g_finished.fetch_add(1, std::memory_order_release);
+    }
+
+    void variantCompileBegin() noexcept
+    {
+        g_variants_requested.fetch_add(1, std::memory_order_relaxed);
+        psoCompileBegin();
+    }
+
+    void variantCompileEnd(bool failed) noexcept
+    {
+        // AME_DEBUG_VARIANT_DELAY_MS: the build is ready only after this, to see what slow variants do to the title.
+        if (const uint64_t delay_ms = ame::config().compile.variant_delay_ms; delay_ms != 0)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        }
+        g_variants_finished.fetch_add(1, std::memory_order_release);
+        psoCompileEnd(failed);
+    }
+
+    CompileCounts variantCompileCounts() noexcept
+    {
+        CompileCounts c{};
+        c.finished = g_variants_finished.load(std::memory_order_acquire);
+        c.requested = std::max(g_variants_requested.load(std::memory_order_relaxed), c.finished);
+        return c;
     }
 
     void logSlowCompile(uint64_t code_hash, size_t spirv_words, std::chrono::steady_clock::time_point started) noexcept
@@ -258,8 +304,7 @@ namespace ame::xbox::d3d12
 
     bool overlayEnabled()
     {
-        const char* v = std::getenv("AME_OVERLAY");
-        return !(v && std::strcmp(v, "0") == 0);
+        return ame::config().present.overlay;
     }
 
     std::string_view runtimeVersion() noexcept
@@ -585,9 +630,9 @@ namespace ame::xbox::d3d12
     {
         const VkDevice dev = vk_.device();
         vkDestroyImage(dev, image_, nullptr);
-        vkFreeMemory(dev, image_memory_, nullptr);
+        vk_.freeMemory(image_memory_);
         vkDestroyBuffer(dev, buffer_, nullptr);
-        vkFreeMemory(dev, buffer_memory_, nullptr);
+        vk_.freeMemory(buffer_memory_);
     }
 
     uint32_t VkTextOverlay::scaleFor(VkExtent2D extent) noexcept

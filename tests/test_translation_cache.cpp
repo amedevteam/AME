@@ -2,6 +2,8 @@
 // key changes, build changes, damaged entries, failures and concurrent lookups. Every environment switch read
 // by the translator must be part of the key.
 
+#include "check.hpp"
+#include "common/config.hpp"
 #include "common/md5.hpp"
 #include "shader/build_id.hpp"
 #include "shader/serialize.hpp"
@@ -22,18 +24,6 @@
 
 namespace
 {
-    int g_failures = 0;
-
-#define CHECK(expr)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(expr))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, __LINE__, #expr);                       \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
-
     namespace d3d = ame::xbox::d3d12;
     namespace sh = ame::shader;
 
@@ -240,17 +230,11 @@ namespace
         CHECK(translations == 2);
         CHECK(d3d::TranslationCache::keyBase("graphics", features).finish() !=
               d3d::TranslationCache::keyBase("compute", features).finish());
-        const char* old_opt = std::getenv("AME_SPIRV_OPT");
-        const std::string saved = old_opt ? old_opt : "";
-        ::setenv("AME_SPIRV_OPT", "1", 1);
-        const ame::Md5Digest env_key = key_for(features);
-        if (old_opt)
+        ame::Md5Digest env_key{};
         {
-            ::setenv("AME_SPIRV_OPT", saved.c_str(), 1);
-        }
-        else
-        {
-            ::unsetenv("AME_SPIRV_OPT");
+            ame::ConfigOverride settings;
+            settings->shader.spirv_opt = "1";
+            env_key = key_for(features);
         }
         CHECK(env_key != key);
         CHECK(key_for(features) == key);
@@ -359,11 +343,12 @@ namespace
         CHECK(calls == 2);
     }
 
-    // Every std::getenv("...") under src/shader names a variable the key includes.
+    // Every config().<group>.<field> read under src/shader names a setting flagged kConfigTranslation, which the
+    // key includes; nothing there reads the environment directly.
     void testEnvironmentListed()
     {
-        const auto listed = sh::translatorEnvironmentVariables();
-        const std::regex getenv_call(R"(getenv\(\s*"([A-Z0-9_]+)\"\s*\))");
+        const std::regex field_read(R"(config\(\)\.(\w+)\.(\w+))");
+        const std::regex getenv_call(R"(getenv\s*\()");
         int found = 0;
         for (const auto& e : std::filesystem::directory_iterator(std::filesystem::path(AME_SOURCE_DIR) / "src/shader"))
         {
@@ -371,15 +356,24 @@ namespace
             std::stringstream ss;
             ss << f.rdbuf();
             const std::string text = ss.str();
-            for (std::sregex_iterator it(text.begin(), text.end(), getenv_call), end; it != end; ++it)
+            if (std::regex_search(text, getenv_call))
             {
-                const std::string name = (*it)[1];
+                std::fprintf(stderr, "[FAIL] %s reads the environment directly\n", e.path().filename().string().c_str());
+                ++g_failures;
+            }
+            for (std::sregex_iterator it(text.begin(), text.end(), field_read), end; it != end; ++it)
+            {
+                const std::string group = (*it)[1];
+                const std::string field = (*it)[2];
                 ++found;
-                const bool known = std::find(listed.begin(), listed.end(), name) != listed.end();
-                if (!known)
+                const auto& fields = ame::configFields();
+                const auto row = std::find_if(fields.begin(), fields.end(), [&](const ame::ConfigField& f) {
+                    return f.group == group && f.field == field;
+                });
+                if (row == fields.end() || (row->flags & ame::kConfigTranslation) == 0)
                 {
-                    std::fprintf(stderr, "[FAIL] %s reads %s, which translator_environment_variables() lacks\n",
-                                 e.path().filename().string().c_str(), name.c_str());
+                    std::fprintf(stderr, "[FAIL] %s reads config().%s.%s, which is not a translation setting\n",
+                                 e.path().filename().string().c_str(), group.c_str(), field.c_str());
                     ++g_failures;
                 }
             }

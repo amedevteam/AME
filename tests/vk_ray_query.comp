@@ -1,0 +1,93 @@
+#version 460
+#extension GL_EXT_ray_query : require
+// test_vk_ray_query: one closest-hit ray query per invocation, with an alpha-test style candidate loop (the
+// XboxRayQuery InlineAHS shape) for non-opaque triangles. Compiled to vk_ray_query.spv by
+// tools/shaders/compile_spirv.py.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+
+struct RayIn
+{
+    vec4 origin_tmin;
+    vec4 dir_tmax;
+    uvec4 flags_mask;
+};
+
+struct HitOut
+{
+    uint status; // 0 miss, 1 triangle
+    float t;
+    uint instance_index;
+    uint custom_index;
+    uint geometry_index;
+    uint primitive_index;
+    uint front_face;
+    uint candidates;
+    vec2 bary;
+    vec2 pad;
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer Rays { RayIn rays[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Hits { HitOut hits[]; };
+
+layout(push_constant, std430) uniform Params
+{
+    uint count;
+} pc;
+
+// The candidate "alpha test": a pure function of the candidate, mirrored by the CPU reference.
+bool alphaPasses(uint prim, vec2 bary)
+{
+    return (prim & 1u) == 0u || bary.x < 0.5;
+}
+
+void main()
+{
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count)
+    {
+        return;
+    }
+    const RayIn r = rays[i];
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, r.flags_mask.x, r.flags_mask.y, r.origin_tmin.xyz, r.origin_tmin.w, r.dir_tmax.xyz,
+                          r.dir_tmax.w);
+    uint candidates = 0u;
+    while (rayQueryProceedEXT(q))
+    {
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+        {
+            ++candidates;
+            if (alphaPasses(rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
+                            rayQueryGetIntersectionBarycentricsEXT(q, false)))
+            {
+                rayQueryConfirmIntersectionEXT(q);
+            }
+        }
+    }
+    HitOut h;
+    h.status = 0u;
+    h.t = 0.0;
+    h.instance_index = 0u;
+    h.custom_index = 0u;
+    h.geometry_index = 0u;
+    h.primitive_index = 0u;
+    h.front_face = 0u;
+    h.candidates = candidates;
+    h.bary = vec2(0.0);
+    h.pad = vec2(0.0);
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
+    {
+        h.status = 1u;
+        h.t = rayQueryGetIntersectionTEXT(q, true);
+        h.instance_index = rayQueryGetIntersectionInstanceIdEXT(q, true);
+        h.custom_index = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+        h.geometry_index = rayQueryGetIntersectionGeometryIndexEXT(q, true);
+        h.primitive_index = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+        h.front_face = rayQueryGetIntersectionFrontFaceEXT(q, true) ? 1u : 0u;
+        h.bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    }
+    hits[i] = h;
+}

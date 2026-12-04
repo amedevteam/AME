@@ -2,6 +2,7 @@
 
 #include "xbox/fidelityfx.hpp"
 
+#include "common/config.hpp"
 #include "common/log.hpp"
 #include "xbox/d3d12/texture_blit.hpp"
 #include "xbox/hle_modules.hpp"
@@ -701,54 +702,9 @@ namespace ame::xbox::fidelityfx
         }
     } // namespace
 
-    std::optional<UpscalerMode> parseUpscalerMode(std::string_view value) noexcept
-    {
-        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
-        {
-            value.remove_prefix(1);
-        }
-        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
-        {
-            value.remove_suffix(1);
-        }
-        if (value.empty())
-        {
-            return UpscalerMode::native;
-        }
-        std::string lower;
-        lower.reserve(value.size());
-        for (char c : value)
-        {
-            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-        }
-        if (lower == "native")
-        {
-            return UpscalerMode::native;
-        }
-        if (lower == "noop")
-        {
-            return UpscalerMode::noop;
-        }
-        if (lower == "passthrough")
-        {
-            return UpscalerMode::passthrough;
-        }
-        return std::nullopt;
-    }
-
     UpscalerMode upscalerModeFromEnv() noexcept
     {
-        const char* raw = std::getenv("AME_UPSCALER");
-        if (!raw || !*raw)
-        {
-            return UpscalerMode::native;
-        }
-        if (const auto parsed = parseUpscalerMode(raw))
-        {
-            return *parsed;
-        }
-        AME_LOG_WARN("fidelityfx", "Unknown AME_UPSCALER='%s' (expected native|noop|passthrough); using native", raw);
-        return UpscalerMode::native;
+        return ame::config().present.upscaler;
     }
 
     const char* upscalerModeName(UpscalerMode mode) noexcept

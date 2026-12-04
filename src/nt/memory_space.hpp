@@ -31,6 +31,8 @@ namespace ame::nt
         // Contiguous committed, non-NOACCESS, non-MEM_IMAGE bytes starting at `address`, clamped to `max_bytes`.
         // Bounded to [address, address + max_bytes) so large reservations never trigger full-VAD scans.
         uint64_t queryCommittedDataSpan(uint64_t address, uint64_t max_bytes) const noexcept;
+        // The reservation (VAD) holding `address`, unless it is an image: false when there is none.
+        bool allocationRange(uint64_t address, uint64_t& base, uint64_t& size) const noexcept;
 
         // Maps [offset, offset + size) of a host shared-memory object as a MEM_MAPPED/MEM_IMAGE view.
         // `commit` selects whether the view starts committed (SEC_COMMIT) or reserved (SEC_RESERVE);

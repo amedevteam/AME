@@ -1,5 +1,6 @@
 #include "platform/host_window.hpp"
 
+#include "common/config.hpp"
 #include "common/log.hpp"
 #include "platform/host_input.hpp"
 #include "platform/host_window_sdl_input.hpp"
@@ -53,7 +54,7 @@ namespace ame::platform
                 updatePixelSize();
                 presentPlaceholder();
                 updateHdr();
-                if (const char* v = std::getenv("AME_DEBUG_OVERLAY"); v && std::string_view(v) == "1")
+                if (ame::config().present.debug_overlay)
                 {
                     debug_overlay_.store(true, std::memory_order_relaxed);
                 }
@@ -354,9 +355,7 @@ namespace ame::platform
                 const uint16_t vendor = SDL_GetGamepadVendor(pad);
                 const uint16_t product = SDL_GetGamepadProduct(pad);
                 FaceButtonMap face = kFacePositional;
-                const char* layout = std::getenv("AME_GAMEPAD_BUTTONS");
-                const bool by_label = layout && std::string_view(layout) == "label";
-                if (by_label)
+                if (ame::config().platform.gamepad_buttons_by_label)
                 {
                     face = faceButtonsByLabel({SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_SOUTH),
                                                   SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_EAST),

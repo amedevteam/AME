@@ -4,7 +4,8 @@
 // CopyPageMappingsBatchX and CopyPageMappingsX. The result is checked from the CPU (UMA: GPU VA == CPU VA) and
 // from the GPU (CopyBufferRegion out of a placed resource over the destination). Then an XMemMapPhysicalPages remap
 // of memory the GPU has used, and a range larger than one dma-buf (64 MiB) whose physical pages are in reverse
-// order, and repeated remaps of one page between GPU copies. Slots come from the host.
+// order, and repeated remaps of one page between GPU copies. First, an XMem allocation hook that re-enters the
+// device while the device allocates its fence page. Slots come from the host.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -37,6 +38,9 @@ __declspec(dllimport) HRESULT D3D12XboxCreateDevice(void* adapter, const void* p
 __declspec(dllimport) void* XMemVirtualAlloc(void* base, uint64_t size, uint32_t type, uint64_t flags, uint32_t protect);
 __declspec(dllimport) int32_t XMemAllocatePhysicalPages(uint64_t flags, uint64_t* count, uint64_t* pages);
 __declspec(dllimport) void* XMemMapPhysicalPages(void* va, uint64_t count, const uint64_t* pages);
+__declspec(dllimport) void* XMemAllocDefault(size_t size, uint64_t attributes);
+__declspec(dllimport) void XMemFreeDefault(void* ptr, uint64_t attributes);
+__declspec(dllimport) void XMemSetAllocationHooks(void* (*alloc)(size_t, uint64_t), void (*free)(void*, uint64_t));
 
 void* memset(void* dst, int c, size_t n)
 {
@@ -181,6 +185,25 @@ static int gpu_copy(const fixture_context* ctx, void* dev, void* queue, void* al
     return ok;
 }
 
+// An XMem allocation hook that calls back into the device the first time it runs, the way a title allocator can
+// take its own lock that another thread holds while calling D3D. The device must not hold its lock while it runs
+// title hooks, or this nested CreateFence deadlocks.
+static const fixture_context* g_hook_ctx;
+static void* g_hook_dev;
+static void* g_hook_fence;
+static int g_hook_ran;
+
+static void* reentrant_alloc(size_t size, uint64_t attributes)
+{
+    if (g_hook_dev && !g_hook_ran)
+    {
+        g_hook_ran = 1;
+        ((create_fence_fn)FN(g_hook_dev, g_hook_ctx->dev_create_fence))(g_hook_dev, 0, 0, &g_hook_ctx->iid_fence,
+                                                                        &g_hook_fence);
+    }
+    return XMemAllocDefault(size, attributes);
+}
+
 uint64_t main_entry(const fixture_context* ctx, uint64_t unused1, uint64_t unused2, uint64_t unused3)
 {
     (void)unused1;
@@ -194,6 +217,18 @@ uint64_t main_entry(const fixture_context* ctx, uint64_t unused1, uint64_t unuse
     {
         return 0x5C1F0000u; // no usable Vulkan device: the host skips
     }
+
+    // The device's first fence allocates its fence page through XMemAlloc.
+    void* hooked_fence = 0;
+    g_hook_ctx = ctx;
+    g_hook_dev = dev;
+    XMemSetAllocationHooks(reentrant_alloc, XMemFreeDefault);
+    const HRESULT hooked_hr =
+        ((create_fence_fn)FN(dev, ctx->dev_create_fence))(dev, 0, 0, &ctx->iid_fence, &hooked_fence);
+    XMemSetAllocationHooks(0, 0);
+    CHECK(33, hooked_hr >= 0 && hooked_fence && g_hook_ran && g_hook_fence);
+    ((release_fn)FN(hooked_fence, ctx->unknown_release))(hooked_fence);
+    ((release_fn)FN(g_hook_fence, ctx->unknown_release))(g_hook_fence);
 
     // Source page pool: physical pages at a 64 KiB-page reservation, one pattern per page.
     uint64_t phys[POOL_PAGES];

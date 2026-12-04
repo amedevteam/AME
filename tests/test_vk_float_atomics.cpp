@@ -5,6 +5,7 @@
 // atomic forms follow XboxBvhBuilder's bounds reduction: per-lane, one lane per wave (s_ff1 / v_cmpx), and after a
 // DPP shuffle so that the program runs wave-emulated. Skips (77) without Vulkan.
 
+#include "common/config.hpp"
 #include "shader/compiler.hpp"
 #include "xbox/d3d12/vk_backend.hpp"
 
@@ -507,10 +508,7 @@ int main()
 {
     std::string err;
     xbox::d3d12::VkConfig config{};
-    if (const char* device = std::getenv("AME_VK_DEVICE"))
-    {
-        config.preferred_device = device;
-    }
+    config.preferred_device = ame::config().vk.device;
     auto vk = xbox::d3d12::VkBackend::create(config, &err);
     if (!vk)
     {

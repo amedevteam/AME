@@ -10,6 +10,7 @@
 //   AME_GAMEOS_NTDLL          ntdll.dll path when none is given
 //   AME_SYNC_BACKEND=portable force the portable backend for guest scenarios
 
+#include "check.hpp"
 #include "common/types.hpp"
 #include "nt/ldr.hpp"
 #include "nt/nt_types.hpp"
@@ -34,19 +35,6 @@
 
 namespace
 {
-    int g_failures = 0;
-
-    // Scenario-local check: prints and fails the current scenario (the runner counts the failure).
-#define CHECK(expr)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(expr))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, __LINE__, #expr);                       \
-            return false;                                                                                              \
-        }                                                                                                              \
-    } while (false)
-
     // Worker-thread check. Guest threads run with syscall user dispatch armed, so they must not issue
     // host syscalls (stdio included); failures are recorded and reported by the main thread.
     std::atomic<uint32_t> g_worker_errors{0};
@@ -492,7 +480,7 @@ namespace
         constexpr uint32_t kWaiters = 4;
         const uint32_t rounds = 200 * iters;
         const uint64_t ev = api.createEvent(false, false);
-        CHECK(ev != 0);
+        REQUIRE(ev != 0);
 
         std::atomic<uint32_t> issued{0};
         std::atomic<uint32_t> consumed{0};
@@ -501,7 +489,7 @@ namespace
         Workers ws(api);
         for (uint32_t w = 0; w < kWaiters; ++w)
         {
-            CHECK(ws.spawn([&]() -> uint32_t {
+            REQUIRE(ws.spawn([&]() -> uint32_t {
                 for (;;)
                 {
                     WCHECK(api.wait(ev, kInfinite) == 0);
@@ -519,19 +507,19 @@ namespace
         for (uint32_t i = 1; i <= rounds; ++i)
         {
             issued.store(i);
-            CHECK(api.setEvent(ev));
-            CHECK(spinUntil([&]() { return consumed.load() >= i; }));
-            CHECK(consumed.load() == i);
+            REQUIRE(api.setEvent(ev));
+            REQUIRE(spinUntil([&]() { return consumed.load() >= i; }));
+            REQUIRE(consumed.load() == i);
         }
         stop.store(true, std::memory_order_release);
         for (uint32_t w = 1; w <= kWaiters; ++w)
         {
             // One set per waiter, each only after the previous one was consumed (sets do not stack).
-            CHECK(api.setEvent(ev));
-            CHECK(spinUntil([&]() { return exited.load() >= w; }));
+            REQUIRE(api.setEvent(ev));
+            REQUIRE(spinUntil([&]() { return exited.load() >= w; }));
         }
-        CHECK(ws.joinAll());
-        CHECK(api.wait(ev, 0) == kWaitTimeout);
+        REQUIRE(ws.joinAll());
+        REQUIRE(api.wait(ev, 0) == kWaitTimeout);
         api.close(ev);
         return true;
     }
@@ -542,13 +530,13 @@ namespace
         constexpr uint32_t kWaiters = 4;
         const uint32_t rounds = 50 * iters;
         const uint64_t gates[2] = {api.createEvent(true, false), api.createEvent(true, false)};
-        CHECK(gates[0] != 0 && gates[1] != 0);
+        REQUIRE(gates[0] != 0 && gates[1] != 0);
 
         std::atomic<uint32_t> passed{0};
         Workers ws(api);
         for (uint32_t w = 0; w < kWaiters; ++w)
         {
-            CHECK(ws.spawn([&]() -> uint32_t {
+            REQUIRE(ws.spawn([&]() -> uint32_t {
                 for (uint32_t r = 1; r <= rounds; ++r)
                 {
                     WCHECK(api.wait(gates[r & 1u], kInfinite) == 0);
@@ -559,14 +547,14 @@ namespace
         }
         for (uint32_t r = 1; r <= rounds; ++r)
         {
-            CHECK(api.setEvent(gates[r & 1u]));
-            CHECK(spinUntil([&]() { return passed.load() >= kWaiters * r; }));
-            CHECK(passed.load() == kWaiters * r);
-            CHECK(api.wait(gates[r & 1u], 0) == 0);
-            CHECK(api.resetEvent(gates[r & 1u]));
-            CHECK(api.wait(gates[r & 1u], 0) == kWaitTimeout);
+            REQUIRE(api.setEvent(gates[r & 1u]));
+            REQUIRE(spinUntil([&]() { return passed.load() >= kWaiters * r; }));
+            REQUIRE(passed.load() == kWaiters * r);
+            REQUIRE(api.wait(gates[r & 1u], 0) == 0);
+            REQUIRE(api.resetEvent(gates[r & 1u]));
+            REQUIRE(api.wait(gates[r & 1u], 0) == kWaitTimeout);
         }
-        CHECK(ws.joinAll());
+        REQUIRE(ws.joinAll());
         api.close(gates[0]);
         api.close(gates[1]);
         return true;
@@ -581,9 +569,9 @@ namespace
             for (const bool manual : {false, true})
             {
                 const uint64_t ev = api.createEvent(manual, false);
-                CHECK(ev != 0);
-                CHECK(api.pulseEvent(ev));
-                CHECK(api.wait(ev, 0) == kWaitTimeout);
+                REQUIRE(ev != 0);
+                REQUIRE(api.pulseEvent(ev));
+                REQUIRE(api.wait(ev, 0) == kWaitTimeout);
 
                 std::atomic<uint32_t> waiting{0};
                 std::atomic<uint32_t> woke{0};
@@ -591,7 +579,7 @@ namespace
                 Workers ws(api);
                 for (uint32_t w = 0; w < kWaiters; ++w)
                 {
-                    CHECK(ws.spawn([&]() -> uint32_t {
+                    REQUIRE(ws.spawn([&]() -> uint32_t {
                         waiting.fetch_add(1);
                         WCHECK(api.wait(ev, kInfinite) == 0);
                         const uint32_t n = woke.fetch_add(1) + 1;
@@ -600,17 +588,17 @@ namespace
                         return 0;
                     }));
                 }
-                CHECK(spinUntil([&]() { return waiting.load() == kWaiters; }));
+                REQUIRE(spinUntil([&]() { return waiting.load() == kWaiters; }));
                 // A waiter that has not blocked yet when a pulse fires misses it, so keep pulsing.
                 for (uint32_t tries = 0; woke.load() < kWaiters && tries < 2000; ++tries)
                 {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     pulses.fetch_add(1);
-                    CHECK(api.pulseEvent(ev));
+                    REQUIRE(api.pulseEvent(ev));
                 }
-                CHECK(spinUntil([&]() { return woke.load() == kWaiters; }));
-                CHECK(ws.joinAll());
-                CHECK(api.wait(ev, 0) == kWaitTimeout);
+                REQUIRE(spinUntil([&]() { return woke.load() == kWaiters; }));
+                REQUIRE(ws.joinAll());
+                REQUIRE(api.wait(ev, 0) == kWaitTimeout);
                 api.close(ev);
             }
         }
@@ -623,30 +611,30 @@ namespace
         for (uint32_t it = 0; it < iters; ++it)
         {
             const uint64_t m = api.createMutex(true);
-            CHECK(m != 0);
-            CHECK(api.wait(m, 0) == 0);
-            CHECK(api.wait(m, 0) == 0);
-            CHECK(api.releaseMutex(m));
-            CHECK(api.releaseMutex(m));
-            CHECK(api.releaseMutex(m));
-            CHECK(!api.releaseMutex(m));
+            REQUIRE(m != 0);
+            REQUIRE(api.wait(m, 0) == 0);
+            REQUIRE(api.wait(m, 0) == 0);
+            REQUIRE(api.releaseMutex(m));
+            REQUIRE(api.releaseMutex(m));
+            REQUIRE(api.releaseMutex(m));
+            REQUIRE(!api.releaseMutex(m));
 
-            CHECK(api.wait(m, 0) == 0);
+            REQUIRE(api.wait(m, 0) == 0);
             std::atomic<bool> checked{false};
             {
                 Workers ws(api);
-                CHECK(ws.spawn([&]() -> uint32_t {
+                REQUIRE(ws.spawn([&]() -> uint32_t {
                     WCHECK(!api.releaseMutex(m));
                     WCHECK(api.wait(m, 0) == kWaitTimeout);
                     WCHECK(api.wait(m, 20) == kWaitTimeout);
                     checked.store(true);
                     return 0;
                 }));
-                CHECK(ws.joinAll());
+                REQUIRE(ws.joinAll());
             }
-            CHECK(checked.load());
-            CHECK(api.releaseMutex(m));
-            CHECK(!api.releaseMutex(m));
+            REQUIRE(checked.load());
+            REQUIRE(api.releaseMutex(m));
+            REQUIRE(!api.releaseMutex(m));
             api.close(m);
         }
         return true;
@@ -658,7 +646,7 @@ namespace
         constexpr uint32_t kThreads = 4;
         const uint32_t loops = 300 * iters;
         const uint64_t m = api.createMutex(false);
-        CHECK(m != 0);
+        REQUIRE(m != 0);
 
         std::atomic<bool> in_section{false};
         uint64_t counter = 0;
@@ -666,7 +654,7 @@ namespace
             Workers ws(api);
             for (uint32_t t = 0; t < kThreads; ++t)
             {
-                CHECK(ws.spawn([&]() -> uint32_t {
+                REQUIRE(ws.spawn([&]() -> uint32_t {
                     for (uint32_t i = 0; i < loops; ++i)
                     {
                         WCHECK(api.wait(m, kInfinite) == 0);
@@ -680,11 +668,11 @@ namespace
                     return 0;
                 }));
             }
-            CHECK(ws.joinAll());
+            REQUIRE(ws.joinAll());
         }
-        CHECK(counter == uint64_t{kThreads} * loops);
-        CHECK(api.wait(m, 0) == 0);
-        CHECK(api.releaseMutex(m));
+        REQUIRE(counter == uint64_t{kThreads} * loops);
+        REQUIRE(api.wait(m, 0) == 0);
+        REQUIRE(api.releaseMutex(m));
         api.close(m);
         return true;
     }
@@ -697,56 +685,56 @@ namespace
             const uint64_t m = api.createMutex(false);
             const uint64_t ev = api.createEvent(false, false);
             const uint64_t sem = api.createSemaphore(1, 1);
-            CHECK(m != 0 && ev != 0 && sem != 0);
+            REQUIRE(m != 0 && ev != 0 && sem != 0);
 
             auto abandon_by_worker = [&]() -> bool {
                 Workers ws(api);
-                CHECK(ws.spawn([&]() -> uint32_t {
+                REQUIRE(ws.spawn([&]() -> uint32_t {
                     WCHECK(api.wait(m, kInfinite) == 0);
                     WCHECK(api.wait(m, 0) == 0); // recursion count 2 is abandoned as a whole
                     return 0x55;
                 }));
-                CHECK(ws.joinAll());
+                REQUIRE(ws.joinAll());
                 return true;
             };
 
             // Acquired after the owner exited.
-            CHECK(abandon_by_worker());
-            CHECK(api.wait(m, 1000) == kWaitAbandoned0);
-            CHECK(api.releaseMutex(m));
-            CHECK(!api.releaseMutex(m));
-            CHECK(api.wait(m, 0) == 0); // abandonment is reported once
-            CHECK(api.releaseMutex(m));
+            REQUIRE(abandon_by_worker());
+            REQUIRE(api.wait(m, 1000) == kWaitAbandoned0);
+            REQUIRE(api.releaseMutex(m));
+            REQUIRE(!api.releaseMutex(m));
+            REQUIRE(api.wait(m, 0) == 0); // abandonment is reported once
+            REQUIRE(api.releaseMutex(m));
 
             // A waiter already blocked when the owner exits.
             {
                 std::atomic<bool> held{false};
                 Workers ws(api);
-                CHECK(ws.spawn([&]() -> uint32_t {
+                REQUIRE(ws.spawn([&]() -> uint32_t {
                     WCHECK(api.wait(m, kInfinite) == 0);
                     held.store(true);
                     api.sleepMs(10);
                     return 0;
                 }));
-                CHECK(spinUntil([&]() { return held.load(); }));
-                CHECK(api.wait(m, 10000) == kWaitAbandoned0);
-                CHECK(api.releaseMutex(m));
-                CHECK(ws.joinAll());
+                REQUIRE(spinUntil([&]() { return held.load(); }));
+                REQUIRE(api.wait(m, 10000) == kWaitAbandoned0);
+                REQUIRE(api.releaseMutex(m));
+                REQUIRE(ws.joinAll());
             }
 
             // WaitAny reports the abandoned index; WaitAll reports abandonment too.
-            CHECK(abandon_by_worker());
+            REQUIRE(abandon_by_worker());
             const uint64_t any_set[2] = {ev, m};
-            CHECK(api.waitMultiple(any_set, 2, false, 1000) == kWaitAbandoned0 + 1);
-            CHECK(api.releaseMutex(m));
+            REQUIRE(api.waitMultiple(any_set, 2, false, 1000) == kWaitAbandoned0 + 1);
+            REQUIRE(api.releaseMutex(m));
 
-            CHECK(abandon_by_worker());
+            REQUIRE(abandon_by_worker());
             const uint64_t all_set[2] = {sem, m};
             const uint32_t all_result = api.waitMultiple(all_set, 2, true, 1000);
-            CHECK(all_result >= kWaitAbandoned0 && all_result < kWaitAbandoned0 + 2);
-            CHECK(api.wait(sem, 0) == kWaitTimeout); // consumed by the WaitAll
-            CHECK(api.releaseSemaphore(sem, 1, nullptr));
-            CHECK(api.releaseMutex(m));
+            REQUIRE(all_result >= kWaitAbandoned0 && all_result < kWaitAbandoned0 + 2);
+            REQUIRE(api.wait(sem, 0) == kWaitTimeout); // consumed by the WaitAll
+            REQUIRE(api.releaseSemaphore(sem, 1, nullptr));
+            REQUIRE(api.releaseMutex(m));
 
             api.close(sem);
             api.close(ev);
@@ -760,23 +748,23 @@ namespace
     {
         for (uint32_t it = 0; it < iters; ++it)
         {
-            CHECK(api.createSemaphore(6, 5) == 0);
-            CHECK(api.createSemaphore(0, 0) == 0);
+            REQUIRE(api.createSemaphore(6, 5) == 0);
+            REQUIRE(api.createSemaphore(0, 0) == 0);
             const uint64_t s = api.createSemaphore(0, 5);
-            CHECK(s != 0);
-            CHECK(api.wait(s, 0) == kWaitTimeout);
+            REQUIRE(s != 0);
+            REQUIRE(api.wait(s, 0) == kWaitTimeout);
             int32_t prev = -1;
-            CHECK(api.releaseSemaphore(s, 3, &prev));
-            CHECK(prev == 0);
-            CHECK(!api.releaseSemaphore(s, 3, &prev));
-            CHECK(api.releaseSemaphore(s, 2, &prev));
-            CHECK(prev == 3);
-            CHECK(!api.releaseSemaphore(s, 1, &prev));
+            REQUIRE(api.releaseSemaphore(s, 3, &prev));
+            REQUIRE(prev == 0);
+            REQUIRE(!api.releaseSemaphore(s, 3, &prev));
+            REQUIRE(api.releaseSemaphore(s, 2, &prev));
+            REQUIRE(prev == 3);
+            REQUIRE(!api.releaseSemaphore(s, 1, &prev));
             for (int i = 0; i < 5; ++i)
             {
-                CHECK(api.wait(s, 0) == 0);
+                REQUIRE(api.wait(s, 0) == 0);
             }
-            CHECK(api.wait(s, 0) == kWaitTimeout);
+            REQUIRE(api.wait(s, 0) == kWaitTimeout);
             api.close(s);
         }
         return true;
@@ -790,34 +778,34 @@ namespace
         for (uint32_t it = 0; it < 3 * iters; ++it)
         {
             const uint64_t s = api.createSemaphore(0, kWaiters);
-            CHECK(s != 0);
+            REQUIRE(s != 0);
             std::atomic<uint32_t> waiting{0};
             std::atomic<uint32_t> woke{0};
             std::atomic<uint32_t> released{0};
             Workers ws(api);
             for (uint32_t w = 0; w < kWaiters; ++w)
             {
-                CHECK(ws.spawn([&]() -> uint32_t {
+                REQUIRE(ws.spawn([&]() -> uint32_t {
                     waiting.fetch_add(1);
                     WCHECK(api.wait(s, kInfinite) == 0);
                     WCHECK(woke.fetch_add(1) + 1 <= released.load());
                     return 0;
                 }));
             }
-            CHECK(spinUntil([&]() { return waiting.load() == kWaiters; }));
+            REQUIRE(spinUntil([&]() { return waiting.load() == kWaiters; }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             released.store(kFirstBatch);
             int32_t prev = -1;
-            CHECK(api.releaseSemaphore(s, kFirstBatch, &prev));
-            CHECK(prev == 0);
-            CHECK(spinUntil([&]() { return woke.load() >= kFirstBatch; }));
+            REQUIRE(api.releaseSemaphore(s, kFirstBatch, &prev));
+            REQUIRE(prev == 0);
+            REQUIRE(spinUntil([&]() { return woke.load() >= kFirstBatch; }));
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            CHECK(woke.load() == kFirstBatch);
+            REQUIRE(woke.load() == kFirstBatch);
             released.store(kWaiters);
-            CHECK(api.releaseSemaphore(s, kWaiters - kFirstBatch, &prev));
-            CHECK(spinUntil([&]() { return woke.load() == kWaiters; }));
-            CHECK(ws.joinAll());
-            CHECK(api.wait(s, 0) == kWaitTimeout);
+            REQUIRE(api.releaseSemaphore(s, kWaiters - kFirstBatch, &prev));
+            REQUIRE(spinUntil([&]() { return woke.load() == kWaiters; }));
+            REQUIRE(ws.joinAll());
+            REQUIRE(api.wait(s, 0) == kWaitTimeout);
             api.close(s);
         }
         return true;
@@ -832,7 +820,7 @@ namespace
         const uint32_t per_producer = 500 * iters;
         const uint32_t total = kProducers * per_producer;
         const uint64_t s = api.createSemaphore(0, kMax);
-        CHECK(s != 0);
+        REQUIRE(s != 0);
 
         std::atomic<uint32_t> produced{0};
         std::atomic<uint32_t> consumed{0};
@@ -840,7 +828,7 @@ namespace
             Workers ws(api);
             for (uint32_t p = 0; p < kProducers; ++p)
             {
-                CHECK(ws.spawn([&]() -> uint32_t {
+                REQUIRE(ws.spawn([&]() -> uint32_t {
                     for (uint32_t i = 0; i < per_producer; ++i)
                     {
                         int32_t prev = -1;
@@ -859,7 +847,7 @@ namespace
             }
             for (uint32_t c = 0; c < kConsumers; ++c)
             {
-                CHECK(ws.spawn([&]() -> uint32_t {
+                REQUIRE(ws.spawn([&]() -> uint32_t {
                     while (consumed.load() < total)
                     {
                         const uint32_t r = api.wait(s, 20);
@@ -872,11 +860,11 @@ namespace
                     return 0;
                 }));
             }
-            CHECK(ws.joinAll());
+            REQUIRE(ws.joinAll());
         }
-        CHECK(produced.load() == total);
-        CHECK(consumed.load() == total);
-        CHECK(api.wait(s, 0) == kWaitTimeout);
+        REQUIRE(produced.load() == total);
+        REQUIRE(consumed.load() == total);
+        REQUIRE(api.wait(s, 0) == kWaitTimeout);
         api.close(s);
         return true;
     }
@@ -890,36 +878,36 @@ namespace
             for (auto& e : ev)
             {
                 e = api.createEvent(false, false);
-                CHECK(e != 0);
+                REQUIRE(e != 0);
             }
-            CHECK(api.setEvent(ev[1]));
-            CHECK(api.setEvent(ev[3]));
-            CHECK(api.waitMultiple(ev, 4, false, 0) == 1);
-            CHECK(api.waitMultiple(ev, 4, false, 0) == 3);
-            CHECK(api.waitMultiple(ev, 4, false, 0) == kWaitTimeout);
+            REQUIRE(api.setEvent(ev[1]));
+            REQUIRE(api.setEvent(ev[3]));
+            REQUIRE(api.waitMultiple(ev, 4, false, 0) == 1);
+            REQUIRE(api.waitMultiple(ev, 4, false, 0) == 3);
+            REQUIRE(api.waitMultiple(ev, 4, false, 0) == kWaitTimeout);
 
             const uint64_t s = api.createSemaphore(2, 2);
-            CHECK(s != 0);
+            REQUIRE(s != 0);
             const uint64_t mixed[3] = {ev[0], ev[1], s};
-            CHECK(api.setEvent(ev[1]));
-            CHECK(api.waitMultiple(mixed, 3, false, 0) == 1);
-            CHECK(api.waitMultiple(mixed, 3, false, 0) == 2);
-            CHECK(api.waitMultiple(mixed, 3, false, 0) == 2);
-            CHECK(api.waitMultiple(mixed, 3, false, 0) == kWaitTimeout);
-            CHECK(api.setEvent(ev[0]));
-            CHECK(api.setEvent(ev[1]));
-            CHECK(api.waitMultiple(mixed, 3, false, 0) == 0);
-            CHECK(api.waitMultiple(mixed, 3, false, 0) == 1);
+            REQUIRE(api.setEvent(ev[1]));
+            REQUIRE(api.waitMultiple(mixed, 3, false, 0) == 1);
+            REQUIRE(api.waitMultiple(mixed, 3, false, 0) == 2);
+            REQUIRE(api.waitMultiple(mixed, 3, false, 0) == 2);
+            REQUIRE(api.waitMultiple(mixed, 3, false, 0) == kWaitTimeout);
+            REQUIRE(api.setEvent(ev[0]));
+            REQUIRE(api.setEvent(ev[1]));
+            REQUIRE(api.waitMultiple(mixed, 3, false, 0) == 0);
+            REQUIRE(api.waitMultiple(mixed, 3, false, 0) == 1);
 
             // A signaled manual-reset event at index 0 shadows (and does not consume) later objects.
             const uint64_t man = api.createEvent(true, true);
-            CHECK(man != 0);
-            CHECK(api.releaseSemaphore(s, 1, nullptr));
+            REQUIRE(man != 0);
+            REQUIRE(api.releaseSemaphore(s, 1, nullptr));
             const uint64_t shadow[2] = {man, s};
-            CHECK(api.waitMultiple(shadow, 2, false, 0) == 0);
-            CHECK(api.waitMultiple(shadow, 2, false, 0) == 0);
-            CHECK(api.wait(s, 0) == 0);
-            CHECK(api.wait(s, 0) == kWaitTimeout);
+            REQUIRE(api.waitMultiple(shadow, 2, false, 0) == 0);
+            REQUIRE(api.waitMultiple(shadow, 2, false, 0) == 0);
+            REQUIRE(api.wait(s, 0) == 0);
+            REQUIRE(api.wait(s, 0) == kWaitTimeout);
 
             api.close(man);
             api.close(s);
@@ -940,38 +928,38 @@ namespace
             const uint64_t s = api.createSemaphore(1, 1);
             const uint64_t ev = api.createEvent(false, true);
             const uint64_t release_holder = api.createEvent(false, false);
-            CHECK(m != 0 && s != 0 && ev != 0 && release_holder != 0);
+            REQUIRE(m != 0 && s != 0 && ev != 0 && release_holder != 0);
 
             std::atomic<bool> held{false};
             Workers ws(api);
-            CHECK(ws.spawn([&]() -> uint32_t {
+            REQUIRE(ws.spawn([&]() -> uint32_t {
                 WCHECK(api.wait(m, kInfinite) == 0);
                 held.store(true);
                 WCHECK(api.wait(release_holder, kInfinite) == 0);
                 WCHECK(api.releaseMutex(m));
                 return 0;
             }));
-            CHECK(spinUntil([&]() { return held.load(); }));
+            REQUIRE(spinUntil([&]() { return held.load(); }));
 
             const uint64_t set[3] = {m, s, ev};
-            CHECK(api.waitMultiple(set, 3, true, 0) == kWaitTimeout);
-            CHECK(api.waitMultiple(set, 3, true, 15) == kWaitTimeout);
-            CHECK(api.wait(ev, 0) == 0); // still signaled after the failed WaitAll
-            CHECK(api.setEvent(ev));
-            CHECK(api.wait(s, 0) == 0);
-            CHECK(api.releaseSemaphore(s, 1, nullptr));
+            REQUIRE(api.waitMultiple(set, 3, true, 0) == kWaitTimeout);
+            REQUIRE(api.waitMultiple(set, 3, true, 15) == kWaitTimeout);
+            REQUIRE(api.wait(ev, 0) == 0); // still signaled after the failed WaitAll
+            REQUIRE(api.setEvent(ev));
+            REQUIRE(api.wait(s, 0) == 0);
+            REQUIRE(api.releaseSemaphore(s, 1, nullptr));
 
             // Blocked WaitAll completes once the holder releases the mutex.
-            CHECK(api.setEvent(release_holder));
-            CHECK(api.waitMultiple(set, 3, true, 10000) == 0);
-            CHECK(ws.joinAll());
-            CHECK(api.wait(ev, 0) == kWaitTimeout);
-            CHECK(api.wait(s, 0) == kWaitTimeout);
-            CHECK(api.releaseMutex(m));
-            CHECK(!api.releaseMutex(m));
+            REQUIRE(api.setEvent(release_holder));
+            REQUIRE(api.waitMultiple(set, 3, true, 10000) == 0);
+            REQUIRE(ws.joinAll());
+            REQUIRE(api.wait(ev, 0) == kWaitTimeout);
+            REQUIRE(api.wait(s, 0) == kWaitTimeout);
+            REQUIRE(api.releaseMutex(m));
+            REQUIRE(!api.releaseMutex(m));
 
             const uint64_t dup[2] = {ev, ev};
-            CHECK(api.waitMultiple(dup, 2, true, 0) == kWaitFailed);
+            REQUIRE(api.waitMultiple(dup, 2, true, 0) == kWaitFailed);
 
             api.close(release_holder);
             api.close(ev);
@@ -989,7 +977,7 @@ namespace
         const uint64_t m = api.createMutex(false);
         const uint64_t s = api.createSemaphore(1, 1);
         const uint64_t ev = api.createEvent(false, true);
-        CHECK(m != 0 && s != 0 && ev != 0);
+        REQUIRE(m != 0 && s != 0 && ev != 0);
         const uint64_t set[3] = {m, s, ev};
 
         std::atomic<bool> in_section{false};
@@ -999,7 +987,7 @@ namespace
             Workers ws(api);
             for (uint32_t t = 0; t < kThreads; ++t)
             {
-                CHECK(ws.spawn([&]() -> uint32_t {
+                REQUIRE(ws.spawn([&]() -> uint32_t {
                     for (uint32_t i = 0; i < loops; ++i)
                     {
                         WCHECK(api.waitMultiple(set, 3, true, kInfinite) == 0);
@@ -1014,7 +1002,7 @@ namespace
                     return 0;
                 }));
             }
-            CHECK(ws.spawn([&]() -> uint32_t {
+            REQUIRE(ws.spawn([&]() -> uint32_t {
                 while (finished.load() < kThreads)
                 {
                     if (api.waitMultiple(&s, 1, false, 0) == 0)
@@ -1025,11 +1013,11 @@ namespace
                 }
                 return 0;
             }));
-            CHECK(ws.joinAll());
+            REQUIRE(ws.joinAll());
         }
-        CHECK(counter == uint64_t{kThreads} * loops);
-        CHECK(api.waitMultiple(set, 3, true, 0) == 0);
-        CHECK(api.releaseMutex(m));
+        REQUIRE(counter == uint64_t{kThreads} * loops);
+        REQUIRE(api.waitMultiple(set, 3, true, 0) == 0);
+        REQUIRE(api.releaseMutex(m));
         api.close(ev);
         api.close(s);
         api.close(m);
@@ -1044,37 +1032,37 @@ namespace
             const uint64_t ev = api.createEvent(true, false);
             const uint64_t ev2 = api.createEvent(false, false);
             const uint64_t s = api.createSemaphore(0, 1);
-            CHECK(ev != 0 && ev2 != 0 && s != 0);
+            REQUIRE(ev != 0 && ev2 != 0 && s != 0);
 
             auto t0 = ClockType::now();
-            CHECK(api.wait(ev, 0) == kWaitTimeout);
-            CHECK(elapsedMs(t0) < 500);
+            REQUIRE(api.wait(ev, 0) == kWaitTimeout);
+            REQUIRE(elapsedMs(t0) < 500);
 
             t0 = ClockType::now();
-            CHECK(api.wait(ev, 30) == kWaitTimeout);
+            REQUIRE(api.wait(ev, 30) == kWaitTimeout);
             int64_t took = elapsedMs(t0);
-            CHECK(took >= 29 && took < 5000);
+            REQUIRE(took >= 29 && took < 5000);
 
             const uint64_t set[3] = {ev, ev2, s};
             t0 = ClockType::now();
-            CHECK(api.waitMultiple(set, 3, false, 20) == kWaitTimeout);
+            REQUIRE(api.waitMultiple(set, 3, false, 20) == kWaitTimeout);
             took = elapsedMs(t0);
-            CHECK(took >= 19 && took < 5000);
+            REQUIRE(took >= 19 && took < 5000);
             t0 = ClockType::now();
-            CHECK(api.waitMultiple(set, 3, true, 20) == kWaitTimeout);
+            REQUIRE(api.waitMultiple(set, 3, true, 20) == kWaitTimeout);
             took = elapsedMs(t0);
-            CHECK(took >= 19 && took < 5000);
+            REQUIRE(took >= 19 && took < 5000);
 
             Workers ws(api);
-            CHECK(ws.spawn([&]() -> uint32_t {
+            REQUIRE(ws.spawn([&]() -> uint32_t {
                 api.sleepMs(20);
                 WCHECK(api.setEvent(ev));
                 return 0;
             }));
             t0 = ClockType::now();
-            CHECK(api.wait(ev, kInfinite) == 0);
-            CHECK(elapsedMs(t0) >= 15);
-            CHECK(ws.joinAll());
+            REQUIRE(api.wait(ev, kInfinite) == 0);
+            REQUIRE(elapsedMs(t0) >= 15);
+            REQUIRE(ws.joinAll());
 
             api.close(s);
             api.close(ev2);
@@ -1126,24 +1114,24 @@ namespace
                 });
                 // Every fourth thread starts suspended and is resumed below.
                 handles[i] = g.createThread(&fns.back(), (i % 4) == 0);
-                CHECK(handles[i] != 0);
+                REQUIRE(handles[i] != 0);
             }
             for (uint32_t i = 0; i < kBatch; i += 4)
             {
                 uint32_t code = 0;
-                CHECK(callWin64<uint32_t>(g.f.get_exit_code_thread, handles[i], &code) != 0);
-                CHECK(code == 259u /*STILL_ACTIVE*/);
-                CHECK(callWin64<uint32_t>(g.f.resume_thread, handles[i]) == 1u);
+                REQUIRE(callWin64<uint32_t>(g.f.get_exit_code_thread, handles[i], &code) != 0);
+                REQUIRE(code == 259u /*STILL_ACTIVE*/);
+                REQUIRE(callWin64<uint32_t>(g.f.resume_thread, handles[i]) == 1u);
             }
-            CHECK(g.waitMultiple(handles, kBatch, true, 10000) == 0);
-            CHECK(ran.load() == kBatch);
-            CHECK(g.waitMultiple(handles, kBatch, false, 0) == 0); // thread objects stay signaled
+            REQUIRE(g.waitMultiple(handles, kBatch, true, 10000) == 0);
+            REQUIRE(ran.load() == kBatch);
+            REQUIRE(g.waitMultiple(handles, kBatch, false, 0) == 0); // thread objects stay signaled
             for (uint32_t i = 0; i < kBatch; ++i)
             {
-                CHECK(g.wait(handles[i], 0) == 0);
+                REQUIRE(g.wait(handles[i], 0) == 0);
                 uint32_t code = 0;
-                CHECK(callWin64<uint32_t>(g.f.get_exit_code_thread, handles[i], &code) != 0);
-                CHECK(code == 0x1000u + i);
+                REQUIRE(callWin64<uint32_t>(g.f.get_exit_code_thread, handles[i], &code) != 0);
+                REQUIRE(code == 0x1000u + i);
                 g.close(handles[i]);
             }
         }
@@ -1160,7 +1148,7 @@ namespace
         for (uint32_t round = 0; round < 10 * iters; ++round)
         {
             ame::nt::RtlCriticalSection64 cs{};
-            CHECK(callWin64<ame::nt::Ntstatus>(g.f.cs_init, &cs) == ame::nt::kStatusSuccess);
+            REQUIRE(callWin64<ame::nt::Ntstatus>(g.f.cs_init, &cs) == ame::nt::kStatusSuccess);
             uint32_t counter = 0;
             std::atomic<bool> in_section{false};
             std::deque<std::function<uint32_t()>> fns;
@@ -1179,26 +1167,26 @@ namespace
                     return 0x7000u + i;
                 });
                 handles[i] = g.createThread(&fns.back(), i == 0);
-                CHECK(handles[i] != 0);
+                REQUIRE(handles[i] != 0);
             }
-            CHECK(callWin64<uint32_t>(g.f.resume_thread, handles[0]) == 1u);
+            REQUIRE(callWin64<uint32_t>(g.f.resume_thread, handles[0]) == 1u);
             const uint32_t r = g.waitMultiple(handles, kWorkers, true, 10000);
             if (r != 0)
             {
                 std::fprintf(stderr, "[INFO] round %u: WaitAll(threads) returned 0x%X, counter=%u\n", round, r,
                              counter);
             }
-            CHECK(r == 0);
-            CHECK(counter == kWorkers * kIncrements);
+            REQUIRE(r == 0);
+            REQUIRE(counter == kWorkers * kIncrements);
             for (uint32_t i = 0; i < kWorkers; ++i)
             {
                 uint32_t code = 0;
-                CHECK(callWin64<uint32_t>(g.f.get_exit_code_thread, handles[i], &code) != 0);
-                CHECK(code == 0x7000u + i);
+                REQUIRE(callWin64<uint32_t>(g.f.get_exit_code_thread, handles[i], &code) != 0);
+                REQUIRE(code == 0x7000u + i);
                 g.close(handles[i]);
             }
-            CHECK(cs.recursion_count == 0);
-            CHECK(callWin64<ame::nt::Ntstatus>(g.f.cs_delete, &cs) == ame::nt::kStatusSuccess);
+            REQUIRE(cs.recursion_count == 0);
+            REQUIRE(callWin64<ame::nt::Ntstatus>(g.f.cs_delete, &cs) == ame::nt::kStatusSuccess);
         }
         return true;
     }
@@ -1211,7 +1199,7 @@ namespace
         GuestApi& g = *g_guest;
         constexpr uint32_t kBuckets = kWaitOnAddressBuckets;
         constexpr uint32_t kThreads = 3;
-        CHECK(waitOnAddressBucketsIdle());
+        REQUIRE(waitOnAddressBucketsIdle());
         const uint32_t increments = 300 * iters;
         constexpr size_t kLockCountOffset = offsetof(ame::nt::RtlCriticalSection64, lock_count);
         static_assert(kLockCountOffset == 8);
@@ -1222,9 +1210,9 @@ namespace
             // arena is page aligned and the hash only uses address bits 5..11.
             const uintptr_t lock_addr = reinterpret_cast<uintptr_t>(arena) + 0x1000 + uintptr_t{bucket} * 32;
             auto* cs = reinterpret_cast<ame::nt::RtlCriticalSection64*>(lock_addr - kLockCountOffset);
-            CHECK(((reinterpret_cast<uintptr_t>(&cs->lock_count) >> 5) & 0x7F) == bucket);
+            REQUIRE(((reinterpret_cast<uintptr_t>(&cs->lock_count) >> 5) & 0x7F) == bucket);
             *cs = ame::nt::RtlCriticalSection64{};
-            CHECK(callWin64<ame::nt::Ntstatus>(g.f.cs_init, cs) == ame::nt::kStatusSuccess);
+            REQUIRE(callWin64<ame::nt::Ntstatus>(g.f.cs_init, cs) == ame::nt::kStatusSuccess);
 
             uint32_t counter = 0;
             std::atomic<uint32_t> started{0};
@@ -1235,7 +1223,7 @@ namespace
                 Workers ws(api);
                 for (uint32_t t = 0; t < kThreads; ++t)
                 {
-                    CHECK(ws.spawn([&]() -> uint32_t {
+                    REQUIRE(ws.spawn([&]() -> uint32_t {
                         started.fetch_add(1);
                         for (uint32_t n = 0; n < increments; ++n)
                         {
@@ -1246,7 +1234,7 @@ namespace
                         return 0;
                     }));
                 }
-                CHECK(spinUntil([&]() { return started.load() == kThreads; }));
+                REQUIRE(spinUntil([&]() { return started.load() == kThreads; }));
                 std::this_thread::sleep_for(std::chrono::microseconds(500));
                 (void)callWin64<ame::nt::Ntstatus>(g.f.cs_leave, cs);
                 if (!ws.joinAll(5000))
@@ -1255,10 +1243,10 @@ namespace
                     return false;
                 }
             }
-            CHECK(counter == kThreads * increments);
-            CHECK(callWin64<ame::nt::Ntstatus>(g.f.cs_delete, cs) == ame::nt::kStatusSuccess);
+            REQUIRE(counter == kThreads * increments);
+            REQUIRE(callWin64<ame::nt::Ntstatus>(g.f.cs_delete, cs) == ame::nt::kStatusSuccess);
         }
-        CHECK(waitOnAddressBucketsIdle());
+        REQUIRE(waitOnAddressBucketsIdle());
         return true;
     }
 
@@ -1278,7 +1266,7 @@ namespace
             Workers ws(api);
             for (uint32_t w = 0; w < kWriters; ++w)
             {
-                CHECK(ws.spawn([&]() -> uint32_t {
+                REQUIRE(ws.spawn([&]() -> uint32_t {
                     for (uint32_t i = 0; i < loops; ++i)
                     {
                         callWin64<void>(g.f.acquire_srw_exclusive, &lock);
@@ -1293,7 +1281,7 @@ namespace
             }
             for (uint32_t r = 0; r < kReaders; ++r)
             {
-                CHECK(ws.spawn([&]() -> uint32_t {
+                REQUIRE(ws.spawn([&]() -> uint32_t {
                     for (uint32_t i = 0; i < loops; ++i)
                     {
                         callWin64<void>(g.f.acquire_srw_shared, &lock);
@@ -1309,10 +1297,10 @@ namespace
                     return 0;
                 }));
             }
-            CHECK(ws.joinAll());
+            REQUIRE(ws.joinAll());
         }
-        CHECK(data == uint64_t{kWriters} * loops);
-        CHECK(lock == 0);
+        REQUIRE(data == uint64_t{kWriters} * loops);
+        REQUIRE(lock == 0);
         return true;
     }
 
@@ -1329,7 +1317,7 @@ namespace
         ame::nt::RtlCriticalSection64 cs{};
         if (use_cs)
         {
-            CHECK(callWin64<ame::nt::Ntstatus>(g.f.cs_init, &cs) == ame::nt::kStatusSuccess);
+            REQUIRE(callWin64<ame::nt::Ntstatus>(g.f.cs_init, &cs) == ame::nt::kStatusSuccess);
         }
         uint64_t not_empty = 0; // CONDITION_VARIABLE_INIT
         uint64_t not_full = 0;
@@ -1371,15 +1359,15 @@ namespace
         const bool woke = sleep_cv(&not_empty, 10);
         const uint32_t err = g.lastError();
         unlock();
-        CHECK(!woke && err == kErrorTimeout);
-        CHECK(elapsedMs(t0) >= 9);
+        REQUIRE(!woke && err == kErrorTimeout);
+        REQUIRE(elapsedMs(t0) >= 9);
 
         {
             Workers producers(api);
             Workers consumers(api);
             for (uint32_t c = 0; c < kConsumers; ++c)
             {
-                CHECK(consumers.spawn([&]() -> uint32_t {
+                REQUIRE(consumers.spawn([&]() -> uint32_t {
                     for (;;)
                     {
                         lock();
@@ -1403,7 +1391,7 @@ namespace
             }
             for (uint32_t p = 0; p < kProducers; ++p)
             {
-                CHECK(producers.spawn([&, p]() -> uint32_t {
+                REQUIRE(producers.spawn([&, p]() -> uint32_t {
                     for (uint32_t i = 0; i < per_producer; ++i)
                     {
                         lock();
@@ -1420,20 +1408,20 @@ namespace
                     return 0;
                 }));
             }
-            CHECK(producers.joinAll());
+            REQUIRE(producers.joinAll());
             lock();
             done = true;
             callWin64<void>(g.f.wake_all_cv, &not_empty);
             unlock();
-            CHECK(consumers.joinAll());
+            REQUIRE(consumers.joinAll());
         }
 
         const uint64_t n = uint64_t{kProducers} * per_producer;
-        CHECK(popped == n);
-        CHECK(sum == n * (n + 1) / 2);
+        REQUIRE(popped == n);
+        REQUIRE(sum == n * (n + 1) / 2);
         if (use_cs)
         {
-            CHECK(callWin64<ame::nt::Ntstatus>(g.f.cs_delete, &cs) == ame::nt::kStatusSuccess);
+            REQUIRE(callWin64<ame::nt::Ntstatus>(g.f.cs_delete, &cs) == ame::nt::kStatusSuccess);
         }
         return true;
     }
@@ -1466,7 +1454,7 @@ namespace
             Workers ws(api);
             for (uint32_t side = 0; side < 2; ++side)
             {
-                CHECK(ws.spawn([&, side]() -> uint32_t {
+                REQUIRE(ws.spawn([&, side]() -> uint32_t {
                     for (uint32_t i = 0; i < exchanges; ++i)
                     {
                         wait_while_equals(turn, 1u - side); // wait for our turn (turn == side)
@@ -1477,7 +1465,7 @@ namespace
                     return 0;
                 }));
             }
-            CHECK(ws.joinAll());
+            REQUIRE(ws.joinAll());
         }
 
         constexpr uint32_t kGateWaiters = 4;
@@ -1488,29 +1476,29 @@ namespace
             Workers ws(api);
             for (uint32_t w = 0; w < kGateWaiters; ++w)
             {
-                CHECK(ws.spawn([&]() -> uint32_t {
+                REQUIRE(ws.spawn([&]() -> uint32_t {
                     waiting.fetch_add(1);
                     wait_while_equals(gate, 0u);
                     passed.fetch_add(1);
                     return 0;
                 }));
             }
-            CHECK(spinUntil([&]() { return waiting.load() == kGateWaiters; }));
+            REQUIRE(spinUntil([&]() { return waiting.load() == kGateWaiters; }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             gate.store(1);
             callWin64<void>(g.f.wake_by_address_all, &gate);
-            CHECK(ws.joinAll());
+            REQUIRE(ws.joinAll());
         }
-        CHECK(passed.load() == kGateWaiters);
+        REQUIRE(passed.load() == kGateWaiters);
 
         uint32_t value = 7;
         uint32_t compare = 7;
         const auto t0 = ClockType::now();
-        CHECK(callWin64<uint32_t>(g.f.wait_on_address, &value, &compare, uint64_t{4}, uint32_t{10}) == 0);
-        CHECK(g.lastError() == kErrorTimeout);
-        CHECK(elapsedMs(t0) >= 9);
+        REQUIRE(callWin64<uint32_t>(g.f.wait_on_address, &value, &compare, uint64_t{4}, uint32_t{10}) == 0);
+        REQUIRE(g.lastError() == kErrorTimeout);
+        REQUIRE(elapsedMs(t0) >= 9);
         compare = 8; // value differs: returns immediately
-        CHECK(callWin64<uint32_t>(g.f.wait_on_address, &value, &compare, uint64_t{4}, kInfinite) != 0);
+        REQUIRE(callWin64<uint32_t>(g.f.wait_on_address, &value, &compare, uint64_t{4}, kInfinite) != 0);
         return true;
     }
 
@@ -1531,12 +1519,12 @@ namespace
             uint64_t once = 0; // INIT_ONCE_STATIC_INIT
             std::atomic<uint32_t> calls{0};
             const uint64_t start = api.createEvent(true, false);
-            CHECK(start != 0);
+            REQUIRE(start != 0);
             {
                 Workers ws(api);
                 for (uint32_t t = 0; t < kThreads; ++t)
                 {
-                    CHECK(ws.spawn([&]() -> uint32_t {
+                    REQUIRE(ws.spawn([&]() -> uint32_t {
                         WCHECK(api.wait(start, kInfinite) == 0);
                         void* ctx = nullptr;
                         WCHECK(callWin64<uint32_t>(g.f.init_once_execute_once, &once,
@@ -1546,10 +1534,10 @@ namespace
                         return 0;
                     }));
                 }
-                CHECK(api.setEvent(start));
-                CHECK(ws.joinAll());
+                REQUIRE(api.setEvent(start));
+                REQUIRE(ws.joinAll());
             }
-            CHECK(calls.load() == 1);
+            REQUIRE(calls.load() == 1);
             api.close(start);
         }
         return true;
@@ -1596,6 +1584,7 @@ namespace
         g_worker_errors.store(0);
         g_worker_error_expr.store(nullptr);
         g_watchdog.enter(label.c_str());
+        const int failures_before = g_failures;
         const auto t0 = ClockType::now();
         bool ok = sc.fn(api, iters);
         const int64_t took = elapsedMs(t0);
@@ -1614,7 +1603,11 @@ namespace
         else
         {
             std::fprintf(stderr, "[FAIL] %s\n", label.c_str());
-            ++g_failures;
+            // A failed REQUIRE has counted itself already.
+            if (g_failures == failures_before)
+            {
+                ++g_failures;
+            }
         }
     }
 

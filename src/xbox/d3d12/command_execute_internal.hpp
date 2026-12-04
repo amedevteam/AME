@@ -14,10 +14,12 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -55,6 +57,9 @@ namespace ame::xbox::d3d12
         uint32_t indirect_snapshot{0}; // VkBackend::snapshotIndirect slot of its first argument record
         uint32_t piece_index{0};       // 0-based split piece within the submission
         uint32_t open_queries{0};      // active queries when this command was recorded
+        // An XboxBvhBuilder.dll kernel's first root descriptor VAs (its tree, counters and scratch), so a loss report
+        // shows which builds the queues were in.
+        std::array<uint64_t, 4> bvh_roots{};
     };
 
     // Adds a list's programs and marks from `programs_from` / `marks_from` on to its crumb (keyed by `tag`, made on
@@ -66,8 +71,12 @@ namespace ame::xbox::d3d12
     void enqueueCompletions(VkBackend& vk, VkQueueState& q, uint64_t value, std::vector<std::function<void()>> fns);
 
     // A traced frame (PassDump): dumps what a submission wrote once it completes (the readback waits on the queue).
+    // `submission` is the PassDump::submission its pieces took already (Translation::boundReadbacks), if any.
     // Called without queue.submit_mutex.
     void dumpSubmission(Device& dev, VkQueueState& q, uint64_t value, std::vector<VkGuestImage*>& touched,
+                        std::vector<std::unique_ptr<ImageReadback>>& draws, std::optional<uint32_t> submission);
+    // Writes completed per-draw readbacks as <dir>/frame<frame>_s<submission>_<name> and releases them.
+    void writeDrawDumps(const std::filesystem::path& dir, uint64_t frame, uint32_t submission,
                         std::vector<std::unique_ptr<ImageReadback>>& draws);
 
     struct RootParamState
@@ -169,6 +178,16 @@ namespace ame::xbox::d3d12
         TargetViewDescriptor dsv{};
     };
 
+    // A D3D12 query between BeginQuery and EndQuery. In ExecState: a memory wait can pause the list inside one.
+    struct OpenQuery
+    {
+        QueryHeapObj* heap{nullptr};
+        uint32_t index{0};
+        uint32_t type{0};                // kQueryType*
+        std::vector<uint32_t> segments{}; // QueryStream ordinals it was open for, not summed yet
+        bool accumulate{false};           // segments summed before a cut are already in its heap slot
+    };
+
     struct ExecState
     {
         D3dRef<PipelineStateObj> pso{}; // compute PSO for dispatches
@@ -178,6 +197,9 @@ namespace ame::xbox::d3d12
         GraphicsState gfx{};
         uint64_t resource_heap{0}; // SetDescriptorHeaps bases
         uint64_t sampler_heap{0};
+        std::vector<OpenQuery> queries{}; // in BeginQuery order
+        uint64_t predicate_va{0};         // SetPredication (0 = off; lists start without)
+        uint32_t predicate_op{0};         // D3D12_PREDICATION_OP
 
         RootState& roots(bool graphics_bind) { return graphics_bind ? graphics : compute; }
     };
@@ -193,32 +215,23 @@ namespace ame::xbox::d3d12
         bool operator==(const Attachment& o) const noexcept { return view == o.view; }
     };
 
-    // Texel size of the colour formats the view code produces (0 = unknown / block compressed).
-    inline uint32_t vkFormatBytes(VkFormat f) noexcept
+    // An ExecuteIndirect expanded into a generated command stream (Translation::prepareGeneratedCommands), to be
+    // executed with the shaders bound for it.
+    struct GeneratedIndirect
     {
-        switch (f)
-        {
-        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
-        case VK_FORMAT_R8_SRGB: return 1;
-        case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
-        case VK_FORMAT_R8G8_SRGB: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_UINT:
-        case VK_FORMAT_R16_SINT: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R5G6B5_UNORM_PACK16:
-        case VK_FORMAT_A1R5G5B5_UNORM_PACK16: case VK_FORMAT_A4R4G4B4_UNORM_PACK16: case VK_FORMAT_D16_UNORM: return 2;
-        case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R16G16B16A16_UINT:
-        case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R32G32_UINT:
-        case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32_SFLOAT: return 8;
-        case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32_SFLOAT: return 12;
-        case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
-        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R8G8B8A8_UINT:
-        case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM:
-        case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM:
-        case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R32_UINT:
-        case VK_FORMAT_R32_SINT: case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
-        case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
-        case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D24_UNORM_S8_UINT: return 4;
-        default: return 0;
-        }
-    }
+        VkDeviceAddress stream{0};
+        VkDeviceAddress sequences{0}; // the sequence count the expansion wrote
+        uint32_t max_count{0};
+        uint32_t stride{0};
+        VkPipelineLayout pipeline_layout{VK_NULL_HANDLE};
+        VkShaderStageFlags push_stages{0};
+        bool index_buffer{false}; // the sequences bind their own index buffer
+        std::vector<std::array<uint32_t, 4>> tokens{}; // type, offset, push range or vertex binding
+    };
+
+    // Whether an ExecuteIndirect has to run as generated commands: more than one argument per command, per-record
+    // dispatch flags, DispatchMeshX records, or a dispatch with a count buffer.
+    bool needsGeneratedCommands(const CommandSignatureObj& sig, const Cmd& c) noexcept;
 
     // While the AME_TRACE_DUMP clock window is open: the dump directory (ExecuteIndirect draws dump their targets).
     std::optional<std::filesystem::path> traceWindowDir();
@@ -231,6 +244,7 @@ namespace ame::xbox::d3d12
         std::vector<VkDescriptorArena*> arenas{};
         VkDescriptorArena* arena{nullptr};
         VkDescriptorArena* data_arena{nullptr};
+        VkDescriptorArena* preprocess_arena{nullptr}; // generated commands preprocess memory
 
         // Persistent bindless heap pool buffers and current heap indirection SSBOs for this submission.
         uint64_t bindless_sync_token{0};
@@ -254,6 +268,7 @@ namespace ame::xbox::d3d12
         std::vector<std::pair<VkGuestImage*, bool>> pending{};
         std::vector<VkGuestImage*> written{};             // storage images bound by the current draw/dispatch
         std::vector<std::function<void()>> completions{}; // CPU work once the submission has completed
+        std::vector<std::function<void()>> before_submission{}; // CPU work right before the piece is submitted
         std::vector<VkGuestImage*> touched{};             // images written by this submission (frame dumps)
         // Per-submission compute spill chunks (retired only once the GPU completes this submission, P9).
         std::vector<std::unique_ptr<Device::SpillChunk>> spill_chunks{};
@@ -265,12 +280,29 @@ namespace ame::xbox::d3d12
         uint32_t traced_draws{0};
         std::vector<const VkGuestImage*> traced_images{}; // sampled or stored by the draw being traced
         bool trace_dispatch{false}; // the dispatch being set up is traced (AME_TRACE_PROGRAMS)
-        std::vector<std::pair<uint64_t, uint64_t>> traced_buffers{}; // (va, bytes) of its buffer descriptors
+        std::vector<BufferDescriptor> traced_buffers{}; // its buffer descriptors
         std::vector<const VkGuestImage*> window_srvs{};               // images of the window draw being dumped
         const GraphicsPipeline* window_pipeline{nullptr};
+        // AME_TRACE_PIXELS: each traced draw's target texels before it, until its post readback compares them.
+        struct PixelSlot
+        {
+            std::shared_ptr<ImageReadback> pool{};
+            VkDeviceSize offset{0};
+            VkDeviceSize bytes{0};
+        };
+        std::unordered_map<uint32_t, PixelSlot> window_pixels_pre{};
+        // Shared by the pixel readbacks of many draws: an allocation each would run past the driver's count limit.
+        std::shared_ptr<ImageReadback> window_pixel_pool{};
+        VkDeviceSize window_pixel_used{0};
         std::deque<std::string> recent_root_cmds{}; // AME_TRACE_ROOT_TABLES: root argument calls since the last draws
         void noteRootCmd(const char* what, const Cmd& c);
         std::vector<std::unique_ptr<ImageReadback>> draw_readbacks{};
+        bool dump_draw_targets{false};          // trace_draws in a frame whose submissions are dumped (draw_readbacks)
+        std::filesystem::path dump_dir{};       // PassDump::dir and frame when the batch started
+        uint64_t dump_frame{0};
+        std::optional<uint32_t> dump_submission{}; // taken by the first early write of draw_readbacks
+        // Host memory held by draw_readbacks and by the trace dump readbacks in `completions`.
+        uint64_t readback_bytes{0};
 
         uint32_t st_topology{0};
         const shader::NativeProgram* set_program{nullptr};    // the program writeSet fills a set for (logs)
@@ -282,31 +314,51 @@ namespace ame::xbox::d3d12
         VkQueueState* mark_queue{nullptr};
         std::array<uint32_t, 3> mark_args{}; // the next mark's GpuMark::args
         uint32_t mark_snapshot{0};           // and its GpuMark::indirect_snapshot
+        std::array<uint64_t, 4> mark_bvh_roots{}; // and its GpuMark::bvh_roots
 
         GpuProfileSegmentPtr profile{}; // AME_GPU_PROFILE: the timestamps of `cb`
 
         // VkBackend::submitSplitDraws and memory waits: the work recorded so far goes to the GPU as its own
-        // submission, and recording continues in a new command buffer. Not inside a query, which must begin and
-        // end in one command buffer. Barriers in later pieces still order against earlier ones (submission order).
+        // submission, and recording continues in a new command buffer (open queries continue in new segments).
+        // Barriers in later pieces still order against earlier ones (submission order).
         VkQueueState* split_queue{nullptr};
+        // Whether `cb` runs on a queue with graphics: only those may copy into a depth/stencil aspect
+        // (VUID-vkCmdCopyBufferToImage-commandBuffer-07737), which copying a plane back does.
+        bool queueHasGraphics() const noexcept { return !split_queue || split_queue->has_graphics; }
         uint64_t vq_id{0};
         VkSemaphore vq_timeline{VK_NULL_HANDLE};
         std::atomic<uint64_t>* vq_submitted{nullptr};
+        // A new one at each wait for other work (waitValue): plane fills that may predate a write such a wait
+        // orders before this queue's later work hold only within one (QueuePoint::interval).
+        uint64_t sync_interval{VkImageCache::newSyncInterval()};
+        // Where the work recorded now runs: its vq timeline point is the one the current piece signals.
+        QueuePoint queuePoint() const noexcept
+        {
+            return {vq_id, vq_submitted ? vq_submitted->load(std::memory_order_relaxed) + 1 : 0, sync_interval};
+        }
         std::deque<uint64_t>* batch_write_ids{nullptr};
         std::vector<std::pair<uint64_t, uint64_t>> segment_writes{}; // (entry_id, va) translated in `cb`
         uint32_t split_draws{0};
         uint32_t draws_since_split{0};
-        uint32_t open_queries{0};
         uint32_t piece_index{0};
         uint32_t piece_work{0}; // commands recorded into `cb` that do work
+        bool lists_follow{false}; // more lists of the batch follow the one runStream translates
         std::vector<std::pair<VkSemaphore, uint64_t>> waits{}; // for the submission of `cb`
         std::shared_ptr<void> batch_keepalive{}; // keeps PreparedBatch alive until split pieces retire
         std::optional<std::pair<MemoryWait, uint64_t>> paused_wait{}; // set when a memory wait parks on CPU
+        // Set when a dispatch or draw needs a shader variant still being built (ShaderVariant): translation stops
+        // before that command, which runs again once the queue's executor has waited for the build.
+        std::shared_ptr<AsyncShader> paused_compile{};
+        bool variant_pause_ok{true}; // false while the command already recorded work it would record again
         bool published{false};        // the list has a crumb (publishCrumb)
         size_t published_programs{0}; // already in it
         size_t published_marks{0};
 
         const std::vector<TableRemap>* table_remaps{nullptr}; // of the stage writeSet fills, if any
+        // While writeSet fills a stage: the image bindings whose sampled type may follow their descriptor
+        // (shader::imageClassBindings), and the integer classes imageView gave them, which pick the shader variant.
+        uint64_t class_bindings{0};
+        shader::ImageClasses image_classes{};
 
         // D3D12 orders render target and depth writes (and clears) of successive draws without barriers, but two
         // Vulkan rendering scopes over the same attachment are unordered: a scope that follows render target
@@ -330,11 +382,79 @@ namespace ame::xbox::d3d12
         };
         std::vector<RootRange>* root_ranges{nullptr};
         uint32_t bvh_leaves{0}; // leaf count bvhBefore read for the dispatch being traced (0 = unknown)
+        bool bvh_skip{false};   // bvhBefore found a tree the climb would never leave: the dispatch is skipped
+
+        // Occlusion and pipeline statistics queries (command_queries.cpp). Vulkan allows one active query of a type
+        // in a command buffer, and a query must begin and end in one, whereas the console counts each query with
+        // its own begin/end counter pairs, so they nest and overlap. Here the queries open at once share segments:
+        // one Vulkan query per stream, ended and begun again whenever the open queries change and at every cut.
+        // Each D3D12 query's result is the sum of the segments it was open for, written to its heap slot.
+        struct QueryStream
+        {
+            struct Range
+            {
+                VkQueryPool pool{VK_NULL_HANDLE};
+                uint32_t first{0};
+                uint32_t count{0};
+                uint32_t ordinal{0}; // of its first query
+            };
+            VkQueryPool pool{VK_NULL_HANDLE}; // from Device::query_segment_pools, given back once `cb` completes
+            uint32_t next{0};                 // its next unused query
+            std::optional<uint32_t> active{}; // the ordinal of the segment begun in `cb`
+            std::vector<Range> ranges{};      // the segments recorded since the last flushQueries, by ordinal
+            uint32_t ordinals{0};
+        };
+        struct QueryJob
+        {
+            uint64_t dst{0}; // heap slot address
+            uint32_t stream{0};
+            uint32_t flags{0}; // query_sum.comp Job::flags
+            std::vector<uint32_t> segments{};
+        };
+        static constexpr uint32_t kQueryStreamOcclusion = 0;  // both occlusion types
+        static constexpr uint32_t kQueryStreamStatistics = 1; // pipeline statistics
+        std::array<QueryStream, 2> query_streams{};
+        std::vector<QueryJob> query_jobs{};         // sums flushQueries writes
+        ExecState* exec_state{nullptr};             // the state runStream translates with (its open queries)
+        uint32_t openQueryCount() const noexcept;
+        void openQuerySegments();
+        void closeQuerySegments(uint32_t stream);
+        void addQueryJob(QueryJob job);
+        void flushQueries();
+        void dropOpenQueries(ExecState& st);
+        void query(const Cmd& c);
+        void resolveQuery(const Cmd& c);
+
+        // SetPredication (command_queries.cpp): VK_EXT_conditional_rendering reads 32 bits, so the 64-bit predicate
+        // is reduced to 0 or 1 in a data arena word (again in each command buffer: the arena goes with it), and
+        // conditional rendering spans each title draw or dispatch alone, never the translation's own work.
+        VkBuffer predicate_buffer{VK_NULL_HANDLE}; // the reduced predicate in `cb`, if any
+        VkDeviceSize predicate_offset{0};
+        void setPredication(const Cmd& c, ExecState& st);
+        void reducePredicate();
+        bool beginPredicated();
+        struct Predicated
+        {
+            Translation& tr;
+            bool active;
+            explicit Predicated(Translation& t) : tr(t), active(t.beginPredicated()) {}
+            Predicated(const Predicated&) = delete;
+            Predicated& operator=(const Predicated&) = delete;
+            ~Predicated() { end(); }
+            void end()
+            {
+                if (std::exchange(active, false))
+                {
+                    tr.vk.vkCmdEndConditionalRenderingEXT(tr.cb);
+                }
+            }
+        };
 
         // --- Descriptor, arena, bindless, and image upload methods (command_descriptors.cpp) ---
         std::pair<uint8_t*, uint64_t> allocateSpill(uint64_t bytes);
         void bindDescriptorBuffers();
-        bool prepareBindless(const ExecState& st, bool need_res, bool need_smp, bool has_storage_writes);
+        bool prepareBindless(const ExecState& st, bool need_res, bool need_smp, bool has_storage_writes,
+                             const VkGuestImage* ds_written = nullptr);
         bool reserveDescriptors(std::span<const std::pair<VkDeviceSize, VkDeviceSize>> sets);
         uint8_t* allocateDescriptors(VkDeviceSize size, VkDeviceSize layout_size, VkDeviceSize& offset);
         uint8_t* allocateData(VkDeviceSize size, VkDeviceAddress& address);
@@ -353,7 +473,8 @@ namespace ame::xbox::d3d12
         bool isRootCbv(const RootState& roots, const shader::NativeProgram& program,
                        const shader::ResourceBinding& b) const noexcept;
         void writeRootDescriptor(uint8_t* dst, const RootState& roots, const shader::NativeProgram& program,
-                                 const shader::ResourceBinding& b, uint64_t va);
+                                 const shader::ResourceBinding& b, uint64_t va, uint32_t* typed_entry = nullptr);
+        std::optional<VkGpuRange> guestAddressTable(VkDeviceSize& bytes);
         void writeAddressTable(uint8_t* dst, const shader::ResourceBinding& b);
         void writeStorageBufferAt(uint8_t* dst, VkDeviceAddress address, VkDeviceSize range);
         bool writeSet(const ExecState& st, const RootState& roots, const shader::NativeProgram& program,
@@ -369,6 +490,8 @@ namespace ame::xbox::d3d12
         // --- Graphics rendering, dynamic state, draws, clears, and tracing (command_graphics.cpp) ---
         template <typename Shaders>
         void dumpWindowTargets(const Shaders& shaders, const Cmd& c, const char* tag);
+        void traceHeapImages(uint32_t draw, const shader::NativeProgram& ps, const std::filesystem::path& dir,
+                             bool readback);
         void traceBoundRootSignature(const PipelineStateObj& pso, const RootSignatureObj* bound);
         void traceIndirectDraw(const std::vector<const GraphicsShader*>& shaders, const Cmd& c,
                                const GraphicsState& g);
@@ -385,16 +508,22 @@ namespace ame::xbox::d3d12
         bool bindIndexBuffer(const GraphicsState& g);
         void drawIndirect(const ExecState& st, const Cmd& c);
         void executeIndirect(const ExecState& st, const Cmd& c);
+        // Generated commands (command_indirect.cpp): records the expansion of the argument records (outside a
+        // rendering scope, before the shaders of the command are bound), then executes the generated stream.
+        std::optional<GeneratedIndirect> prepareGeneratedCommands(const ExecState& st, const Cmd& c, bool compute);
+        void executeGeneratedCommands(const GeneratedIndirect& g, std::span<const VkShaderEXT> shaders,
+                                      VkShaderStageFlags stages);
         void clearRtv(const Cmd& c, const CommandListStream& list);
         void clearDsv(const Cmd& c, const CommandListStream& list);
         void clearUav(const Cmd& c, const CommandListStream& list);
         void clearRects(const Attachment& a, const VkImageAspectFlags* depth_aspects, VkClearColorValue color,
                         VkClearDepthStencilValue ds, const Cmd& c, const CommandListStream& list, size_t skip);
 
-        // --- Compute, copies, queries, waits, splitting, and command dispatch (command_execute.cpp) ---
+        // --- Compute, copies, waits, splitting, and command dispatch (command_execute.cpp) ---
         void mark(const Cmd& c);
         void profileMark(const Cmd& c, const ExecState& st);
         void maybeSplit();
+        void boundReadbacks();
         uint64_t submitPiece(VkQueueState& q);
         bool cut();
         void waitValue(const Cmd& c);
@@ -407,10 +536,11 @@ namespace ame::xbox::d3d12
         void bvhAfter(int role, const ExecState& st, const Cmd& c, const shader::NativeProgram& program,
                       const std::vector<RootRange>& ranges);
         void writeValue(const Cmd& c);
-        void query(const Cmd& c);
-        void resolveQuery(const Cmd& c);
         void copy(const Cmd& c);
         void copyTexture(const TextureCopyPayload& p);
+        // native_rt.cpp
+        void buildAccelerationStructures(const Cmd& c, const CommandListStream& list);
+        void copyAccelerationStructure(const Cmd& c);
         size_t runStream(const CommandListStream& stream, bool minimal_state, bool is_start, ExecState& st,
                          size_t start_cmd = 0);
         void runOne(const Cmd& c, const CommandListStream& list, ExecState& st);

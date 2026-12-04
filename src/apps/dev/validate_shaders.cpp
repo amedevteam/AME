@@ -1,6 +1,7 @@
 #include "apps/dev/validate_shaders.hpp"
 
 #include "apps/dev/shader_archive.hpp"
+#include "common/config.hpp"
 #include "common/hash.hpp"
 #include "shader/compiler.hpp"
 #include "shader/dxbc.hpp"
@@ -31,6 +32,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -69,6 +71,7 @@ namespace ame::dev
             unsigned jobs{0};
             std::optional<std::filesystem::path> json_out{};
             std::optional<std::filesystem::path> dump_dir{};
+            bool dump_all{false}; // --dump-all: every selected program, not only the failing ones
             // Empty: vulkan1.2 for compute, vulkan1.3 for graphics (mesh shaders need SPIR-V 1.4+ environments).
             std::string target_env{};
             std::string name_filter{};
@@ -79,6 +82,8 @@ namespace ame::dev
             bool target_radv{false};
             // Translate for a device without 64-wide subgroups (as on NVIDIA): wave64 compute / mesh dual-banked.
             bool subgroup32{false};
+            bool rt_cut{false}; // TargetFeatures::rt_cut_measure
+            bool rt_native{false}; // TargetFeatures::rt_native
             // Runtime-format typed buffers as storage buffers with in-shader conversion (as on NVIDIA).
             bool no_texel_buffers{false};
             bool strict_waves{false};
@@ -93,6 +98,8 @@ namespace ame::dev
             shader::TargetFeatures f = xbox::d3d12::shaderFeaturesFor(
                 opt.target_radv ? xbox::d3d12::ShaderTargetFacts::radv() : xbox::d3d12::ShaderTargetFacts::nvidia());
             if (opt.subgroup32) f.subgroup64 = false;
+            f.rt_cut_measure = opt.rt_cut;
+            f.rt_native = opt.rt_native;
             if (opt.no_texel_buffers) f.texel_buffers = false;
             f.per_thread_wave_ops = !opt.strict_waves;
             return f;
@@ -140,6 +147,7 @@ namespace ame::dev
             uint64_t spirv_hash{0};
             bool tir{false};          // translated through the typed per-thread IR (AME_SHADER_IR)
             std::string tir_decline{}; // why the IR path was not taken
+            shader::RtCoverage rt{};
             std::vector<uint32_t> invalid_spirv{}; // Retained only for --dump
         };
 
@@ -455,6 +463,7 @@ namespace ame::dev
                 r.thread_blockers = compiled->thread_blockers;
                 r.tir = compiled->tir;
                 r.tir_decline = compiled->tir_decline;
+                r.rt = compiled->rt;
                 words = std::move(compiled->words);
             }
             r.spirv_words = words.size();
@@ -511,7 +520,7 @@ namespace ame::dev
                 cr.shaders.push_back(processProgram(opt, prog, std::move(label), in.shader.file_offset));
 
                 auto& r = cr.shaders.back();
-                if (opt.dump_dir && r.status != Verdict::ok)
+                if (opt.dump_dir && (r.status != Verdict::ok || opt.dump_all))
                 {
                     // Archive names repeat across shader packs, so the offset keeps dump files distinct.
                     std::string stem = sanitizeFileName(r.label);
@@ -565,6 +574,18 @@ namespace ame::dev
             size_t tir_programs{0}; // ok programs translated through the IR
             size_t tir_words{0};
             std::map<std::string, size_t> tir_declines{};
+            // Ray tracing (docs/native_raytracing.md): ok programs with intersect sites, those of them in TIR, and
+            // the TIR programs' traversal loops.
+            size_t rt_programs{0};
+            size_t rt_tir_programs{0};
+            size_t rt_sites{0};
+            shader::RtCoverage rt{};
+            size_t rt_lifted_programs{0};
+            size_t rt_order_dependent{0}; // lifted programs whose results follow the query's candidate order
+            std::map<std::string, size_t> lift_declines{}; // rt_native: why programs with traversals did not lift
+            // rt_native, per program with traversals: its label, traversals lifted, the decline (or the lift's
+            // assumptions) and whether the lift is order-dependent.
+            std::vector<std::tuple<std::string, uint32_t, std::string, bool>> lift_programs{};
         };
 
         struct Census
@@ -644,6 +665,27 @@ namespace ame::dev
                         else if (!r.tir_decline.empty())
                         {
                             ++st.tir_declines[r.tir_decline];
+                        }
+                        if (r.rt.sites != 0u)
+                        {
+                            ++st.rt_programs;
+                            st.rt_sites += r.rt.sites;
+                            if (r.tir) ++st.rt_tir_programs;
+                            st.rt.traversals += r.rt.traversals;
+                            st.rt.short_stack += r.rt.short_stack;
+                            st.rt.one_exit += r.rt.one_exit;
+                            st.rt.any_hit += r.rt.any_hit;
+                            st.rt.live_outs += r.rt.live_outs;
+                            st.rt.live_outs_unknown += r.rt.live_outs_unknown;
+                            st.rt.classified += r.rt.classified;
+                            st.rt.tir_sites += r.rt.tir_sites;
+                            st.rt.sites_outside += r.rt.sites_outside;
+                            st.rt.lifted += r.rt.lifted;
+                            if (r.rt.lifted != 0u) ++st.rt_lifted_programs;
+                            if (r.rt.lifted != 0u && r.rt.order_dependent) ++st.rt_order_dependent;
+                            if (r.rt.lifted == 0u && !r.rt.lift_decline.empty()) ++st.lift_declines[r.rt.lift_decline];
+                            if (r.rt.lifted != 0u || !r.rt.lift_decline.empty())
+                                st.lift_programs.emplace_back(r.label, r.rt.lifted, r.rt.lift_decline, r.rt.order_dependent);
                         }
                         continue;
                     }
@@ -795,6 +837,39 @@ namespace ame::dev
                 for (size_t i = 0; i < ranked.size() && i < opt.top; ++i)
                 {
                     std::printf("  %6zu  %s\n", ranked[i].first, ranked[i].second.c_str());
+                }
+            }
+
+            // Ray tracing: the XboxRayQuery traversal loops a native ray query lift would replace.
+            for (const auto& [stage, st] : c.stages)
+            {
+                if (st.rt_programs == 0u) continue;
+                std::printf("\nRay tracing %s: %zu ok programs with %zu intersect sites, %zu of them in TIR\n",
+                            shader::hwStageName(stage), st.rt_programs, st.rt_sites, st.rt_tir_programs);
+                std::printf("  intersect sites in TIR %u, %u of them outside any traversal loop\n", st.rt.tir_sites,
+                            st.rt.sites_outside);
+                std::printf("  traversals %u (ShortStack %u, HT %u), one exit %u, any-hit reads %u\n", st.rt.traversals,
+                            st.rt.short_stack, st.rt.traversals - st.rt.short_stack, st.rt.one_exit, st.rt.any_hit);
+                std::printf("  exported values %u, %u of no known kind; traversals with every export known %u\n",
+                            st.rt.live_outs, st.rt.live_outs_unknown, st.rt.classified);
+                if (st.rt_lifted_programs == 0u && st.lift_declines.empty()) continue;
+                std::printf("  lifted to native ray queries: %u traversals in %zu programs, %zu of them order-dependent\n",
+                            st.rt.lifted, st.rt_lifted_programs, st.rt_order_dependent);
+                std::vector<std::pair<size_t, std::string>> ranked;
+                for (const auto& [why, n] : st.lift_declines) ranked.emplace_back(n, why);
+                std::sort(ranked.begin(), ranked.end(), std::greater<>());
+                for (size_t i = 0; i < ranked.size() && i < opt.top; ++i)
+                {
+                    std::printf("  %6zu  %s\n", ranked[i].first, ranked[i].second.c_str());
+                }
+                std::vector<std::tuple<std::string, uint32_t, std::string, bool>> progs = st.lift_programs;
+                std::sort(progs.begin(), progs.end());
+                for (const auto& [label, lifted, why, order] : progs)
+                {
+                    const char* tag = order ? " [order-dependent]" : "";
+                    if (lifted != 0u && !why.empty()) std::printf("    lifted %3u  %s%s (%s)\n", lifted, label.c_str(), tag, why.c_str());
+                    else if (lifted != 0u) std::printf("    lifted %3u  %s%s\n", lifted, label.c_str(), tag);
+                    else std::printf("    declined    %s: %s\n", label.c_str(), why.c_str());
                 }
             }
 
@@ -961,7 +1036,8 @@ namespace ame::dev
                       : r.wave_layout == 3u ? "per_thread"
                       : r.wave_layout == 4u ? "simt"
                                             : "native")
-                  << "\", \"thread_blockers\": " << r.thread_blockers << ", \"tir\": " << (r.tir ? "true" : "false")
+                  << "\", \"thread_blockers\": " << r.thread_blockers << ", \"rt_sites\": " << r.rt.sites
+                  << ", \"tir\": " << (r.tir ? "true" : "false")
                   << (r.tir_decline.empty() ? "" : ", \"tir_decline\": \"" + jsonEscape(r.tir_decline) + "\"")
                   << ", \"spirv_hash\": \"" << spirv_hash << "\"}"
                   << (i + 1 < c.all.size() ? "," : "") << "\n";
@@ -1064,10 +1140,22 @@ namespace ame::dev
                 {
                     opt.skip_if_missing = true;
                 }
+                else if (arg == "--dump-all")
+                {
+                    opt.dump_all = true;
+                }
                 else if (arg == "--target" && a + 1 < argc && (std::string_view(argv[a + 1]) == "nvidia" ||
                                                                std::string_view(argv[a + 1]) == "radv"))
                 {
                     opt.target_radv = std::string_view(argv[++a]) == "radv";
+                }
+                else if (arg == "--rt-cut")
+                {
+                    opt.rt_cut = true;
+                }
+                else if (arg == "--rt-native")
+                {
+                    opt.rt_native = true;
                 }
                 else if (arg == "--subgroup32")
                 {
@@ -1099,9 +1187,9 @@ namespace ame::dev
             if (!stage_given) opt.stages.insert(shader::HwStage::cs);
             if (opt.inputs.empty())
             {
-                if (const char* env = std::getenv("AME_SHADERS_RPF"); env && env[0] != '\0')
+                if (const std::string& rpf = ame::config().debug.shaders_rpf; !rpf.empty())
                 {
-                    opt.inputs.emplace_back(env);
+                    opt.inputs.emplace_back(rpf);
                 }
             }
             const bool missing = opt.inputs.empty() || std::any_of(opt.inputs.begin(), opt.inputs.end(), [](const auto& p) {
@@ -1139,6 +1227,7 @@ namespace ame::dev
                      "  --jobs N, -j N        worker threads (default: hardware concurrency)\n"
                      "  --out FILE            write the full JSON report (per-shader results included)\n"
                      "  --dump DIR            write failing shaders into DIR (.dxbc container, plus .spv if spirv-val rejected it)\n"
+                     "  --dump-all            with --dump, write every selected shader, not only the failing ones\n"
                      "  --target-env ENV      SPIRV-Tools (in-process spirv-val) target environment (default vulkan1.2 for cs, vulkan1.3 otherwise)\n"
                      "  --name SUBSTR         only programs whose name (or <file>@<offset>) contains SUBSTR\n"
                      "  --top N               rows per table in the text summary (default 25)\n"
@@ -1146,6 +1235,10 @@ namespace ame::dev
                      "  --target nvidia|radv  translate with the features the runtime uses on that GPU (default nvidia:\n"
                      "                        32-wide subgroups, typed buffers as storage buffers)\n"
                      "  --subgroup32          translate for 32-wide subgroups only (NVIDIA): wave64 compute/mesh dual-banked\n"
+                     "  --rt-cut              TIR programs: ray tracing traversal loops become native ray queries with\n"
+                     "                        placeholder results (validates the ray query code; wrong output)\n"
+                     "  --rt-native           TIR programs: lift ray tracing traversals to native ray queries\n"
+                     "                        (TargetFeatures::rt_native; programs that do not lift keep the walk)\n"
                      "  --no-texel-buffers    runtime-format typed buffers as storage buffers, converted in the shader (NVIDIA)\n"
                      "  --strict-waves        run compute per thread only where lanes provably cannot observe the wave\n"
                      "  --no-dispatch-limits  compute without the runtime's DispatchX thread-limit EXEC mask\n"

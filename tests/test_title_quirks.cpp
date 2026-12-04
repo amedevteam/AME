@@ -1,6 +1,7 @@
 // Title quirks: quirk lookup by PE identity, watchdog hold policy over fake PSO counters, the watchdog thread
 // match, and NtDelayExecution held and plain waits.
 
+#include "check.hpp"
 #include "common/pe_image.hpp"
 #include "nt/runtime.hpp"
 #include "nt/title_quirks.hpp"
@@ -11,18 +12,6 @@
 
 namespace
 {
-    int g_failures = 0;
-
-#define CHECK(expr)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(expr))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, __LINE__, #expr);                       \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
-
     namespace wd = ame::nt::watchdog_hold;
     using wd::Clock;
     using std::chrono::milliseconds;

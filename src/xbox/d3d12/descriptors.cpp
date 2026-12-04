@@ -1,11 +1,15 @@
 // RDNA2 image and sampler descriptors (T#, S#) and the DXGI format tables.
 
+#include "common/log.hpp"
 #include "xbox/d3d12/d3d12x_internal.hpp"
 #include "xbox/d3d12/texture_layout.hpp"
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <string>
 
 namespace ame::xbox::d3d12
 {
@@ -314,6 +318,99 @@ namespace ame::xbox::d3d12
         return f;
     }
 
+    FormatClass narrowIntegerClass(VkFormat f) noexcept
+    {
+        switch (f)
+        {
+        case VK_FORMAT_R8_UINT:
+        case VK_FORMAT_R8G8_UINT:
+        case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_R16_UINT:
+        case VK_FORMAT_R16G16_UINT:
+        case VK_FORMAT_R16G16B16A16_UINT:
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32: return FormatClass::uint;
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16B16A16_SINT: return FormatClass::sint;
+        default: return FormatClass::fp;
+        }
+    }
+
+    std::optional<FormatClass> requiredViewClass(VkFormat f) noexcept
+    {
+        switch (f)
+        {
+        case VK_FORMAT_R32_SFLOAT:
+        case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32G32_SFLOAT:
+        case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+        case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_R32G32B32A32_SINT: return std::nullopt;
+        default: return narrowIntegerClass(f);
+        }
+    }
+
+    VkClearColorValue floatClearColorValue(VkFormat f, const float* color) noexcept
+    {
+        VkClearColorValue value{};
+        std::copy(color, color + 4, value.float32);
+        bool is_signed = false;
+        std::array<uint32_t, 4> bits{};
+        switch (f)
+        {
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8B8A8_SINT: is_signed = true; [[fallthrough]];
+        case VK_FORMAT_R8_UINT:
+        case VK_FORMAT_R8G8_UINT:
+        case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_B8G8R8A8_UINT: bits = {8, 8, 8, 8}; break;
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16B16A16_SINT: is_signed = true; [[fallthrough]];
+        case VK_FORMAT_R16_UINT:
+        case VK_FORMAT_R16G16_UINT:
+        case VK_FORMAT_R16G16B16A16_UINT: bits = {16, 16, 16, 16}; break;
+        case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32_SINT:
+        case VK_FORMAT_R32G32B32A32_SINT: is_signed = true; [[fallthrough]];
+        case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32B32_UINT:
+        case VK_FORMAT_R32G32B32A32_UINT: bits = {32, 32, 32, 32}; break;
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32: bits = {10, 10, 10, 2}; break;
+        default: return value;
+        }
+        // TinyD3DX::FloatToUFixed / FloatToSFixed with no fraction bits and no rounding.
+        for (int i = 0; i < 4; ++i)
+        {
+            const double x = color[i];
+            if (std::isnan(x))
+            {
+                value.uint32[i] = 0;
+            }
+            else if (is_signed)
+            {
+                const double hi = std::ldexp(1.0, static_cast<int>(bits[i]) - 1) - 1.0;
+                const double lo = -hi - 1.0;
+                value.int32[i] = static_cast<int32_t>(std::clamp(x, lo, hi));
+            }
+            else
+            {
+                const double hi = std::ldexp(1.0, static_cast<int>(bits[i])) - 1.0;
+                value.uint32[i] = static_cast<uint32_t>(std::clamp(x, 0.0, hi));
+            }
+        }
+        return value;
+    }
+
     void encodeTextureDescriptor(uint32_t* d, const TextureDescriptor& t) noexcept
     {
         std::fill(d, d + 8, 0u);
@@ -397,25 +494,93 @@ namespace ame::xbox::d3d12
         return 32u - static_cast<uint32_t>(std::countl_zero(m));
     }
 
-    bool isPlausibleBufferDescriptor(const uint32_t* d, BufferDescriptor& out) noexcept
+    std::optional<BufferDrop> checkBufferDescriptor(const uint32_t* d, BufferDescriptor& out) noexcept
     {
         if (!d)
         {
-            return false;
-        }
-        // RDNA2 SQ_BUF_RSRC_WORD3: TYPE [31:30] must be 0, non-zero DST_SEL/FORMAT, valid DST_SEL values, and
-        // FORMAT [18:12] <= 0x4D (0 is allowed for raw/structured buffers; matches DescriptorValidator).
-        if ((d[3] >> 30) != 0u || (d[3] & 0x7FFFFu) == 0u || !validDstSel(d[3]) || ((d[3] >> 12) & 0x7Fu) > 0x4Du)
-        {
-            return false;
+            return BufferDrop::not_buffer;
         }
         out = decodeBufferDescriptor(d);
-        constexpr uint64_t kMaxBufferBytes = 16ull << 30;
-        if (out.va < 0x10000u || out.bytes == 0u || out.bytes > kMaxBufferBytes || out.va > UINT64_MAX - out.bytes)
+        if ((d[3] >> 30) != 0u)
         {
-            return false;
+            return BufferDrop::not_buffer;
         }
-        return true;
+        // An all-zero DST_SEL and FORMAT is the INVALID format, which the hardware keeps for untyped accesses too
+        // (an unbound resource). d3d12_xs's own raw and structured V#s carry FORMAT 0 with an XYZW DST_SEL. DST_SEL
+        // values 2 and 3, which DescriptorValidator refuses, are ignored by untyped accesses (identity DST_SEL).
+        if ((d[3] & 0x7FFFFu) == 0u || ((d[3] >> 12) & 0x7Fu) > 0x4Du)
+        {
+            return BufferDrop::invalid_format;
+        }
+        if (out.bytes == 0u)
+        {
+            return BufferDrop::no_records;
+        }
+        if (out.va < 0x10000u)
+        {
+            return BufferDrop::bad_va;
+        }
+        // NUM_RECORDS only bounds the accesses (an unbounded view is 0xFFFFFFFF records of its stride).
+        constexpr uint64_t kMaxBufferBytes = 16ull << 30;
+        out.bytes = std::min({out.bytes, kMaxBufferBytes, UINT64_MAX - out.va});
+        return std::nullopt;
+    }
+
+    bool isPlausibleBufferDescriptor(const uint32_t* d, BufferDescriptor& out) noexcept
+    {
+        return !checkBufferDescriptor(d, out).has_value();
+    }
+
+    void noteBufferDrop(BufferDrop why, uint64_t va) noexcept
+    {
+        constexpr size_t kReasons = static_cast<size_t>(BufferDrop::count);
+        constexpr size_t kSamples = 4;
+        static constexpr const char* kNames[kReasons] = {"not a buffer", "invalid format", "no records",
+                                                         "bad base",     "unmapped",       "unresolved",
+                                                         "misaligned",   "no texel buffer", "clamped to mapped memory",
+                                                         "bound below the base with its offset"};
+        struct Counts
+        {
+            std::mutex mutex;
+            std::array<uint64_t, kReasons> n{};
+            std::array<std::array<uint64_t, kSamples>, kReasons> samples{};
+            std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+        };
+        static Counts c;
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard lock(c.mutex);
+        const size_t r = static_cast<size_t>(why);
+        if (c.n[r] < kSamples)
+        {
+            c.samples[r][c.n[r]] = va;
+        }
+        ++c.n[r];
+        if (now - c.since < std::chrono::seconds(10))
+        {
+            return;
+        }
+        std::string line;
+        for (size_t i = 0; i < kReasons; ++i)
+        {
+            if (c.n[i] == 0u)
+            {
+                continue;
+            }
+            char buf[192];
+            int len = std::snprintf(buf, sizeof(buf), "%s%s %llu (", line.empty() ? "" : ", ", kNames[i],
+                                    static_cast<unsigned long long>(c.n[i]));
+            for (size_t k = 0; k < std::min<uint64_t>(c.n[i], kSamples) && len > 0 && size_t(len) < sizeof(buf); ++k)
+            {
+                len += std::snprintf(buf + len, sizeof(buf) - size_t(len), "%s0x%llX", k ? " " : "",
+                                     static_cast<unsigned long long>(c.samples[i][k]));
+            }
+            line += buf;
+            line += ")";
+        }
+        AME_LOG_INFO("d3d12_xs", "buffer descriptors binding less than declared (%.0f s): %s",
+                     std::chrono::duration<double>(now - c.since).count(), line.c_str());
+        c.n.fill(0u);
+        c.since = now;
     }
 
     bool isPlausibleTextureDescriptor(const uint32_t* d, TextureDescriptor& out) noexcept
@@ -530,6 +695,20 @@ namespace ame::xbox::d3d12
     {
         return VkComponentMapping{swizzleFromSel(t.dst_sel[0]), swizzleFromSel(t.dst_sel[1]),
                                   swizzleFromSel(t.dst_sel[2]), swizzleFromSel(t.dst_sel[3])};
+    }
+
+    bool isStencilTextureView(const TextureDescriptor& t) noexcept
+    {
+        // The formats the stencil SRV entries of the DXGI table encode: 8_UINT, and X24_8 for D24S8.
+        return t.format == 5u || t.format == 142u;
+    }
+
+    VkComponentMapping stencilViewComponents(const TextureDescriptor& t) noexcept
+    {
+        auto sel = [](uint8_t s) {
+            return s == kSelX || s == kSelY ? VK_COMPONENT_SWIZZLE_R : swizzleFromSel(s);
+        };
+        return VkComponentMapping{sel(t.dst_sel[0]), sel(t.dst_sel[1]), sel(t.dst_sel[2]), sel(t.dst_sel[3])};
     }
 
     void encodeSamplerDescriptor(uint32_t* d, const SamplerDesc& s) noexcept

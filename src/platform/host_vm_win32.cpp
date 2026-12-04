@@ -276,6 +276,31 @@ namespace ame::platform
                got == size;
     }
 
+    bool vmRangeWritable(uint64_t addr, uint64_t size, bool /*anonymous_only*/) noexcept
+    {
+        if (size == 0 || addr > UINT64_MAX - size)
+        {
+            return false;
+        }
+        const uint64_t end = addr + size;
+        for (uint64_t at = addr; at < end;)
+        {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<const void*>(at), &mbi, sizeof(mbi)) != sizeof(mbi) ||
+                mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) != 0)
+            {
+                return false;
+            }
+            const DWORD p = mbi.Protect & 0xFF;
+            if (p != PAGE_READWRITE && p != PAGE_EXECUTE_READWRITE)
+            {
+                return false;
+            }
+            at = reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
+        }
+        return true;
+    }
+
     void closeDmabuf(int /*fd*/) noexcept
     {
     }
@@ -413,6 +438,13 @@ namespace ame::platform
         MEMORYSTATUSEX status{};
         status.dwLength = sizeof(status);
         return GlobalMemoryStatusEx(&status) ? status.ullTotalPhys : 0;
+    }
+
+    uint64_t vmMemoryHeadroom() noexcept
+    {
+        MEMORYSTATUSEX status{};
+        status.dwLength = sizeof(status);
+        return GlobalMemoryStatusEx(&status) ? status.ullAvailPhys : UINT64_MAX;
     }
 
     void vmTrimHeap() noexcept

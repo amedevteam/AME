@@ -1,7 +1,9 @@
 #include "apps/dev/diff_graphics.hpp"
 
+#include "common/config.hpp"
 #include "apps/dev/diff_runner.hpp"
 #include "apps/dev/shader_archive.hpp"
+#include "common/log.hpp"
 #include "shader/graphics.hpp"
 #include "shader/spirv_optimize.hpp"
 #include "shader/spirv_validate.hpp"
@@ -37,7 +39,7 @@ namespace ame::dev
         constexpr uint64_t kDrawTimeoutNs = 5'000'000'000ull;
         // As diff-shaders: random inputs can keep a search loop from finding its exit.
         constexpr const char* kLoopBudgetEnv = "AME_SHADER_LOOP_BUDGET";
-        constexpr const char* kDefaultLoopBudget = "65536";
+        constexpr uint32_t kDefaultLoopBudget = 65536;
         // The draw covers the target with a grid of quads, two triangles each, every other quad wound the other
         // way: flat inputs change per triangle and FrontFacing per quad.
         constexpr uint32_t kGridCells = 4;
@@ -527,8 +529,11 @@ namespace ame::dev
         std::string planMismatch(const shader::ResourcePlan& a, const shader::ResourcePlan& b)
         {
             const auto key = [](const shader::ResourcePlan& p) {
-                std::vector<std::tuple<uint32_t, shader::ResourceKind, bool, shader::ImageDim, shader::SampledType, bool>> v;
-                for (const auto& r : p.bindings) v.emplace_back(r.binding, r.kind, r.is_array, r.dim, r.stype, r.atomic_image);
+                std::vector<std::tuple<uint32_t, shader::ResourceKind, bool, shader::ImageDim, shader::SampledType, bool, bool>> v;
+                for (const auto& r : p.bindings)
+                {
+                    v.emplace_back(r.binding, r.kind, r.is_array, r.dim, r.stype, r.atomic_image, r.atomic64);
+                }
                 return v;
             };
             if (key(a) != key(b))
@@ -790,7 +795,8 @@ namespace ame::dev
             const auto locate = [&](const DiffOutput& o, size_t offset) {
                 if (o.texel_bytes == 0u) return o.label + "+" + hexOffset(offset);
                 const size_t texel = offset / o.texel_bytes;
-                std::string s = o.label + " (" + std::to_string(texel % opt.size) + "," + std::to_string(texel / opt.size) + ")";
+                const size_t width = o.width != 0u ? o.width : opt.size;
+                std::string s = o.label + " (" + std::to_string(texel % width) + "," + std::to_string(texel / width) + ")";
                 if (o.texel_bytes > 4u) s += std::string(".") + "xyzw"[(offset % o.texel_bytes) / 4u];
                 return s;
             };
@@ -921,10 +927,7 @@ namespace ame::dev
 
         std::optional<int> parseOptions(int argc, char** argv, Options& opt)
         {
-            if (const char* env = std::getenv("AME_VK_DEVICE"); env != nullptr && env[0] != '\0')
-            {
-                opt.device = env;
-            }
+            opt.device = ame::config().vk.device;
             for (int a = 2; a < argc; ++a)
             {
                 const std::string_view arg = argv[a];
@@ -1048,7 +1051,7 @@ namespace ame::dev
               << (opt.candidate == Candidate::ir ? "ir" : opt.candidate == Candidate::emitter ? "emitter" : "emitter-opt")
               << "\", \"no_contraction\": " << (opt.no_contraction ? "true" : "false")
               << ", \"flat_floats\": " << (opt.flat_floats ? "true" : "false") << ", \"loop_budget\": \""
-              << jsonEscape(std::getenv(kLoopBudgetEnv)) << "\",\n  \"programs\": " << programs
+              << ame::config().shader.loop_budget << "\",\n  \"programs\": " << programs
               << ", \"unique_programs\": " << jobs.size() << ",\n  \"counts\": {";
             for (size_t i = 0; i < kResultCount; ++i)
             {
@@ -1124,7 +1127,7 @@ namespace ame::dev
                      "                        each differing program to DIR/<code hash>/\n"
                      "\n"
                      "A draw gets %u s; a timeout or a lost device ends the run, and the remaining programs are\n"
-                     "reported as not_run. %s is set to %s unless the environment sets it.\n",
+                     "reported as not_run. %s is set to %u unless the environment sets it.\n",
                      argv0, unsigned(kDrawTimeoutNs / 1'000'000'000ull), kLoopBudgetEnv, kDefaultLoopBudget);
     }
 
@@ -1135,7 +1138,11 @@ namespace ame::dev
         {
             return *rc;
         }
-        setenv(kLoopBudgetEnv, kDefaultLoopBudget, 0);
+        ConfigOverride settings;
+        if (!settings->isSet(kLoopBudgetEnv))
+        {
+            settings->shader.loop_budget = kDefaultLoopBudget;
+        }
 
         size_t programs = 0;
         auto jobs = loadDiffJobs(opt.input, opt.name_filter, opt.names_file, opt.stage, programs);
@@ -1161,13 +1168,13 @@ namespace ame::dev
                     features.subgroup64 ? "yes" : "no", features.texel_buffers ? "yes" : "no");
         if (opt.stage == shader::HwStage::ps)
         {
-            std::printf("Pixel shaders: %zu, %zu distinct by code; seed %" PRIu64 ", %ux%u targets, loop budget %s\n",
-                        programs, jobs->size(), opt.seed, opt.size, opt.size, std::getenv(kLoopBudgetEnv));
+            std::printf("Pixel shaders: %zu, %zu distinct by code; seed %" PRIu64 ", %ux%u targets, loop budget %u\n",
+                        programs, jobs->size(), opt.seed, opt.size, opt.size, ame::config().shader.loop_budget);
         }
         else
         {
-            std::printf("Vertex shaders: %zu, %zu distinct by code; seed %" PRIu64 ", loop budget %s\n", programs,
-                        jobs->size(), opt.seed, std::getenv(kLoopBudgetEnv));
+            std::printf("Vertex shaders: %zu, %zu distinct by code; seed %" PRIu64 ", loop budget %u\n", programs,
+                        jobs->size(), opt.seed, ame::config().shader.loop_budget);
         }
         std::fflush(stdout);
 
@@ -1278,6 +1285,7 @@ namespace ame::dev
         if (!runner->usable())
         {
             // The device may still be busy with the draw that hung; tearing it down could wait on that forever.
+            log::flush();
             std::fflush(stdout);
             std::fflush(stderr);
             std::_Exit(2);

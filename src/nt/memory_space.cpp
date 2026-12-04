@@ -459,6 +459,25 @@ namespace ame::nt
         return kStatusSuccess;
     }
 
+    bool MemorySpace::allocationRange(uint64_t address, uint64_t& base, uint64_t& size) const noexcept
+    {
+        std::shared_lock lock(mutex_);
+        auto it = vads_.upper_bound(alignDown(address, kPageSize));
+        if (it == vads_.begin())
+        {
+            return false;
+        }
+        --it;
+        const Vad& vad = it->second;
+        if (vad.type == kMemImage || address < vad.base || address >= vad.base + vad.size)
+        {
+            return false;
+        }
+        base = vad.base;
+        size = vad.size;
+        return true;
+    }
+
     uint64_t MemorySpace::queryCommittedDataSpan(uint64_t address, uint64_t max_bytes) const noexcept
     {
         if (max_bytes == 0)

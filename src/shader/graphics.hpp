@@ -129,9 +129,11 @@ namespace ame::shader
 
     // Lowers a hardware VS, PS, NGG mesh, legacy ES or legacy GS program to a SPIR-V 1.5 module for
     // VK_EXT_shader_object: Vertex, Fragment, MeshEXT or Geometry. Descriptors use the compute ResourcePlan.
+    // `image_classes`: bindings declared with another sampled type than inferImageClasses gives them.
     std::optional<CompiledGraphicsStage> compileGraphicsStage(const NativeProgram& program,
                                                                   const GraphicsCompileOptions& options = {},
-                                                                  std::string* error = nullptr);
+                                                                  std::string* error = nullptr,
+                                                                  const ImageClasses& image_classes = {});
 
     // Geometry shader (SPIR-V 1.5) that turns each triangle of a vertex shader's output into the screen-aligned
     // rectangle the console's RECTLIST topology draws from it: the fourth corner mirrors the vertex opposite the

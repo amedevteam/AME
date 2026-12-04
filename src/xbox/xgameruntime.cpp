@@ -462,6 +462,7 @@ namespace ame::xbox
         {
             AME_LOG_ERROR("xgameruntime", "XLaunchNewGame(%s, %s): relaunching is not supported, terminating",
                           exe_path ? exe_path : "(null)", args ? args : "");
+            log::flush();
             std::fflush(nullptr);
             std::_Exit(0);
         }
@@ -796,6 +797,8 @@ namespace ame::xbox
                 {kGameSaveProvider, kGameSaveProvider, &xgamesaveRuntimeObject},
                 {kGameSaveProvider, kGameSaveIid2026, &xgamesaveRuntimeObject},
                 {kPlsProvider, kPlsIid, &xplsRuntimeObject},
+                {kStoreProvider, kStoreIid2026, &xstoreRuntimeObject},
+                {kStoreProvider, kStoreDurablesIid, &xstoreRuntimeObject},
                 {kDisplayHdrProvider, kDisplayHdrIid, &xdisplayHdrRuntimeObject},
                 {kDisplayTimeoutProvider, kDisplayTimeoutProvider, &xdisplayTimeoutRuntimeObject},
             };
@@ -875,6 +878,11 @@ namespace ame::xbox
     bool xuserIsValidHandle(const void* user) noexcept
     {
         return user && user == localUser();
+    }
+
+    std::string xpackageCurrentIdentifier()
+    {
+        return packageIdentifier();
     }
 
     void registerXgameruntimeExports(HleRegistry& reg)

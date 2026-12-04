@@ -34,6 +34,125 @@ namespace ame::shader
         }
     }
 
+    ScalarEffects scalarEffects(const ir::Instruction& ins, bool wave32)
+    {
+        using K = ir::ValueRef::Kind;
+        using Op = ir::OpKind;
+        ScalarEffects e{};
+        auto regs = [](ScalarRegs& set, uint32_t first, uint32_t count) {
+            for (uint32_t i = 0; i < count && first + i < kScalarM0; ++i) set.set(first + i);
+        };
+        // A mask is two registers in wave64 (VCC and the SGPR pair of a 64-bit operand).
+        const uint32_t mask_regs = wave32 ? 1u : 2u;
+        auto ref = [&](ScalarRegs& set, const ir::ValueRef& r, uint32_t min_regs) {
+            switch (r.type)
+            {
+            case K::sgpr: regs(set, r.reg, std::max<uint32_t>({1u, r.dwords, min_regs})); break;
+            case K::vcc_lo: regs(set, kScalarVcc, std::max<uint32_t>({1u, r.dwords, min_regs})); break;
+            case K::vcc_hi: set.set(kScalarVcc + 1u); break;
+            case K::vccz: regs(set, kScalarVcc, mask_regs); break;
+            case K::m0: set.set(kScalarM0); break;
+            case K::scc: set.set(kScalarScc); break;
+            default: break;
+            }
+        };
+        if (ins.op == Op::s_swappc_b64 || ins.op == Op::s_setpc_b64 || ins.op == Op::s_sendmsg)
+        {
+            e.use.set();
+            return e;
+        }
+
+        const bool saveexec = (ins.op >= Op::s_and_saveexec && ins.op <= Op::s_orn1_saveexec) ||
+                              ins.op == Op::s_andn2_wrexec || ins.op == Op::s_andn1_wrexec;
+        bool copies = false; // the result is its sources combined bit by bit, or one of them
+        switch (ins.op)
+        {
+        case Op::s_mov: case Op::s_mov_b64: case Op::s_cmov: case Op::s_cselect: case Op::s_not: case Op::s_and:
+        case Op::s_or: case Op::s_xor: case Op::s_andn2: case Op::s_orn2: case Op::s_nand: case Op::s_nor:
+        case Op::s_xnor:
+            copies = true;
+            break;
+        default:
+            break;
+        }
+        // 64-bit scalar operands the decoder gives one dword.
+        const bool wide = ins.op == Op::s_mov_b64 || ins.op == Op::s_bcnt1_i32_b64 || ins.op == Op::s_ff1_i32_b64 ||
+                          ins.op == Op::s_lshl_b64 || ins.op == Op::s_lshr_b64;
+        const bool mask_ops = copies || saveexec || ins.op == Op::s_wqm;
+        const bool cmp = ins.op == Op::v_cmp || ins.op == Op::v_cmp_class;
+
+        // Writes.
+        if (ins.dst.type != K::exec_lo && ins.dst.type != K::exec_hi)
+        {
+            const uint32_t n = (ins.op == Op::s_mov_b64 || ins.op == Op::s_getpc_b64 || ins.op == Op::s_bfm_b64)
+                                   ? 2u
+                                   : ((mask_ops || cmp) ? mask_regs : 1u);
+            ref(e.def, ins.dst, n);
+        }
+        if (ins.sdst.type != K::exec_lo && ins.sdst.type != K::exec_hi) ref(e.def, ins.sdst, mask_regs);
+        if (ins.op == Op::s_load || ins.op == Op::s_buffer_load)
+        {
+            regs(e.def, ins.sdata, std::max<uint32_t>(1u, ins.data_dwords));
+        }
+        if (isScalarOp(ins.op) && !keepsScc(ins.op)) e.def.set(kScalarScc);
+
+        // Reads.
+        const bool select = ins.op == Op::v_cndmask || ins.op == Op::v_add_co_ci_u32 ||
+                            ins.op == Op::v_sub_co_ci_u32 || ins.op == Op::v_subrev_co_ci_u32;
+        for (uint8_t k = 0; k < ins.src_count; ++k)
+        {
+            const ir::ValueRef& s = ins.src[k];
+            if (select && k == 2u) continue; // each lane's own bit
+            // Lane mask logic: SCC is "any lane" of the result, each lane's bit of which is its own.
+            if (saveexec || ins.op == Op::s_wqm) continue;
+            ref(copies ? e.pass : e.use, s, (wide || copies) ? mask_regs : 1u);
+        }
+        switch (ins.op)
+        {
+        case Op::s_cmov:
+            ref(e.use, ins.dst, 1u);
+            e.use.set(kScalarScc);
+            break;
+        case Op::s_cselect: case Op::s_addc_u32: case Op::s_subb_u32: case Op::cbranch_scc0: case Op::cbranch_scc1:
+            e.use.set(kScalarScc);
+            break;
+        case Op::cbranch_vccz: case Op::cbranch_vccnz:
+            regs(e.use, kScalarVcc, mask_regs);
+            break;
+        case Op::s_bitset0_b32: case Op::s_bitset1_b32:
+            ref(e.use, ins.dst, 1u);
+            break;
+        case Op::s_load:
+            regs(e.use, ins.sbase, 2u);
+            if (ins.saddr < kScalarVcc) regs(e.use, ins.saddr, 1u);
+            break;
+        case Op::s_buffer_load:
+            regs(e.use, ins.sbase, 4u);
+            if (ins.saddr < kScalarVcc) regs(e.use, ins.saddr, 1u);
+            break;
+        default:
+            if (ins.op >= Op::global_load && ins.op <= Op::global_atomic)
+            {
+                if (ins.saddr < kScalarVcc) regs(e.use, ins.saddr, 2u);
+            }
+            else if (ins.op >= Op::buffer_load && ins.op <= Op::buffer_store_format)
+            {
+                regs(e.use, ins.srsrc, 4u);
+                if (ins.saddr < kScalarVcc) regs(e.use, ins.saddr, 1u);
+            }
+            else if (ins.op >= Op::image_load && ins.op <= Op::image_bvh_intersect_ray)
+            {
+                regs(e.use, ins.srsrc, 8u);
+                if (ins.op == Op::image_sample || ins.op == Op::image_gather4 || ins.op == Op::image_get_lod)
+                {
+                    regs(e.use, ins.mimg_ssamp, 4u);
+                }
+            }
+            break;
+        }
+        return e;
+    }
+
     bool writesExec(const ir::Instruction& ins) noexcept
     {
         using Op = ir::OpKind;
@@ -184,9 +303,10 @@ namespace ame::shader
 
     namespace
     {
-        // Whether some LDS read can run after a plain LDS write with no s_barrier on the way (a forward
-        // may-analysis over the blocks). Lanes of one wave see each other's LDS writes in program order;
-        // separate invocations do not. Atomics are coherent between invocations and do not count as writes.
+        // Whether some LDS read can run after an LDS write with no s_barrier on the way (a forward may-analysis
+        // over the blocks). Lanes of one wave see each other's LDS writes in program order; separate invocations
+        // do not, and that holds for atomics too: a lane's atomic is coherent, but another invocation may read
+        // before it runs.
         bool readsUnsyncedLds(const ir::Program& prog)
         {
             using Op = ir::OpKind;
@@ -206,7 +326,8 @@ namespace ame::shader
                 {
                 case Op::ds_write_b32: case Op::ds_write2_b32: case Op::ds_write2st64_b32: case Op::ds_write_b64:
                 case Op::ds_write_b128: case Op::ds_write_b16: case Op::ds_write_b8: case Op::ds_write2_b64:
-                case Op::ds_write2st64_b64:
+                case Op::ds_write2st64_b64: case Op::ds_add_u32: case Op::ds_add_rtn_u32: case Op::ds_atomic:
+                case Op::ds_atomic_rtn: case Op::ds_cmpst_rtn_b32:
                     return true;
                 default:
                     return false;
@@ -1022,7 +1143,7 @@ namespace ame::shader
                 }
                 if (isGlobalMemOp(ins.op))
                 {
-                    const uint32_t dw = std::max<uint32_t>(4u, static_cast<uint32_t>(ins.data_dwords));
+                    const uint32_t dw = std::max<uint32_t>(1u, ins.data_dwords);
                     mark_non_pure(ins.vaddr, ins.saddr >= 106u ? 2u : 1u);
                     mark_non_pure(ins.vdata, dw);
                     if (ins.op == Op::global_atomic)
@@ -1032,7 +1153,7 @@ namespace ame::shader
                 }
                 if (isBufferMemOp(ins.op))
                 {
-                    const uint32_t dw = std::max<uint32_t>({4u, static_cast<uint32_t>(ins.data_dwords),
+                    const uint32_t dw = std::max<uint32_t>({1u, static_cast<uint32_t>(ins.data_dwords),
                                                             static_cast<uint32_t>(ins.fmt_channels)});
                     if (ins.mubuf_offen || ins.mubuf_idxen)
                     {
@@ -1042,7 +1163,7 @@ namespace ame::shader
                 }
                 if (isImageMemOp(ins.op))
                 {
-                    const uint32_t dw = std::max<uint32_t>(5u, static_cast<uint32_t>(ins.data_dwords));
+                    const uint32_t dw = std::max<uint32_t>(1u, ins.data_dwords);
                     mark_non_pure(ins.vdata, dw);
                     for (uint32_t c = 0; c < ins.mimg_addr_count && c < ins.mimg_addr_regs.size(); ++c)
                     {

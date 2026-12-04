@@ -150,6 +150,16 @@ namespace ame::xbox::d3d12
             uint64_t used_by{0}; // direct: universal-queue progress; relay: display timeline value
         };
 
+        // Waiting for the GPU to release present objects: false when it did not within the timeout or a device
+        // was lost. Nothing those objects back is reused or destroyed until a wait for it succeeds.
+        bool waitSlot(const FrameSlot& slot);
+        bool waitDisplayValue(uint64_t value);
+        bool waitDisplayIdle();
+        // vkAcquireNextImageKHR into `slot.acquired`, recreating an out-of-date swapchain (direct mode only).
+        bool acquireImage(FrameSlot& slot, uint32_t& index);
+        // Destroys a render-device image (and view) once the GPU work recorded so far has completed.
+        void retireImage(Image& img, VkImageView view = VK_NULL_HANDLE);
+
         bool openDisplayDevice(VkPhysicalDevice physical);
         bool createSwapchain();
         void destroySwapchain(VkSwapchainKHR swapchain);
@@ -159,8 +169,6 @@ namespace ame::xbox::d3d12
                         VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         void destroyImage(Image& img);
         VkExtent2D wantedExtent() const;
-        void waitSlot(const FrameSlot& slot);
-        void waitDisplayIdle();
         std::optional<VkGpuRange> prepareStaging(const PresentSource* source, Image& staging);
         void compose(VkCommandBuffer cb, VkImage target, const PresentSource* source,
                      const std::optional<VkGpuRange>& range, const PresentSource* overlay,
@@ -194,6 +202,11 @@ namespace ame::xbox::d3d12
         std::vector<VkSemaphore> rendered_{}; // per swapchain image
         FrameSlot slots_[2]{};
         uint32_t next_slot_{0};
+        // Relay mode: universal-queue progress of the last composition into the relay buffer, which every frame
+        // waits for before it reuses the buffer, the composed image or a slot's descriptor sets.
+        uint64_t relay_composed_{0};
+        bool display_lost_{false}; // relay mode: the display device reported VK_ERROR_DEVICE_LOST
+        bool skip_logged_{false};  // a skipped frame was logged since the last frame that went out
         Image staging_{};         // the background source copied out of guest memory
         Image staging_overlay_{}; // the overlay plane copied out of guest memory
         Image converted_{};       // RGBA16F output of the conversion / compositing pass

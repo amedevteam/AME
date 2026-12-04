@@ -1,5 +1,6 @@
 #include "xbox/xasync.hpp"
 #include "xbox/hle_modules.hpp"
+#include "nt/guest_clock.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -15,7 +16,8 @@ namespace ame::xbox
 {
     namespace
     {
-        using Clock = std::chrono::steady_clock;
+        // Delayed callbacks and dispatch timeouts are in guest time: they do not run out while it is paused.
+        using Clock = nt::GuestClock;
 
         constexpr uint32_t kQueueMagic = 0x51544D41;  // 'AMTQ'
         constexpr uint32_t kAsyncMagic = 0x41584D41;  // 'AMXA'
@@ -438,6 +440,9 @@ namespace ame::xbox
         struct AsyncState
         {
             XasyncBlock* block{};
+            // Copied at XAsyncBegin: once the call has left the registry the title may free or reuse the block, so
+            // completion never reads the callback from it.
+            XasyncCompletionRoutine callback{};
             XasyncProvider provider{};
             const void* identity{};
             XasyncProviderData data{};
@@ -462,8 +467,8 @@ namespace ame::xbox
             return r;
         }
 
-        // Once a call is fully done the registry forgets it; the block's internal bytes keep the final status so
-        // later status queries on the same block still answer.
+        // The block's internal bytes keep the final status from completion on, so status queries still answer once
+        // the registry has forgotten the call.
         struct FinalRecord
         {
             uint32_t magic;
@@ -491,6 +496,19 @@ namespace ame::xbox
             return it != reg.live.end() ? it->second : nullptr;
         }
 
+        // The registry forgets a call once it has no payload left to hand out: the block then answers from its
+        // final record, and XAsyncGetStatus(wait) no longer blocks on it.
+        void detachLocked(const std::shared_ptr<AsyncState>& st)
+        {
+            auto& live = asyncs().live;
+            auto it = live.find(st->block);
+            if (it != live.end() && it->second == st)
+            {
+                live.erase(it);
+            }
+        }
+
+        // Runs after the completion callback, which may have freed or reused the block: only the state is touched.
         void finalize(const std::shared_ptr<AsyncState>& st)
         {
             TaskQueue* q = nullptr;
@@ -498,16 +516,7 @@ namespace ame::xbox
                 auto& reg = asyncs();
                 std::lock_guard lock(reg.mutex);
                 st->finished = true;
-                writeRecord(st->block, st->status, st->required);
-                if (st->cleaned)
-                {
-                    auto it = reg.live.find(st->block);
-                    if (it != reg.live.end() && it->second == st)
-                    {
-                        reg.live.erase(it);
-                    }
-                }
-                q = std::exchange(st->queue, nullptr);
+                q =std::exchange(st->queue, nullptr);
                 reg.cv.notify_all();
             }
             if (q)
@@ -524,11 +533,55 @@ namespace ame::xbox
         void AME_WINABI completion_trampoline(void* context, bool /*canceled*/)
         {
             std::unique_ptr<CallbackHolder> holder(static_cast<CallbackHolder*>(context));
-            if (holder->state->block->callback)
+            if (holder->state->callback)
             {
-                callGuest(holder->state->block->callback, holder->state->block);
+                callGuest(holder->state->callback, holder->state->block);
             }
             finalize(holder->state);
+        }
+
+        // Completes this call only: once the call has left the registry, its block may already belong to a new one.
+        void completeState(const std::shared_ptr<AsyncState>& st, Hresult result, size_t required_buffer_size)
+        {
+            XasyncBlock* const block = st->block;
+            bool cleanup = false;
+            {
+                std::lock_guard lock(asyncs().mutex);
+                if (st->completed)
+                {
+                    return;
+                }
+                st->completed = true;
+                st->status = result;
+                st->required = hrFailed(result) ? 0 : required_buffer_size;
+                cleanup = st->required == 0;
+                st->cleaned = cleanup;
+                // The terminal status is visible before the completion callback runs. A call with nothing left to
+                // fetch leaves the registry right away, the way the GDK runtime detaches its state from the block:
+                // a completion callback may call XAsyncGetStatus(wait) on its own block (GTA 6 does, then frees it).
+                writeRecord(block, st->status, st->required);
+                if (cleanup)
+                {
+                    detachLocked(st);
+                }
+            }
+            if (cleanup)
+            {
+                callGuest(st->provider, XasyncOp::cleanup, &st->data);
+            }
+            if (st->callback)
+            {
+                auto* holder = new CallbackHolder{st};
+                if (!hrFailed(
+                        submit(st->queue, TaskQueuePort::completion, 0, holder, entryFn<&completion_trampoline>())))
+                {
+                    return;
+                }
+                delete holder;
+                // The queue is terminated: still let the title observe completion.
+                callGuest(st->callback, block);
+            }
+            finalize(st);
         }
 
         void AME_WINABI work_trampoline(void* context, bool canceled)
@@ -538,7 +591,7 @@ namespace ame::xbox
             if (canceled)
             {
                 // The queue was terminated before the work ran.
-                xasyncComplete(st->block, kHrAbort, 0);
+                completeState(st, kHrAbort, 0);
                 return;
             }
             {
@@ -552,7 +605,7 @@ namespace ame::xbox
             if (hr != kHrPending)
             {
                 // Providers usually complete from DoWork themselves; this is a no-op then.
-                xasyncComplete(st->block, hr, 0);
+                completeState(st, hr, 0);
             }
         }
 
@@ -982,6 +1035,7 @@ namespace ame::xbox
         }
         auto st = std::make_shared<AsyncState>();
         st->block = block;
+        st->callback = block->callback;
         st->provider = provider;
         st->identity = identity;
         st->data = XasyncProviderData{block, 0, nullptr, context};
@@ -1046,39 +1100,19 @@ namespace ame::xbox
             return;
         }
         std::shared_ptr<AsyncState> st;
-        bool cleanup = false;
         {
             std::lock_guard lock(asyncs().mutex);
             st = findAsyncLocked(block);
-            if (!st || st->completed)
-            {
-                return;
-            }
-            st->completed = true;
-            st->status = result;
-            st->required = hrFailed(result) ? 0 : required_buffer_size;
-            cleanup = st->required == 0;
-            st->cleaned = cleanup;
         }
-        if (cleanup)
+        if (st)
         {
-            callGuest(st->provider, XasyncOp::cleanup, &st->data);
+            completeState(st, result, required_buffer_size);
         }
-        if (block->callback)
-        {
-            auto* holder = new CallbackHolder{st};
-            if (!hrFailed(submit(st->queue, TaskQueuePort::completion, 0, holder, entryFn<&completion_trampoline>())))
-            {
-                return;
-            }
-            delete holder;
-            // The queue is terminated: still let the title observe completion.
-            callGuest(block->callback, block);
-        }
-        finalize(st);
     }
 
-    // With wait, returns only after the completion callback (if any) has returned (XAsync.h).
+    // With wait, a pending call returns only after its completion callback (if any) has returned (XAsync.h). Only
+    // a pending call blocks, the way the GDK's wait covers E_PENDING only: a completed call answers at once, also
+    // from inside its own completion callback, which could otherwise never return.
     Hresult AME_WINABI xasyncGetStatus(XasyncBlock* block, bool wait)
     {
         if (!block)
@@ -1093,7 +1127,7 @@ namespace ame::xbox
             FinalRecord r{};
             return readRecord(block, r) ? r.status : kHrInvalidArg;
         }
-        if (wait)
+        if (wait && !st->completed)
         {
             reg.cv.wait(lock, [&] { return st->finished; });
         }
@@ -1174,6 +1208,7 @@ namespace ame::xbox
                 return kHrNotSufficientBuffer;
             }
             st->cleaned = true;
+            detachLocked(st);
         }
         st->data.buffer = buffer;
         st->data.buffer_size = buffer_size;
@@ -1183,17 +1218,6 @@ namespace ame::xbox
             *buffer_used = st->required;
         }
         callGuest(st->provider, XasyncOp::cleanup, &st->data);
-        {
-            std::lock_guard lock(asyncs().mutex);
-            if (st->finished)
-            {
-                auto it = asyncs().live.find(block);
-                if (it != asyncs().live.end() && it->second == st)
-                {
-                    asyncs().live.erase(it);
-                }
-            }
-        }
         return hr;
     }
 

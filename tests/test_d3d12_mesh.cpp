@@ -5,16 +5,22 @@
 //   2. Compute shader reading {1, 1, 1} via s_buffer_load_dwordx4 through an indexed bindless resource heap descriptor
 //      and writing indirect dispatch arguments -> ExecuteIndirect(kIndirectArgumentDispatchMesh) -> RTV readback.
 //   3. Depth-only DispatchMesh (MS without PS, D32_FLOAT DSV, 0 color attachments) -> DSV readback.
+// - ExecuteIndirect and DispatchMesh semantics of xgs12_pc_xs.dll: command signature validation, per-command root
+//   constants with a count buffer (compute and mesh), DISPATCHX per-record flags, DISPATCH_SINGLE signature flags,
+//   DISPATCH_MESHX, one-dimensional direct DispatchMesh, flat mesh group ids, and 72512x1x1 launches.
 // - Optional external DXBC smoke check when AME_TEST_MS_DXBC (+ optional AME_TEST_PS_DXBC) are set in the environment.
 // Runs offline without external archives; skips (77) without a usable Vulkan + VK_EXT_mesh_shader device.
 
+#include "check.hpp"
 #include "nt/memory_space.hpp"
 #include "shader/resource_tracker.hpp"
 #include "shader/xbox_container.hpp"
 #include "xbox/d3d12/d3d12x_internal.hpp"
 #include "xbox/d3d12/d3d12x_slots.hpp"
 #include "xbox/hle_modules.hpp"
+#include "xbox_dxbc.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,27 +29,23 @@
 #include <fstream>
 #include <string>
 #include <vector>
-#include <zlib.h>
 
 namespace
 {
     namespace d3d = ame::xbox::d3d12;
     namespace slots = ame::xbox::d3d12::slots;
     namespace root_entry = ame::shader::root_entry;
+    using ame::test::buildComputeDxbc;
+    using ame::test::buildMeshDxbc;
+    using ame::test::buildPixelDxbc;
+    using ame::test::initFssmHeader;
+    using ame::test::wrapDxbcParts;
+    using ame::test::wrapFssmAsDxil;
+    using ame::test::writeAt;
+    using ame::test::writeRootLayout;
+    using ame::test::writeUsedResources;
 
     constexpr int kSkip = 77;
-    int g_failures = 0;
-
-#define CHECK(expr)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(expr))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, __LINE__, #expr);                       \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
-
     template <class I>
     ame::xbox::Guid iidOf()
     {
@@ -57,284 +59,6 @@ namespace
     {
         auto** vtbl = *reinterpret_cast<void***>(obj);
         return reinterpret_cast<Fn>(vtbl[slot]);
-    }
-
-    template <class T>
-    void writeAt(std::vector<uint8_t>& buf, size_t off, const T& val)
-    {
-        if (buf.size() < off + sizeof(T))
-        {
-            buf.resize(off + sizeof(T), 0u);
-        }
-        std::memcpy(buf.data() + off, &val, sizeof(T));
-    }
-
-    struct SigEntrySpec
-    {
-        const char* name;
-        uint32_t sem_index;
-        uint32_t sys_val;
-        uint32_t comp_type;
-        uint32_t reg;
-        uint8_t mask;
-    };
-
-    std::vector<uint8_t> buildSignaturePart(const std::vector<SigEntrySpec>& entries)
-    {
-        std::vector<uint8_t> out(8u + entries.size() * 32u, 0u);
-        writeAt<uint32_t>(out, 0, static_cast<uint32_t>(entries.size()));
-        writeAt<uint32_t>(out, 4, 8u);
-        for (size_t i = 0; i < entries.size(); ++i)
-        {
-            const uint32_t name_off = static_cast<uint32_t>(out.size());
-            const size_t nlen = std::strlen(entries[i].name) + 1u;
-            out.insert(out.end(), entries[i].name, entries[i].name + nlen);
-            while ((out.size() & 3u) != 0u)
-            {
-                out.push_back(0u);
-            }
-            const size_t e = 8u + i * 32u;
-            writeAt<uint32_t>(out, e + 0, 0u);
-            writeAt<uint32_t>(out, e + 4, name_off);
-            writeAt<uint32_t>(out, e + 8, entries[i].sem_index);
-            writeAt<uint32_t>(out, e + 12, entries[i].sys_val);
-            writeAt<uint32_t>(out, e + 16, entries[i].comp_type);
-            writeAt<uint32_t>(out, e + 20, entries[i].reg);
-            writeAt<uint8_t>(out, e + 24, entries[i].mask);
-            writeAt<uint8_t>(out, e + 25, entries[i].mask);
-        }
-        return out;
-    }
-
-    std::vector<uint8_t> buildPsv0Part(uint8_t d3d_shader_kind)
-    {
-        std::vector<uint8_t> out(36u, 0u);
-        writeAt<uint32_t>(out, 0, 28u);
-        writeAt<uint8_t>(out, 0x1C, d3d_shader_kind);
-        return out;
-    }
-
-    std::vector<uint8_t> wrapDxbcParts(const std::vector<std::pair<const char*, std::vector<uint8_t>>>& parts)
-    {
-        const size_t header_bytes = 32u + parts.size() * 4u;
-        std::vector<uint8_t> dxbc(header_bytes, 0u);
-        std::memcpy(dxbc.data(), "DXBC", 4);
-        writeAt<uint32_t>(dxbc, 20, 1u);
-        writeAt<uint32_t>(dxbc, 28, static_cast<uint32_t>(parts.size()));
-        for (size_t i = 0; i < parts.size(); ++i)
-        {
-            const uint32_t off = static_cast<uint32_t>(dxbc.size());
-            writeAt<uint32_t>(dxbc, 32u + i * 4u, off);
-            dxbc.insert(dxbc.end(), parts[i].first, parts[i].first + 4);
-            const uint32_t sz = static_cast<uint32_t>(parts[i].second.size());
-            writeAt<uint32_t>(dxbc, dxbc.size(), sz);
-            dxbc.insert(dxbc.end(), parts[i].second.begin(), parts[i].second.end());
-        }
-        writeAt<uint32_t>(dxbc, 24, static_cast<uint32_t>(dxbc.size()));
-        return dxbc;
-    }
-
-    std::vector<uint8_t> wrapFssmAsDxil(const std::vector<uint8_t>& fssm)
-    {
-        uLongf packed_len = ::compressBound(static_cast<uLong>(fssm.size()));
-        std::vector<uint8_t> packed(packed_len);
-        ::compress(packed.data(), &packed_len, fssm.data(), static_cast<uLong>(fssm.size()));
-        packed.resize(packed_len);
-
-        std::vector<uint8_t> xbch(0x18 + packed.size(), 0u);
-        std::memcpy(xbch.data(), "XBCH", 4);
-        writeAt<uint32_t>(xbch, 4, 3u);
-        writeAt<uint64_t>(xbch, 8, packed.size());
-        writeAt<uint64_t>(xbch, 16, fssm.size());
-        std::memcpy(xbch.data() + 0x18, packed.data(), packed.size());
-
-        std::vector<uint8_t> dxil(0x30 + xbch.size(), 0u);
-        std::memcpy(dxil.data() + 0x18, "XDAT", 4);
-        writeAt<uint32_t>(dxil, 0x1C, 1u);
-        writeAt<uint32_t>(dxil, 0x24, 0x0Du);
-        writeAt<uint32_t>(dxil, 0x28, 0x30u);
-        writeAt<uint32_t>(dxil, 0x2C, static_cast<uint32_t>(xbch.size()));
-        std::memcpy(dxil.data() + 0x30, xbch.data(), xbch.size());
-        return dxil;
-    }
-
-    void initFssmHeader(std::vector<uint8_t>& fssm, size_t payload_size, size_t active_slot_off, size_t rec)
-    {
-        constexpr uint64_t kAbsent = 0xDEADBEEFDEADBEEFull;
-        fssm.assign(0x10 + payload_size, 0u);
-        std::memcpy(fssm.data(), "FSSM", 4);
-        writeAt<uint32_t>(fssm, 4, 0x101u);
-        writeAt<uint64_t>(fssm, 8, payload_size);
-        const size_t p = 0x10;
-        for (size_t off : {size_t{0x08}, size_t{0x10}, size_t{0x18}, size_t{0x20}, size_t{0x28}, size_t{0x30},
-                           size_t{0x48}, size_t{0x60}})
-        {
-            writeAt<uint64_t>(fssm, p + off, off == active_slot_off ? rec : kAbsent);
-        }
-    }
-
-    void writeRootLayout(std::vector<uint8_t>& fssm, size_t base,
-                         const std::vector<ame::shader::RootLayoutEntry>& layout)
-    {
-        for (size_t i = 0; i < layout.size(); ++i)
-        {
-            const size_t e = base + i * 20u;
-            writeAt<uint32_t>(fssm, e + 0, layout[i].root_type);
-            writeAt<uint32_t>(fssm, e + 4, layout[i].table_offset_dwords);
-            writeAt<uint32_t>(fssm, e + 8, layout[i].user_sgprs);
-            writeAt<uint32_t>(fssm, e + 12, layout[i].base_register);
-            writeAt<uint8_t>(fssm, e + 16, layout[i].first_user_data_dword);
-            writeAt<uint8_t>(fssm, e + 17, layout[i].root_slot);
-        }
-    }
-
-    void writeUsedResources(std::vector<uint8_t>& fssm, size_t base,
-                            const std::vector<ame::shader::UsedResourceEntry>& used)
-    {
-        for (size_t i = 0; i < used.size(); ++i)
-        {
-            const size_t e = base + i * 20u;
-            writeAt<uint8_t>(fssm, e + 0, used[i].resource_type);
-            writeAt<uint8_t>(fssm, e + 1, used[i].root_type);
-            writeAt<uint32_t>(fssm, e + 4, used[i].table_offset_dwords);
-            writeAt<uint32_t>(fssm, e + 8, used[i].lower_bound);
-            writeAt<uint32_t>(fssm, e + 12, used[i].stride);
-            writeAt<uint8_t>(fssm, e + 16, used[i].descriptor_dwords);
-            writeAt<uint8_t>(fssm, e + 17, used[i].first_user_data_dword);
-            writeAt<uint8_t>(fssm, e + 18, used[i].root_slot);
-        }
-    }
-
-    std::vector<uint8_t> buildComputeDxbc(const std::vector<uint32_t>& code,
-                                          const std::vector<ame::shader::RootLayoutEntry>& layout,
-                                          uint32_t user_sgprs)
-    {
-        const size_t rec = 0x80;
-        const size_t rec_total = 0x54 + 0x34;
-        const size_t code_off = rec + rec_total;
-        const size_t code_size = code.size() * sizeof(uint32_t);
-        const size_t layout_off = code_off + code_size;
-        const size_t payload_size = layout_off + layout.size() * 20u;
-
-        std::vector<uint8_t> fssm;
-        initFssmHeader(fssm, payload_size, 0x60, rec);
-        const size_t p = 0x10;
-        writeAt<uint64_t>(fssm, p + rec + 0x00, code_off);
-        writeAt<uint64_t>(fssm, p + rec + 0x08, code_size);
-        writeAt<uint32_t>(fssm, p + rec + 0x14, 1u << 5); // wave32
-        writeAt<uint64_t>(fssm, p + rec + 0x28, layout_off);
-        writeAt<uint32_t>(fssm, p + rec + 0x38, static_cast<uint32_t>(layout.size()));
-        writeAt<uint32_t>(fssm, p + rec + 0x50, (64u << 20) | 32u);
-        const size_t ext = p + rec + 0x54;
-        writeAt<uint32_t>(fssm, ext + 0x24, (user_sgprs & 0x1Fu) << 1);
-        writeAt<uint32_t>(fssm, ext + 0x28, 1u);
-        writeAt<uint32_t>(fssm, ext + 0x2C, 1u);
-        writeAt<uint32_t>(fssm, ext + 0x30, 1u);
-        std::memcpy(fssm.data() + p + code_off, code.data(), code_size);
-        writeRootLayout(fssm, p + layout_off, layout);
-        return wrapDxbcParts({{"DXIL", wrapFssmAsDxil(fssm)}});
-    }
-
-    std::vector<uint8_t> buildMeshDxbc(const std::vector<uint32_t>& code,
-                                       const std::vector<ame::shader::RootLayoutEntry>& layout,
-                                       const std::vector<ame::shader::UsedResourceEntry>& used,
-                                       bool has_param0)
-    {
-        const size_t rec = 0x80;
-        const size_t ext_size = 0x450;
-        const size_t code_off = rec + 0x54 + ext_size;
-        const size_t code_size = code.size() * sizeof(uint32_t);
-        const size_t layout_off = code_off + code_size;
-        const size_t used_off = layout_off + layout.size() * 20u;
-        const size_t payload_size = used_off + used.size() * 20u;
-
-        std::vector<uint8_t> fssm;
-        initFssmHeader(fssm, payload_size, 0x48, rec);
-        const size_t p = 0x10;
-        writeAt<uint64_t>(fssm, p + rec + 0x00, code_off);
-        writeAt<uint64_t>(fssm, p + rec + 0x08, code_size);
-        writeAt<uint32_t>(fssm, p + rec + 0x14, 0u); // wave64
-        writeAt<uint64_t>(fssm, p + rec + 0x28, layout_off);
-        writeAt<uint64_t>(fssm, p + rec + 0x30, used_off);
-        writeAt<uint32_t>(fssm, p + rec + 0x38, static_cast<uint32_t>(layout.size()));
-        writeAt<uint32_t>(fssm, p + rec + 0x3C, static_cast<uint32_t>(used.size()));
-        writeAt<uint32_t>(fssm, p + rec + 0x50, (64u << 20) | 32u);
-
-        const size_t ext = p + rec + 0x54;
-        if (has_param0)
-        {
-            writeAt<uint32_t>(fssm, ext + 0x188, 1u); // 1 param output
-            // Output entry 0: kind=6 (param), reg=0, param=0, packed=0, chan=0, type=0 (f32)
-            writeAt<uint8_t>(fssm, ext + 0xC8 + 0, 6u);
-            writeAt<uint8_t>(fssm, ext + 0xC8 + 1, 0u);
-            writeAt<uint8_t>(fssm, ext + 0xC8 + 2, 0u);
-            writeAt<uint8_t>(fssm, ext + 0xC8 + 3, 0u);
-            writeAt<uint8_t>(fssm, ext + 0xC8 + 4, 0u);
-            writeAt<uint8_t>(fssm, ext + 0xC8 + 5, 0u);
-        }
-        writeAt<uint32_t>(fssm, ext + 0x190, 4u); // spi_shader_pos_format: pos0
-        writeAt<uint16_t>(fssm, ext + 0x448, 128u); // mesh_group_lanes
-        writeAt<uint16_t>(fssm, ext + 0x44A, 128u); // mesh_max_vertices
-        writeAt<uint16_t>(fssm, ext + 0x44C, 128u); // mesh_max_primitives
-        writeAt<uint8_t>(fssm, ext + 0x44F, 2u);    // triangles
-
-        std::memcpy(fssm.data() + p + code_off, code.data(), code_size);
-        writeRootLayout(fssm, p + layout_off, layout);
-        writeUsedResources(fssm, p + used_off, used);
-
-        std::vector<SigEntrySpec> osg;
-        if (has_param0)
-        {
-            osg.push_back({"TEXCOORD", 0, 0, 3, 0, 0xF});
-            osg.push_back({"SV_Position", 0, 1, 3, 1, 0xF});
-        }
-        else
-        {
-            osg.push_back({"SV_Position", 0, 1, 3, 0, 0xF});
-        }
-        return wrapDxbcParts({
-            {"OSG1", buildSignaturePart(osg)},
-            {"PSV0", buildPsv0Part(13u)},
-            {"DXIL", wrapFssmAsDxil(fssm)},
-        });
-    }
-
-    std::vector<uint8_t> buildPixelDxbc(const std::vector<uint32_t>& code)
-    {
-        const size_t rec = 0x80;
-        const size_t ext_size = 0x14C + 8u * 404u;
-        const size_t code_off = rec + 0x54 + ext_size;
-        const size_t code_size = code.size() * sizeof(uint32_t);
-        const size_t payload_size = code_off + code_size;
-
-        std::vector<uint8_t> fssm;
-        initFssmHeader(fssm, payload_size, 0x30, rec);
-        const size_t p = 0x10;
-        writeAt<uint64_t>(fssm, p + rec + 0x00, code_off);
-        writeAt<uint64_t>(fssm, p + rec + 0x08, code_size);
-        writeAt<uint32_t>(fssm, p + rec + 0x14, 0u); // wave64
-        writeAt<uint32_t>(fssm, p + rec + 0x50, (64u << 20) | 32u);
-
-        const size_t ext = p + rec + 0x54;
-        writeAt<uint32_t>(fssm, ext + 0x124, 1u); // 1 PS input
-        // Input entry 0: kind=6, reg=0, attr=0, packed=0, chan=0, type=0 (f32), flat=0, interp=2 (persp center)
-        writeAt<uint8_t>(fssm, ext + 0x24 + 0, 6u);
-        writeAt<uint8_t>(fssm, ext + 0x24 + 1, 0u);
-        writeAt<uint8_t>(fssm, ext + 0x24 + 2, 0u);
-        writeAt<uint8_t>(fssm, ext + 0x24 + 7, 2u);
-        writeAt<uint32_t>(fssm, ext + 0x134, 0x2u); // SPI_PS_INPUT_ADDR: PERSP_CENTER (v0, v1)
-        writeAt<uint32_t>(fssm, ext + 0x13C, 0xFu); // CB_SHADER_MASK: MRT0 RGBA
-
-        std::memcpy(fssm.data() + p + code_off, code.data(), code_size);
-
-        const std::vector<SigEntrySpec> isg = {{"TEXCOORD", 0, 0, 3, 0, 0xF}};
-        const std::vector<SigEntrySpec> osg = {{"SV_Target", 0, 0, 3, 0, 0xF}};
-        return wrapDxbcParts({
-            {"ISG1", buildSignaturePart(isg)},
-            {"OSG1", buildSignaturePart(osg)},
-            {"PSV0", buildPsv0Part(0u)},
-            {"DXIL", wrapFssmAsDxil(fssm)},
-        });
     }
 
     constexpr uint32_t expInst(uint32_t target, uint32_t en, bool done, bool vm = false, bool compr = false)
@@ -355,6 +79,37 @@ namespace
     constexpr uint32_t vop1Inst(uint32_t op, uint32_t vdst, uint32_t src)
     {
         return 0x7E000000u | (vdst << 17) | (op << 9) | src;
+    }
+
+    // SOP2 (s_add_u32 = 0x00, s_lshl_b32 = 0x1E); ssrc 0x80 + n is the inline integer n.
+    constexpr uint32_t sop2Inst(uint32_t op, uint32_t sdst, uint32_t ssrc0, uint32_t ssrc1)
+    {
+        return 0x80000000u | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0;
+    }
+
+    // A version 1.0 RTS0 root signature: parameter 0 = root UAV u0, then one root constants
+    // parameter (b0, b1, ...) per entry of `constants`.
+    std::vector<uint8_t> buildRootSignature(const std::vector<uint32_t>& constants)
+    {
+        const uint32_t n = 1u + static_cast<uint32_t>(constants.size());
+        std::vector<uint8_t> rts(24u + n * 12u + n * 12u, 0u);
+        writeAt<uint32_t>(rts, 0, 1u); // D3D_ROOT_SIGNATURE_VERSION_1_0
+        writeAt<uint32_t>(rts, 4, n);
+        writeAt<uint32_t>(rts, 8, 24u);
+        writeAt<uint32_t>(rts, 16, 24u + n * 24u);
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const size_t param = 24u + i * 12u;
+            const size_t payload = 24u + n * 12u + i * 12u;
+            writeAt<uint32_t>(rts, param + 0, i == 0 ? 4u /*UAV*/ : 1u /*32BIT_CONSTANTS*/);
+            writeAt<uint32_t>(rts, param + 8, static_cast<uint32_t>(payload));
+            writeAt<uint32_t>(rts, payload + 0, i == 0 ? 0u : i - 1u);
+            if (i != 0)
+            {
+                writeAt<uint32_t>(rts, payload + 8, constants[i - 1]);
+            }
+        }
+        return rts;
     }
 
     constexpr uint32_t sCbranchExecz(int16_t simm16)
@@ -987,6 +742,383 @@ int main()
         vtableFn<FnUnmap>(readback_ds, slots::ID3D12Resource::Unmap)(readback_ds, 0, nullptr);
         std::printf("Test 3 (Depth-only DispatchMesh, no PS): center depth=%.3f (want 0.250)\n", depth);
         CHECK(std::fabs(depth - 0.25f) < 1e-3f);
+    }
+
+    // ===== ExecuteIndirect / DispatchMesh semantics (xgs12_pc_xs.dll) =====
+    // A compute program (wave32, user SGPRs s[0:1] = root UAV, s2 = root constant c, TGID x/y/z in s3..s5) stores
+    // c + 1 at dword c * 1024 + z * 256 + y * 64 + x of the UAV: every launched group marks its own slot.
+    constexpr uint32_t kOutDwords = 128u * 1024u;
+    std::vector<ame::shader::RootLayoutEntry> mark_layout(2);
+    mark_layout[0].root_type = root_entry::descriptor;
+    mark_layout[0].first_user_data_dword = 0u;
+    mark_layout[0].user_sgprs = 2u;
+    mark_layout[0].root_slot = 0u;
+    mark_layout[1].root_type = root_entry::constants;
+    mark_layout[1].first_user_data_dword = 2u;
+    mark_layout[1].user_sgprs = 1u;
+    mark_layout[1].root_slot = 1u;
+    std::vector<ame::shader::UsedResourceEntry> mark_used(1);
+    mark_used[0].resource_type = 3u; // UAV
+    mark_used[0].root_type = root_entry::descriptor;
+    mark_used[0].root_slot = 0u;
+    mark_used[0].first_user_data_dword = 0u;
+    const std::vector<uint32_t> mark_cs_code = {
+        0xBE900300u,                          // s_mov_b32 s16, s0
+        0x8811FF01u, 0x00010000u,             // s_or_b32 s17, s1, 0x00010000
+        0xBE9203C1u,                          // s_mov_b32 s18, -1
+        0xBE9303FFu, 0x11014FACu,             // s_mov_b32 s19, 0x11014fac
+        sop2Inst(0x1Eu, 6u, 4u, 0x86u),       // s_lshl_b32 s6, s4, 6
+        sop2Inst(0x1Eu, 7u, 5u, 0x88u),       // s_lshl_b32 s7, s5, 8
+        sop2Inst(0x1Eu, 8u, 2u, 0x8Au),       // s_lshl_b32 s8, s2, 10
+        sop2Inst(0x00u, 6u, 6u, 3u),          // s_add_u32 s6, s6, s3
+        sop2Inst(0x00u, 6u, 6u, 7u),          // s_add_u32 s6, s6, s7
+        sop2Inst(0x00u, 6u, 6u, 8u),          // s_add_u32 s6, s6, s8
+        sop2Inst(0x1Eu, 6u, 6u, 0x82u),       // s_lshl_b32 s6, s6, 2
+        sop2Inst(0x00u, 7u, 2u, 0x81u),       // s_add_u32 s7, s2, 1
+        vop1Inst(1, 1, 6),                    // v_mov_b32 v1, s6
+        vop1Inst(1, 2, 7),                    // v_mov_b32 v2, s7
+        0xE0701000u, 0x80040201u,             // buffer_store_dword v2, v1, s[16:19], 0 offen
+        0xBF810000u,                          // s_endpgm
+    };
+    constexpr uint32_t kTgidXyz = 7u << 7;
+    const auto mark_cs_dxbc = buildComputeDxbc(mark_cs_code, mark_layout, 3u, 1u, mark_used, kTgidXyz);
+    const auto mark_cs4_dxbc = buildComputeDxbc(mark_cs_code, mark_layout, 3u, 4u, mark_used, kTgidXyz);
+
+    // A mesh program (128 lanes, s[8:9] = root UAV) storing its group index + 1 at that dword, with no output.
+    std::vector<ame::shader::RootLayoutEntry> mark_ms_layout(1, mark_layout[0]);
+    const std::vector<uint32_t> mark_ms_code = {
+        0xBE900308u,                          // s_mov_b32 s16, s8
+        0x8811FF09u, 0x00010000u,             // s_or_b32 s17, s9, 0x00010000
+        0xBE9203C1u,                          // s_mov_b32 s18, -1
+        0xBE9303FFu, 0x11014FACu,             // s_mov_b32 s19, 0x11014fac
+        0x2C000A87u,                          // v_lshrrev_b32 v0, 7, v5 (the group of lane v5)
+        0x34020082u,                          // v_lshlrev_b32 v1, 2, v0
+        0x4A040081u,                          // v_add_nc_u32 v2, 1, v0
+        0xE0701000u, 0x80040201u,             // buffer_store_dword v2, v1, s[16:19], 0 offen
+        0xBEFC0380u,                          // s_mov_b32 m0, 0
+        0xBF900009u,                          // s_sendmsg MSG_GS_ALLOC_REQ (no vertices, no primitives)
+        0xBF810000u,                          // s_endpgm
+    };
+    const auto mark_ms_dxbc = buildMeshDxbc(mark_ms_code, mark_ms_layout, mark_used, false);
+
+    // Parameter 0 = root UAV, parameter 1 = 4 root constants (the colour of ms_ps_pso, the c of the mark programs).
+    const std::vector<uint8_t> root_blob = buildRootSignature({4u});
+    void* root_sig = nullptr;
+    void* mark_cs_pso = nullptr;
+    void* mark_cs4_pso = nullptr;
+    void* mark_ms_pso = nullptr;
+    {
+        using FnCreateRoot = ame::xbox::Hresult(AME_WINABI*)(void*, uint32_t, const void*, size_t,
+                                                             const ame::xbox::Guid*, void**);
+        const auto iid_r = iidOf<slots::ID3D12RootSignature>();
+        CHECK(vtableFn<FnCreateRoot>(dev, slots::ID3D12Device::CreateRootSignature)(
+                  dev, 0, root_blob.data(), root_blob.size(), &iid_r, &root_sig) == ame::xbox::kHrOk);
+        const auto iid_p = iidOf<slots::ID3D12PipelineState>();
+        d3d::ComputePipelineStateDesc cd{};
+        cd.cs.bytecode = reinterpret_cast<uint64_t>(mark_cs_dxbc.data());
+        cd.cs.length = mark_cs_dxbc.size();
+        CHECK(vtableFn<FnCreateComputePso>(dev, slots::ID3D12Device::CreateComputePipelineState)(dev, &cd, &iid_p,
+                                                                                                 &mark_cs_pso) ==
+              ame::xbox::kHrOk);
+        cd.cs.bytecode = reinterpret_cast<uint64_t>(mark_cs4_dxbc.data());
+        cd.cs.length = mark_cs4_dxbc.size();
+        CHECK(vtableFn<FnCreateComputePso>(dev, slots::ID3D12Device::CreateComputePipelineState)(dev, &cd, &iid_p,
+                                                                                                 &mark_cs4_pso) ==
+              ame::xbox::kHrOk);
+        MeshPsoStream mst{};
+        mst.root_type = d3d::kSubobjectRootSignature;
+        mst.ms_type = d3d::kSubobjectMs;
+        mst.ms = mark_ms_dxbc.data();
+        mst.ms_size = mark_ms_dxbc.size();
+        mst.ps_type = d3d::kSubobjectPs;
+        mst.raster_type = d3d::kSubobjectRasterizer;
+        mst.raster.fill_mode = 3u;
+        mst.raster.cull_mode = 1u;
+        mst.raster.depth_clip_enable = 1u;
+        mst.ds_type = d3d::kSubobjectDepthStencil1;
+        mst.rt_type = d3d::kSubobjectRenderTargetFormats;
+        mst.dsv_type = d3d::kSubobjectDepthStencilFormat;
+        mst.dsv_format = 40u;
+        mst.sample_type = d3d::kSubobjectSampleDesc;
+        mst.sample = {1u, 0u};
+        d3d::PipelineStateStreamDesc msd{sizeof(mst), &mst};
+        CHECK(vtableFn<FnCreatePsoStream>(dev, slots::ID3D12Device2::CreatePipelineState)(dev, &msd, &iid_p,
+                                                                                          &mark_ms_pso) ==
+              ame::xbox::kHrOk);
+    }
+    auto create_sig = [&](uint32_t stride, std::vector<d3d::IndirectArgumentDesc> args, void* rs) -> void* {
+        d3d::CommandSignatureDesc sd{stride, static_cast<uint32_t>(args.size()), args.data(), 0u, 0u};
+        const auto iid_csig = iidOf<slots::ID3D12CommandSignature>();
+        void* out = nullptr;
+        if (vtableFn<FnCreateCmdSig>(dev, slots::ID3D12Device::CreateCommandSignature)(dev, &sd, rs, &iid_csig,
+                                                                                      &out) != ame::xbox::kHrOk)
+        {
+            return nullptr;
+        }
+        return out;
+    };
+    const d3d::IndirectArgumentDesc arg_const1{d3d::kIndirectArgumentConstant, {1u, 0u, 1u}};
+    const d3d::IndirectArgumentDesc arg_dispatch{d3d::kIndirectArgumentDispatch, {}};
+
+    // --- Test 5: CCommandSignature::Initialize (0x180059A50) validation ---
+    {
+        const d3d::IndirectArgumentDesc single0{d3d::kIndirectArgumentXboxDispatchSingle, {0u}};
+        CHECK(create_sig(16u, {arg_const1, arg_dispatch}, root_sig) != nullptr);
+        CHECK(create_sig(12u, {arg_const1, arg_dispatch}, root_sig) == nullptr); // stride < 4 + 12
+        CHECK(create_sig(16u, {arg_const1, arg_dispatch}, nullptr) == nullptr);  // root data without a root
+        CHECK(create_sig(16u, {{d3d::kIndirectArgumentConstant, {1u, 0u, 0u}}, arg_dispatch}, root_sig) == nullptr);
+        CHECK(create_sig(16u, {{d3d::kIndirectArgumentConstant, {5u, 0u, 1u}}, arg_dispatch}, root_sig) == nullptr);
+        CHECK(create_sig(24u, {single0, arg_dispatch}, nullptr) == nullptr); // DISPATCH_SINGLE stands alone
+        CHECK(create_sig(12u, {{d3d::kIndirectArgumentXboxDispatchSingle, {0x8000u | 0x20u}}}, nullptr) != nullptr);
+        CHECK(create_sig(12u, {{d3d::kIndirectArgumentXboxDispatchSingle, {0x100u}}}, nullptr) == nullptr);
+        CHECK(create_sig(20u, {{d3d::kIndirectArgumentXboxPadding, {6u}}, arg_dispatch}, nullptr) == nullptr);
+        CHECK(create_sig(260u, {arg_dispatch}, nullptr) == nullptr);
+        CHECK(create_sig(14u, {arg_dispatch}, nullptr) == nullptr);
+        CHECK(create_sig(16u, {{d3d::kIndirectArgumentXboxDispatchX, {}}}, nullptr) != nullptr);
+        CHECK(create_sig(12u, {{d3d::kIndirectArgumentXboxDispatchX, {}}}, nullptr) == nullptr); // 4 dwords
+        CHECK(create_sig(16u, {{d3d::kIndirectArgumentXboxDispatchMeshX, {}}}, nullptr) != nullptr);
+        std::printf("Test 5 (command signature validation): done\n");
+    }
+
+    void* out_buf = create_buf(kOutDwords * 4u, d3d::kResourceFlagAllowUnorderedAccess);
+    const uint64_t out_va = vtableFn<FnGpuVa>(out_buf, slots::ID3D12Resource::GetGPUVirtualAddress)(out_buf);
+    void* arg_buf = create_buf(4096u);
+    uint64_t fence_value = 10;
+    auto map_words = [&](void* res) {
+        uint32_t* p = nullptr;
+        CHECK(vtableFn<FnMap>(res, slots::ID3D12Resource::Map)(res, 0, nullptr, reinterpret_cast<void**>(&p)) ==
+              ame::xbox::kHrOk);
+        return p;
+    };
+    auto unmap = [&](void* res) { vtableFn<FnUnmap>(res, slots::ID3D12Resource::Unmap)(res, 0, nullptr); };
+    // Clears the output, writes `args` at the start of the argument buffer, and opens the list.
+    auto begin_case = [&](const std::vector<uint32_t>& args) {
+        std::memset(map_words(out_buf), 0, kOutDwords * 4u);
+        unmap(out_buf);
+        uint32_t* a = map_words(arg_buf);
+        std::memset(a, 0, 4096u);
+        std::memcpy(a, args.data(), args.size() * 4u);
+        unmap(arg_buf);
+        CHECK(vtableFn<FnResetAlloc>(alloc, slots::ID3D12CommandAllocator::Reset)(alloc) == ame::xbox::kHrOk);
+        CHECK(vtableFn<FnResetList>(list, slots::ID3D12GraphicsCommandList::Reset)(list, alloc, nullptr) ==
+              ame::xbox::kHrOk);
+    };
+    auto bind_compute = [&](void* pso, uint32_t c) {
+        vtableFn<FnSetPso>(list, slots::ID3D12GraphicsCommandList::SetPipelineState)(list, pso);
+        vtableFn<FnSetRootSrv>(list, slots::ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView)(list, 0,
+                                                                                                         out_va);
+        vtableFn<FnSetRootConsts>(list, slots::ID3D12GraphicsCommandList::SetComputeRoot32BitConstants)(list, 1, 1,
+                                                                                                       &c, 0);
+    };
+    // Dwords [first, first + n) hold `value` (i + 1 when value is 0), and no other dword is marked.
+    struct Expect
+    {
+        uint32_t first;
+        uint32_t n;
+        uint32_t value;
+    };
+    auto check_marks = [&](const char* name, const std::vector<Expect>& expect) {
+        const uint32_t* o = map_words(out_buf);
+        uint32_t total = 0;
+        for (uint32_t i = 0; i < kOutDwords; ++i)
+        {
+            total += o[i] != 0u ? 1u : 0u;
+        }
+        uint32_t want_total = 0;
+        bool ok = true;
+        for (const Expect& e : expect)
+        {
+            want_total += e.n;
+            for (uint32_t i = 0; i < e.n; ++i)
+            {
+                const uint32_t want = e.value != 0u ? e.value : i + 1u;
+                if (o[e.first + i] != want)
+                {
+                    if (ok)
+                    {
+                        std::fprintf(stderr, "  %s: dword %u = %u (want %u)\n", name, e.first + i, o[e.first + i],
+                                     want);
+                    }
+                    ok = false;
+                }
+            }
+        }
+        unmap(out_buf);
+        std::printf("%s: %u dwords marked (want %u)%s\n", name, total, want_total, ok ? "" : " MISMATCH");
+        CHECK(ok && total == want_total);
+    };
+    const bool dgc = dev->vk->generatedCommands();
+    if (!dgc)
+    {
+        std::printf("[SKIP] Tests 6-8, 12 and 13: no VK_EXT_device_generated_commands\n");
+    }
+
+    // --- Test 6: {root constant, Dispatch} per command, count buffer 3 of max 4 ---
+    if (dgc)
+    {
+        void* sig = create_sig(16u, {arg_const1, arg_dispatch}, root_sig);
+        CHECK(sig != nullptr);
+        // Records {c, x, y, z}; the count (3) after them at byte 64.
+        begin_case({0u, 1u, 2u, 2u, 1u, 2u, 2u, 2u, 2u, 3u, 2u, 2u, 3u, 4u, 2u, 2u, 3u});
+        bind_compute(mark_cs_pso, 9u);
+        vtableFn<FnExecIndirect>(list, slots::ID3D12GraphicsCommandList::ExecuteIndirect)(list, sig, 4u, arg_buf, 0,
+                                                                                          arg_buf, 64u);
+        submit_and_wait(++fence_value);
+        std::vector<Expect> want;
+        for (uint32_t c = 0; c < 3u; ++c)
+        {
+            for (uint32_t z = 0; z < 2u; ++z)
+            {
+                for (uint32_t y = 0; y < 2u; ++y)
+                {
+                    want.push_back({c * 1024u + z * 256u + y * 64u, c + 1u, c + 1u});
+                }
+            }
+        }
+        check_marks("Test 6 ({Constant, Dispatch} x count 3 of 4)", want);
+    }
+
+    // --- Test 7: DISPATCHX records carry their own flags (USE_THREAD_DIMENSIONS on the first only) ---
+    if (dgc)
+    {
+        void* sig = create_sig(20u, {arg_const1, {d3d::kIndirectArgumentXboxDispatchX, {}}}, root_sig);
+        CHECK(sig != nullptr);
+        begin_case({0u, 10u, 1u, 1u, 0x20u, 1u, 5u, 1u, 1u, 0u});
+        bind_compute(mark_cs4_pso, 9u);
+        vtableFn<FnExecIndirect>(list, slots::ID3D12GraphicsCommandList::ExecuteIndirect)(list, sig, 2u, arg_buf, 0,
+                                                                                          nullptr, 0);
+        submit_and_wait(++fence_value);
+        // 10 threads in groups of 4 = 3 groups; then 5 groups.
+        check_marks("Test 7 (DispatchX per-record flags)", {{0u, 3u, 1u}, {1024u, 5u, 2u}});
+    }
+
+    // --- Test 8: DISPATCH_SINGLE takes its flags from the signature ---
+    if (dgc)
+    {
+        void* sig = create_sig(12u, {{d3d::kIndirectArgumentXboxDispatchSingle, {0x20u}}}, nullptr);
+        CHECK(sig != nullptr);
+        begin_case({9u, 1u, 1u});
+        bind_compute(mark_cs4_pso, 2u);
+        vtableFn<FnExecIndirect>(list, slots::ID3D12GraphicsCommandList::ExecuteIndirect)(list, sig, 1u, arg_buf, 0,
+                                                                                          nullptr, 0);
+        submit_and_wait(++fence_value);
+        check_marks("Test 8 (DispatchSingle USE_THREAD_DIMENSIONS)", {{2048u, 3u, 3u}});
+    }
+
+    // --- Test 9: a 72512x1x1 Dispatch (the console takes it) ---
+    {
+        begin_case({});
+        bind_compute(mark_cs_pso, 0u);
+        vtableFn<FnDispatch>(list, slots::ID3D12GraphicsCommandList::Dispatch)(list, 72512u, 1u, 1u);
+        submit_and_wait(++fence_value);
+        check_marks("Test 9 (Dispatch 72512x1x1)", {{0u, 72512u, 1u}});
+    }
+
+    auto bind_mesh = [&]() {
+        vtableFn<FnClearDsv>(list, slots::ID3D12GraphicsCommandList::ClearDepthStencilView)(list, dsv_h, 1u, 1.0f, 0, 0,
+                                                                                            nullptr);
+        vtableFn<FnSetRts>(list, slots::ID3D12GraphicsCommandList::OMSetRenderTargets)(list, 0, nullptr, 0, &dsv_h);
+        vtableFn<FnSetVp>(list, slots::ID3D12GraphicsCommandList::RSSetViewports)(list, 1, &vp);
+        vtableFn<FnSetSc>(list, slots::ID3D12GraphicsCommandList::RSSetScissorRects)(list, 1, &sc);
+        vtableFn<FnSetPso>(list, slots::ID3D12GraphicsCommandList::SetPipelineState)(list, mark_ms_pso);
+        vtableFn<FnSetRootSrv>(list, slots::ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView)(list, 0,
+                                                                                                          out_va);
+    };
+
+    // --- Test 10: direct DispatchMesh launches ThreadGroupCountX groups only (0x1800ABB30) ---
+    {
+        begin_case({});
+        bind_mesh();
+        vtableFn<FnDispatchMesh>(list, slots::ID3D12GraphicsCommandList6::DispatchMesh)(list, 3u, 2u, 1u);
+        submit_and_wait(++fence_value);
+        check_marks("Test 10 (DispatchMesh 3x2x1 -> 3 groups)", {{0u, 3u, 0u}});
+    }
+
+    // --- Test 11: indirect DispatchMesh y/z: every group gets its own flat index ---
+    {
+        begin_case({2u, 2u, 2u});
+        bind_mesh();
+        vtableFn<FnExecIndirect>(list, slots::ID3D12GraphicsCommandList::ExecuteIndirect)(list, cmd_sig, 1u, arg_buf,
+                                                                                          0, nullptr, 0);
+        submit_and_wait(++fence_value);
+        check_marks("Test 11 (ExecuteIndirect DispatchMesh 2x2x2)", {{0u, 8u, 0u}});
+    }
+
+    // --- Test 12: DISPATCH_MESHX records {ThreadGroupCountX, Reserved0, PayloadAddr_39_36, PayloadAddr_35_4} ---
+    if (dgc)
+    {
+        void* sig = create_sig(16u, {{d3d::kIndirectArgumentXboxDispatchMeshX, {}}}, nullptr);
+        CHECK(sig != nullptr);
+        // Two records, the count (1) at byte 32.
+        begin_case({5u, 0u, 0u, 0u, 7u, 0u, 0u, 0u, 1u});
+        bind_mesh();
+        vtableFn<FnExecIndirect>(list, slots::ID3D12GraphicsCommandList::ExecuteIndirect)(list, sig, 2u, arg_buf, 0,
+                                                                                          arg_buf, 32u);
+        submit_and_wait(++fence_value);
+        check_marks("Test 12 (ExecuteIndirect DispatchMeshX, count 1 of 2)", {{0u, 5u, 0u}});
+    }
+
+    // --- Test 13: {root constants, DispatchMesh} per command on the colour PSO, count buffer 1 of max 2, inside
+    // an occlusion query that must count the generated draw's samples ---
+    if (dgc)
+    {
+        using FnCreateQueryHeap = ame::xbox::Hresult(AME_WINABI*)(void*, const d3d::QueryHeapDesc*,
+                                                                  const ame::xbox::Guid*, void**);
+        using FnQuery = void(AME_WINABI*)(void*, void*, uint32_t, uint32_t);
+        using FnResolveQuery = void(AME_WINABI*)(void*, void*, uint32_t, uint32_t, uint32_t, void*, uint64_t);
+        void* query_heap = nullptr;
+        const d3d::QueryHeapDesc qhd{0u /*OCCLUSION*/, 1u, 0u};
+        const auto iid_qh = iidOf<slots::ID3D12QueryHeap>();
+        CHECK(vtableFn<FnCreateQueryHeap>(dev, slots::ID3D12Device::CreateQueryHeap)(dev, &qhd, &iid_qh,
+                                                                                    &query_heap) == ame::xbox::kHrOk);
+        void* sig = create_sig(28u, {{d3d::kIndirectArgumentConstant, {1u, 0u, 4u}},
+                                     {d3d::kIndirectArgumentDispatchMesh, {}}},
+                               root_sig);
+        CHECK(sig != nullptr);
+        auto f = [](float v) {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4);
+            return u;
+        };
+        // Green then blue; the count (1) at byte 56.
+        begin_case({f(0.0f), f(1.0f), f(0.0f), f(1.0f), 1u, 1u, 1u, f(0.0f), f(0.0f), f(1.0f), f(1.0f), 1u, 1u, 1u,
+                    1u});
+        vtableFn<FnClearRtv>(list, slots::ID3D12GraphicsCommandList::ClearRenderTargetView)(list, rtv_h, clear_red, 0,
+                                                                                            nullptr);
+        vtableFn<FnSetRts>(list, slots::ID3D12GraphicsCommandList::OMSetRenderTargets)(list, 1, &rtv_h, 0, nullptr);
+        vtableFn<FnSetVp>(list, slots::ID3D12GraphicsCommandList::RSSetViewports)(list, 1, &vp);
+        vtableFn<FnSetSc>(list, slots::ID3D12GraphicsCommandList::RSSetScissorRects)(list, 1, &sc);
+        vtableFn<FnSetPso>(list, slots::ID3D12GraphicsCommandList::SetPipelineState)(list, ms_ps_pso);
+        vtableFn<FnSetRootSrv>(list, slots::ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView)(list, 0,
+                                                                                                          vb_va);
+        vtableFn<FnQuery>(list, slots::ID3D12GraphicsCommandList::BeginQuery)(list, query_heap, 0u /*OCCLUSION*/, 0u);
+        vtableFn<FnExecIndirect>(list, slots::ID3D12GraphicsCommandList::ExecuteIndirect)(list, sig, 2u, arg_buf, 0,
+                                                                                          arg_buf, 56u);
+        vtableFn<FnQuery>(list, slots::ID3D12GraphicsCommandList::EndQuery)(list, query_heap, 0u, 0u);
+        vtableFn<FnResolveQuery>(list, slots::ID3D12GraphicsCommandList::ResolveQueryData)(list, query_heap, 0u, 0u,
+                                                                                          1u, out_buf, 0u);
+        copy_tex_to_buf(rt_tex, readback_rt, 28u);
+        submit_and_wait(++fence_value);
+        const uint32_t* px = map_words(readback_rt);
+        const uint32_t center = px[(kH / 2) * (kPitch / 4) + (kW / 2)];
+        unmap(readback_rt);
+        const uint32_t* q = map_words(out_buf);
+        const uint64_t samples = q[0] | (uint64_t{q[1]} << 32);
+        unmap(out_buf);
+        std::printf("Test 13 ({Constant x4, DispatchMesh} count 1 of 2): center=0x%08X (want 0xFF00FF00), occlusion "
+                    "%llu samples (want %u)\n",
+                    center, static_cast<unsigned long long>(samples), kW * kH);
+        CHECK(center == 0xFF00FF00u);
+        CHECK(samples == kW * kH);
+    }
+
+    // --- Test 14: DispatchMesh(72512, 1, 1): past RADV's 65535 X limit, run as an exact grid ---
+    {
+        begin_case({});
+        bind_mesh();
+        vtableFn<FnDispatchMesh>(list, slots::ID3D12GraphicsCommandList6::DispatchMesh)(list, 72512u, 1u, 1u);
+        submit_and_wait(++fence_value);
+        check_marks("Test 14 (DispatchMesh 72512x1x1)", {{0u, 72512u, 0u}});
     }
 
     // --- Optional Test 4: Smoke-test external DXBC MS (+ optional PS) under VVL ---

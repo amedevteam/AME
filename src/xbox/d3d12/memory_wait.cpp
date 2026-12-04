@@ -1,5 +1,6 @@
 #include "xbox/d3d12/memory_wait.hpp"
 
+#include "common/config.hpp"
 #include "common/log.hpp"
 #include "platform/host_vm.hpp"
 #include "xbox/d3d12/vk_backend.hpp"
@@ -16,6 +17,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -50,13 +52,9 @@ namespace ame::xbox::d3d12
 
         TimeoutConfig timeoutConfigFromEnv()
         {
-            if (const char* v = std::getenv("AME_GPU_WAIT_TIMEOUT_MS"); v && *v)
+            if (const uint32_t ms = ame::config().vk.gpu_wait_timeout_ms; ms > 0)
             {
-                const long ms = std::strtol(v, nullptr, 10);
-                if (ms > 0)
-                {
-                    return {true, std::chrono::milliseconds(ms)};
-                }
+                return {true, std::chrono::milliseconds(ms)};
             }
             return {false, std::chrono::milliseconds(2000)};
         }
@@ -115,10 +113,26 @@ namespace ame::xbox::d3d12
         class LedgerWaiter
         {
           public:
-            bool isNonMonotonicVa(uint64_t va) noexcept
+            bool cutsAfterWrite(uint64_t va, uint64_t writer_vq) noexcept
             {
                 std::lock_guard lock(mutex_);
-                return non_monotonic_vas_.contains(va);
+                if (non_monotonic_vas_.contains(va))
+                {
+                    return true;
+                }
+                const auto it = waiter_vqs_.find(va);
+                if (it == waiter_vqs_.end() || it->second == writer_vq)
+                {
+                    return false;
+                }
+                ++waited_write_cuts_;
+                return true;
+            }
+
+            uint64_t waitedWriteCuts() noexcept
+            {
+                std::lock_guard lock(mutex_);
+                return waited_write_cuts_;
             }
 
             uint64_t addSnapshotted(uint64_t vq_id, uint64_t va, uint64_t value, uint32_t bytes)
@@ -229,13 +243,18 @@ namespace ame::xbox::d3d12
                 if (!enabled_)
                 {
                     ++passed_;
-                    return {WaitResolution::Action::pass};
+                    return {.action = WaitResolution::Action::pass, .memory_passed = true};
                 }
 
                 // Non-monotonic compares (<, ==, <=, !=) require producer segments to cut right after writing `w.va`.
                 if (w.func == 2 || w.func == 3 || w.func == 4 || w.func == 6)
                 {
                     non_monotonic_vas_.insert(w.va);
+                }
+                // Producers on other VQs cut right after writing `w.va` too (cutsAfterWrite).
+                if (const auto [it, fresh] = waiter_vqs_.try_emplace(w.va, vq_id); !fresh && it->second != vq_id)
+                {
+                    it->second = kManyVqs;
                 }
 
                 // Rule 1: Same-VQ earlier `translated` or `submitted` write (stream order).
@@ -266,11 +285,12 @@ namespace ame::xbox::d3d12
                     }
                 }
 
-                // Rule 2: Guest memory already passes and there is no earlier pending write on this VQ.
-                if (memoryWaitPassesNow(w))
+                // Rule 2: Guest memory already passes and there is no earlier pending write on this VQ. Memory a
+                // producer point this VQ already waits on is about to overwrite is judged by that write instead.
+                if (passesForLocked(vq_id, w))
                 {
                     ++passed_;
-                    return {WaitResolution::Action::pass};
+                    return {.action = WaitResolution::Action::pass, .memory_passed = true};
                 }
 
                 // Rule 3: Producer known and already `submitted` on another VQ.
@@ -281,6 +301,7 @@ namespace ame::xbox::d3d12
                     if (!vk_queue.isShared())
                     {
                         ++gpu_waits_;
+                        noteGpuWaitLocked(vk, vq_id, *gpu);
                         return {WaitResolution::Action::gpu_wait, gpu->first, gpu->second, 0};
                     }
                 }
@@ -502,6 +523,74 @@ namespace ame::xbox::d3d12
                 return std::nullopt;
             }
 
+            // A GPU wait handed to `vq_id`: its later work runs after `(sem, point)` is reached.
+            void noteGpuWaitLocked(VkBackend& vk, uint64_t vq_id, const std::pair<VkSemaphore, uint64_t>& gpu)
+            {
+                GatePoint& g = gated_[vq_id][gpu.first];
+                g.vk = &vk;
+                g.point = std::max(g.point, gpu.second);
+            }
+
+            // The value `w.va` holds when `vq_id`'s next work runs, if a pending write on another VQ decides it: the
+            // newest `submitted` write at a producer point `vq_id` already waits on. Guest memory may still hold an
+            // older value there, which an EQUAL / NOT_EQUAL / LESS compare can pass on although the console's
+            // in-order command processor would only evaluate the wait after that write landed (for example a
+            // TopOfPipe reset of a flag, made in the same producer segment as the word `vq_id` waited on before).
+            std::optional<uint64_t> gatedValueLocked(uint64_t vq_id, const MemoryWait& w)
+            {
+                auto gates = gated_.find(vq_id);
+                if (gates == gated_.end())
+                {
+                    return std::nullopt;
+                }
+                std::erase_if(gates->second, [](const auto& kv) {
+                    uint64_t done = 0;
+                    return kv.second.vk->deviceLost() ||
+                           (vkGetSemaphoreCounterValue(kv.second.vk->device(), kv.first, &done) == VK_SUCCESS &&
+                            done >= kv.second.point);
+                });
+                if (gates->second.empty())
+                {
+                    gated_.erase(gates);
+                    return std::nullopt;
+                }
+                auto it = writes_.find(w.va);
+                if (it == writes_.end())
+                {
+                    return std::nullopt;
+                }
+                pruneCompletedListLocked(it->second);
+                for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit)
+                {
+                    const LedgerEntry& e = *rit;
+                    if (e.vq_id == vq_id || e.state != LedgerState::submitted || !e.gpu_write ||
+                        e.vq_sem == VK_NULL_HANDLE)
+                    {
+                        continue;
+                    }
+                    const auto gate = gates->second.find(e.vq_sem);
+                    if (gate == gates->second.end() || gate->second.point < e.vq_point)
+                    {
+                        continue;
+                    }
+                    if (e.bytes < w.bytes)
+                    {
+                        return std::nullopt;
+                    }
+                    return e.value;
+                }
+                return std::nullopt;
+            }
+
+            bool passesForLocked(uint64_t vq_id, const MemoryWait& w)
+            {
+                if (const auto gated = gatedValueLocked(vq_id, w))
+                {
+                    return memoryWaitPasses(w.func, *gated, w.reference, w.mask);
+                }
+                return memoryWaitPassesNow(w);
+            }
+
             void noteWaitLocked(uint64_t vq_id, VkQueueState& q, const MemoryWait& w)
             {
                 ++waits_;
@@ -623,7 +712,7 @@ namespace ame::xbox::d3d12
                             }
                             if (!pass && h.own_entry_id == 0)
                             {
-                                if (memoryWaitPassesNow(h.wait))
+                                if (passesForLocked(h.vq_id, h.wait))
                                 {
                                     pass = true;
                                 }
@@ -634,6 +723,7 @@ namespace ame::xbox::d3d12
                                         gpu_wait = gw;
                                         pass = true;
                                         ++gpu_waits_;
+                                        noteGpuWaitLocked(*h.vk, h.vq_id, *gw);
                                     }
                                 }
                             }
@@ -768,18 +858,16 @@ namespace ame::xbox::d3d12
                 const double held_ms = std::chrono::duration<double, std::milli>(held_time_).count();
                 AME_LOG_INFO("d3d12_xs",
                              "memory waits: %llu (%llu passed, %llu gpu-chained, %llu parked, %.2f ms avg, %llu "
-                             "watchdog dumps, %llu timed out)",
+                             "watchdog dumps, %llu timed out); %llu cuts after writes other queues wait on",
                              static_cast<unsigned long long>(waits_), static_cast<unsigned long long>(passed_),
                              static_cast<unsigned long long>(gpu_waits_), static_cast<unsigned long long>(held_),
                              held_ ? held_ms / static_cast<double>(held_) : 0.0,
                              static_cast<unsigned long long>(watchdog_dumps_),
-                             static_cast<unsigned long long>(timeouts_));
+                             static_cast<unsigned long long>(timeouts_),
+                             static_cast<unsigned long long>(waited_write_cuts_));
             }
 
-            bool enabled_{[] {
-                const char* v = std::getenv("AME_GPU_WAIT");
-                return !(v && v[0] == '0');
-            }()};
+            bool enabled_{ame::config().vk.gpu_wait};
             std::mutex mutex_{};
             std::condition_variable cv_{};
             std::condition_variable monitor_cv_{};
@@ -789,7 +877,18 @@ namespace ame::xbox::d3d12
             uint32_t sync_waiters_{0};
             std::map<void*, std::deque<ParkedGate>> parked_{};
             std::map<uint64_t, std::deque<LedgerEntry>> writes_{};
+            struct GatePoint
+            {
+                VkBackend* vk{nullptr};
+                uint64_t point{0};
+            };
+            // Per consumer VQ: producer timeline points it was handed GPU waits on that have not completed yet.
+            std::map<uint64_t, std::map<VkSemaphore, GatePoint>> gated_{};
             std::unordered_set<uint64_t> non_monotonic_vas_{};
+            // The VQ that has waited on each address, or kManyVqs once several have.
+            static constexpr uint64_t kManyVqs = ~uint64_t{0};
+            std::unordered_map<uint64_t, uint64_t> waiter_vqs_{};
+            uint64_t waited_write_cuts_{0};
             std::map<uint64_t, uint64_t> references_{};
             std::set<std::tuple<uint64_t, uint32_t, uint32_t>> logged_waits_{};
             std::set<std::pair<uint64_t, uint32_t>> logged_writes_{};
@@ -843,9 +942,14 @@ namespace ame::xbox::d3d12
         return readWord(w, value) && memoryWaitPasses(w.func, value, w.reference, w.mask);
     }
 
-    bool isWatchedNonMonotonic(uint64_t va) noexcept
+    bool cutsAfterWrite(uint64_t va, uint64_t writer_vq) noexcept
     {
-        return waiter().isNonMonotonicVa(va);
+        return waiter().cutsAfterWrite(va, writer_vq);
+    }
+
+    uint64_t memoryWaitCutsAfterWrites() noexcept
+    {
+        return waiter().waitedWriteCuts();
     }
 
     uint64_t noteSnapshottedWrite(uint64_t vq_id, uint64_t va, uint64_t value, uint32_t bytes)

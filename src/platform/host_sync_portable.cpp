@@ -1,5 +1,7 @@
 #include "platform/host_sync.hpp"
 
+#include "common/config.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -483,8 +485,7 @@ namespace ame::platform
 
     bool portableSyncBackendForced() noexcept
     {
-        const char* value = std::getenv("AME_SYNC_BACKEND");
-        return value != nullptr && std::strcmp(value, "portable") == 0;
+        return ame::config().platform.portable_sync;
     }
 
     SyncBackend& portableSyncBackend() noexcept

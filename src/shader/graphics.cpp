@@ -1,10 +1,12 @@
 #include "shader/graphics.hpp"
 
 #include "shader/gfx10_isa.hpp"
+#include "shader/image_class_inference.hpp"
 #include "shader/ir.hpp"
 #include "shader/spirv_emit.hpp"
 #include "shader/spirv_optimize.hpp"
 #include "shader/tir.hpp"
+#include "shader/xbox_container.hpp"
 
 #include <spirv/unified1/spirv.hpp>
 
@@ -543,7 +545,7 @@ namespace ame::shader
 
     std::optional<CompiledGraphicsStage> compileGraphicsStage(const NativeProgram& program,
                                                                   const GraphicsCompileOptions& options,
-                                                                  std::string* error)
+                                                                  std::string* error, const ImageClasses& image_classes)
     {
         const GraphicsMetadata& md = program.graphics;
         ShaderStage stage{};
@@ -600,13 +602,12 @@ namespace ame::shader
         CompiledGraphicsStage out{};
         out.resources = analyzeResources(*decoded, program.root_layout, program.used_resources, 0u,
                                           merged_stage ? kMergedStageUserSgprBase : uint8_t{0});
-        if (!options.features.texel_buffers)
-        {
-            lowerTypedBuffersToStorage(out.resources);
-        }
+        lowerPlanForTarget(out.resources, options.features);
 
         auto lifted = ir::liftProgram(*decoded, error);
         if (!lifted) return std::nullopt;
+        applyImageClasses(out.resources,
+                          overrideImageClasses(inferImageClasses(*lifted, out.resources), image_classes));
         if (lifted->uses_getpc) lifted->code_words = code;
 
         GraphicsEmitConfig cfg{};
@@ -726,6 +727,7 @@ namespace ame::shader
 
         CompileOptions opts{};
         opts.features = options.features;
+        opts.program_tag = programCodeHash(program.code);
         opts.stage = stage;
         opts.graphics = &cfg;
         opts.wave32 = program.wave32;

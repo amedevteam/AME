@@ -1,0 +1,161 @@
+#version 460
+// Rewrites the command records of an ExecuteIndirect argument buffer into the stream of a
+// VK_EXT_device_generated_commands indirect commands layout (command_indirect.cpp builds both from the command
+// signature and the bound shaders), one invocation per command, and stores the sequence count: the count buffer's
+// value capped at MaxCommandCount, or MaxCommandCount without one. Compiled to indirect_expand.spv by
+// tools/shaders/compile_spirv.py; the push constants are command_indirect.cpp's ExpandParams, the ops its ExpandOp.
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer words { uint v[]; };
+
+layout(push_constant, std430) uniform expand_params
+{
+    uint64_t src;        // the guest argument records
+    uint64_t count;      // the guest count buffer (0: none)
+    uint64_t dst;        // the generated command stream
+    uint64_t ops;        // ExpandOp[op_count]
+    uint64_t table;      // the guest VA -> device address table (shader::address_table_layout), 0: none
+    uint64_t sequences;  // where the sequence count goes
+    uint src_stride;
+    uint dst_stride;
+    uint max_count;
+    uint op_count;
+    uvec3 group_size;    // the compute program's threadgroup size (thread-dimension dispatches)
+    uint pad;
+} p;
+
+// ExpandOp kinds.
+const uint kCopy = 0u;       // arg dwords from src to dst
+const uint kAddress = 1u;    // a guest VA (qword) to its device address; arg = bytes the address must cover (at
+                             // src + 8 when arg is 0xFFFFFFFF: a buffer view's size), 0 when outside every import
+const uint kGroups = 2u;     // dispatch group counts from x, y, z (and the flags dword after them, see below)
+const uint kLimits = 3u;     // the thread limits push constants of the same dispatch
+const uint kMeshX = 4u;      // DispatchMeshX: ThreadGroupCountX -> (x, 1, 1)
+
+// kGroups / kLimits arg: bit 0 = the record carries a flags dword after x, y, z (DISPATCHX); bits 31:8 = the
+// signature's flags (DISPATCH_SINGLE). Flag 0x20 is D3D12XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS.
+const uint kRecordFlags = 1u;
+const uint kUseThreadDimensions = 0x20u;
+
+struct ExpandOp
+{
+    uint kind;
+    uint src_offset; // bytes in the record
+    uint dst_offset; // bytes in the generated sequence
+    uint arg;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer op_list { ExpandOp o[]; };
+
+uint load(uint64_t base, uint byte_offset)
+{
+    return words(base + byte_offset).v[0];
+}
+
+void store(uint64_t base, uint byte_offset, uint value)
+{
+    words(base + byte_offset).v[0] = value;
+}
+
+uint64_t tableQword(uint entry, uint field)
+{
+    // Header of 4 dwords, then entries of 6: base, end, delta.
+    const uint w = 4u + entry * 6u + field * 2u;
+    return uint64_t(load(p.table, w * 4u)) | (uint64_t(load(p.table, w * 4u + 4u)) << 32);
+}
+
+uint64_t translate(uint64_t va, uint64_t span)
+{
+    if (p.table == 0ul || va == 0ul)
+    {
+        return 0ul;
+    }
+    // The last entry whose base is <= va.
+    uint lo = 0u;
+    uint hi = load(p.table, 0u);
+    while (lo < hi)
+    {
+        const uint mid = (lo + hi) >> 1;
+        if (tableQword(mid, 0u) <= va)
+        {
+            lo = mid + 1u;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    if (lo == 0u || va + span > tableQword(lo - 1u, 1u))
+    {
+        return 0ul;
+    }
+    return va + tableQword(lo - 1u, 2u);
+}
+
+void main()
+{
+    const uint i = gl_GlobalInvocationID.x;
+    uint n = p.max_count;
+    if (p.count != 0ul)
+    {
+        n = min(n, load(p.count, 0u));
+    }
+    if (i == 0u)
+    {
+        store(p.sequences, 0u, n);
+    }
+    if (i >= n)
+    {
+        return;
+    }
+    const uint64_t rec = p.src + uint64_t(i) * p.src_stride;
+    const uint64_t seq = p.dst + uint64_t(i) * p.dst_stride;
+    for (uint k = 0u; k < p.op_count; ++k)
+    {
+        const ExpandOp op = op_list(p.ops).o[k];
+        if (op.kind == kCopy)
+        {
+            for (uint d = 0u; d < op.arg; ++d)
+            {
+                store(seq, op.dst_offset + d * 4u, load(rec, op.src_offset + d * 4u));
+            }
+        }
+        else if (op.kind == kAddress)
+        {
+            const uint64_t va = uint64_t(load(rec, op.src_offset)) | (uint64_t(load(rec, op.src_offset + 4u)) << 32);
+            const uint span = op.arg == 0xFFFFFFFFu ? load(rec, op.src_offset + 8u) : op.arg;
+            const uint64_t dev = translate(va, uint64_t(max(span, 1u)));
+            store(seq, op.dst_offset, uint(dev));
+            store(seq, op.dst_offset + 4u, uint(dev >> 32));
+        }
+        else if (op.kind == kGroups || op.kind == kLimits)
+        {
+            const uvec3 xyz = uvec3(load(rec, op.src_offset), load(rec, op.src_offset + 4u), load(rec, op.src_offset + 8u));
+            const uint flags = (op.arg >> 8) | ((op.arg & kRecordFlags) != 0u ? load(rec, op.src_offset + 12u) : 0u);
+            const bool threads = (flags & kUseThreadDimensions) != 0u;
+            uvec3 out_value;
+            if (op.kind == kGroups)
+            {
+                // Thread counts launch the groups that cover them; a zero count launches nothing.
+                const uvec3 gs = max(p.group_size, uvec3(1u));
+                out_value = threads ? (xyz + gs - 1u) / gs : xyz;
+            }
+            else
+            {
+                out_value = threads ? xyz : uvec3(0xFFFFFFFFu);
+            }
+            store(seq, op.dst_offset, out_value.x);
+            store(seq, op.dst_offset + 4u, out_value.y);
+            store(seq, op.dst_offset + 8u, out_value.z);
+        }
+        else if (op.kind == kMeshX)
+        {
+            store(seq, op.dst_offset, load(rec, op.src_offset));
+            store(seq, op.dst_offset + 4u, 1u);
+            store(seq, op.dst_offset + 8u, 1u);
+        }
+    }
+}

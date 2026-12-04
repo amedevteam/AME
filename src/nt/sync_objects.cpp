@@ -21,6 +21,30 @@ namespace ame::nt
                 return kStatusInvalidParameter;
             }
         }
+
+        // A host wait whose timeout runs in guest time: the host wait lasts the guest time left, and a host
+        // timeout only counts once guest time reached the deadline (it does not while paused). Guest time never
+        // runs faster than host time, so this never waits past the deadline.
+        platform::SyncStatus guestTimedWait(const platform::SyncHandle* handles, uint32_t count, bool wait_all,
+                                            std::optional<int64_t> timeout_100ns, uint32_t& out_index) noexcept
+        {
+            if (!timeout_100ns || *timeout_100ns == 0)
+            {
+                return platform::hostSync().wait(handles, count, wait_all, timeout_100ns.has_value(), 0, out_index);
+            }
+            const GuestClock::time_point deadline = *guestDeadline(timeout_100ns);
+            for (;;)
+            {
+                const int64_t left_ns = (deadline - GuestClock::now()).count();
+                const int64_t left_100ns = left_ns <= 0 ? 0 : (left_ns + 99) / 100;
+                const auto st =
+                    platform::hostSync().wait(handles, count, wait_all, true, -left_100ns, out_index);
+                if (st != platform::SyncStatus::timeout || left_100ns == 0)
+                {
+                    return st;
+                }
+            }
+        }
     } // namespace
 
     WaitableObject::WaitableObject(ObjectType type, platform::SyncHandle handle, std::string name)
@@ -43,10 +67,9 @@ namespace ame::nt
         return platform::hostSync().currentThreadId();
     }
 
-    std::optional<std::chrono::steady_clock::time_point> WaitableObject::computeDeadline(
-        std::optional<int64_t> timeout_100ns) noexcept
+    std::optional<GuestClock::time_point> WaitableObject::computeDeadline(std::optional<int64_t> timeout_100ns) noexcept
     {
-        return platform::ntTimeoutToDeadline(timeout_100ns);
+        return guestDeadline(timeout_100ns);
     }
 
     Ntstatus WaitableObject::wait(std::optional<int64_t> timeout_100ns)
@@ -56,8 +79,7 @@ namespace ame::nt
             return kStatusInvalidHandle;
         }
         uint32_t out_index = 0;
-        const auto st = platform::hostSync().wait(&handle_, 1, false, timeout_100ns.has_value(),
-                                                   timeout_100ns.value_or(0), out_index);
+        const auto st = guestTimedWait(&handle_, 1, false, timeout_100ns, out_index);
         return mapWaitStatus(st, false, out_index);
     }
 
@@ -332,8 +354,8 @@ namespace ame::nt
         }
 
         uint32_t out_index = 0;
-        const auto st = platform::hostSync().wait(handles, static_cast<uint32_t>(objs.size()), wait_all,
-                                                   timeout_100ns.has_value(), timeout_100ns.value_or(0), out_index);
+        const auto st =
+            guestTimedWait(handles, static_cast<uint32_t>(objs.size()), wait_all, timeout_100ns, out_index);
         return mapWaitStatus(st, wait_all, out_index);
     }
 } // namespace ame::nt

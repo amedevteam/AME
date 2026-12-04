@@ -2,6 +2,46 @@
 
 This contains LLM generated summaries of changes made in recent revisions. Might be inaccurate.
 
+## 12/04/2026-A
+
+### Rendering status
+
+- The game now renders the game world with only minor graphical defects; this revision is mostly game-breaking bugfixes, native ray tracing and frame-time/residency work.
+
+### Native ray tracing
+
+- Native ray tracing is enabled by default (`AME_RT_NATIVE=0` falls back to the emulated walk). TIR finds `XboxRayQuery` traversals and lifts HT/ShortStack/GatherVBuffer-with-far walks to `SPV_KHR_ray_query`, keeping native any-hit code and ray flags; programs that do not lift keep the emulated walk.
+- HLE `XboxBvhBuilder.dll` now builds Vulkan BLAS/TLAS keyed by guest VA, writes the shadow tables lifted traversals read, handles prebuild sizes, rehydrated and COMPACT structures, and fills `is_as_table`; `AME_BVH_LOG` reports builder calls.
+- Native BLAS builds decode the title's packed meshlet index stream (format 53) and quantized positions (format 16, including stride/winding), ignore indices past `VertexCount`, and keep oversized rehydrated shadow tables inside the title's blob or move them to a guest arena.
+- Build cost fell with pooled device-local scratch, shared COMPACT structures and 16-byte shadow stores. The differential RT harness covers all 64 recipes, with builder tests on both vendors.
+
+### Game and API fixes
+
+- ExecuteIndirect runs as generated commands with console command signatures, including DispatchMesh; nested occlusion queries use query segments (restoring culled static world geometry), and SetPredication uses conditional rendering.
+- XAsync completion/status/registry now match the GDK, fixing autosave deadlocks and callbacks reusing freed blocks; DStorage runs a queue's batches in order; GameInput tracks each device callback; the thread reaper joins only returned host threads; XStore serves the full game offline.
+- CPU-staged uploads report guest writes as of their submission, fixing Bink's chroma stripes; implicit-LOD sample results reach helper lanes, fixing the intro on NVIDIA; present skips frames instead of reusing objects still in flight.
+
+### Visual correctness
+
+- Depth/stencil planes: UAV stores and bindless SRVs go through colour/stencil plane images, stencil SRVs read the stencil aspect, copies and comparison samples follow the correct plane, and D16/D16S8 planes work. This restores material IDs and deferred lighting.
+- Image classes: infer integer classes per program and build 8/16-bit/RGB10A2_UINT variants, fixing lost material flags; 64-bit image atomics use R64ui views, and storage buffers bind below their base with offset entries when alignment demands it.
+- Descriptor/buffer fixes: T#/V# words used as data load the real guest words, untyped MUBUF bounds checks follow the ISA, partial texture arrays load mapped levels slice by slice, and CopyResource copies texture shadow images.
+- Shader fixes: `v_cndmask` source modifiers, out-of-range LDS reads, `v_bfe`/`v_perm`/`s_lshl_add`, MODE.IEEE min/max, RDNA2 NaN/legacy multiply/FMA rules, wave64 split memory/LDS/shuffle caching, and whole-mask vccz/execz.
+- Integer clear colours saturate and truncate like the console instead of casting undefined floats; DSV depth clears clamp to [0, 1].
+
+### Performance and memory
+
+- Image-cache lock audit: descriptor tables write unlocked and take the lock per image lookup, draws/dispatches release it once their targets/uploads are begun, upload waves and RGB9E5 cuts submit unlocked, and image creation/views/frees and memory-priority changes leave the lock.
+- VRAM residency: use other buckets' VRAM before host memory, drain mostly-free host blocks with their own retired-ring quota, zero unwritten parts of a first upload, keep bindless-held images' priority, evict idle sampled images, and refuse upload staging past twice its cap.
+- Images up to 16 MiB share 64 MiB blocks allocated off-lock; the bindless pool is sized from device limits and a 64 MiB budget (~1.03M slots on NVIDIA Ada, ~418K on an RDNA2 iGPU); slot moves/retirement wait only for submitted work and in-flight indirection is frozen on NVIDIA.
+- Write tracking harvests skip the page-table walk when no page faulted, split long spans into 32 MiB pieces across the scan pool, serve every translation that started before them, and use versioned reports so GPU-written images skip scans. A 4 GiB harvest fell from 14-29 ms to 1.6-1.9 ms and simulated frame waits from 98-113 ms to 17-21 ms.
+- Compile holds default to loading/menu frames with guest time paused; spilled dispatches no longer re-write their table and drain the queue; address-table entries cache per invocation; `s_nop`/`s_waitcnt` no longer emit device barriers.
+
+### Diagnostics and tests
+
+- Add pixel tracing, raw pass dumps, per-draw texture/buffer dumps, memory-call logging, descriptor/image-alias audits, BVH logging, NVTX ranges and loss/fault reports naming guest images.
+- Tests cover native RT builds on both vendors, ray-query and diff-rt recipes, wave64 oracles, depth planes, partial arrays, integer images/atomics, SSBO offsets, clear/copy, image eviction/references and thread-safety stress, plus harvest/upload benchmarks.
+
 ## 12/01/2026-A
 
 ### Shaders: TIR and per-thread execution

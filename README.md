@@ -1,6 +1,6 @@
 <img src="assets/banner.png" width="100%" alt="AME"/>
 
-### A lightweight compatibility runner for the Xbox Series S|X version of a certain AAA game based in fictional Florida.
+### A lightweight compatibility runner for the Xbox Series S|X, optimized in particular for a certain AAA game based in fictional Florida.
 
 AME runs the game's own x86-64 code natively on x86-64 Linux and takes over what the console normally does, with no CPU emulation. Drop your copy of the game into the folder with the `ame` binary and run it. Shaders and pipelines are translated the first time they are used.
 
@@ -12,11 +12,11 @@ The GPU translation is validated by running each program on an actual RDNA2 GPU 
 
 ## Status
 
-Loads in-game with major visual glitches (in particular when running on dGPU) and can progress through prologue at low frame rate. Very experimental.
+Loads in-game with minor visual glitches and can progress through the game at low frame rate. Very experimental.
 
 All shaders translate successfully. See [notes/shader-coverage.md](notes/shader-coverage.md) for the shader and hardware coverage census.
 
-Audio and input is fully implemented.
+Audio, input (gamepad only), saving is fully implemented.
 
 ## Getting started
 

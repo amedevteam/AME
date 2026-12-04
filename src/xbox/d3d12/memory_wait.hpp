@@ -1,10 +1,11 @@
 // Virtual-queue write ledger and memory-wait / fence-wait resolution (Wait32BitValueX, Wait64BitValueX, Fence).
 //
 // Each D3D12 CommandQueueObj is a virtual queue (VQ) with its own monotonic timeline semaphore `vq_timeline`.
-// Pending BottomOfPipe writes and GPU fence signals are recorded in a non-lossy per-address ledger with three states
+// Pending Write*BitValue*X writes and GPU fence signals are recorded in a non-lossy per-address ledger with three states
 // (`snapshotted` -> `translated` -> `submitted`). Guards evaluate in five rules:
 //   1. Earlier `translated`/`submitted` write on the same VQ (stream order).
-//   2. Guest memory already satisfies the compare.
+//   2. Guest memory already satisfies the compare. Where this VQ already waits on another VQ's timeline point that
+//      includes a pending write to the word, that write's value is compared instead of the (stale) memory.
 //   3. Known `submitted` GPU producer on another VQ: pure GPU timeline semaphore wait on unshared VkQueues, or CPU
 //      `WAIT_ANY` semaphore wait on shared VkQueues so co-tenants never head-of-line block each other.
 //   4. Known `snapshotted` producer not yet submitted: park this VQ on CPU until the producer submits.
@@ -50,6 +51,9 @@ namespace ame::xbox::d3d12
         VkSemaphore wait_semaphore{VK_NULL_HANDLE};
         uint64_t wait_value{0};
         uint64_t own_entry_id{0}; // non-zero when parked behind an earlier lowering write on the same VQ
+        // pass: guest memory already held a passing value, which a CPU write may have put there (rather than a GPU
+        // write of a queue): what the work after the wait reads may have been written by the CPU just before it.
+        bool memory_passed{false};
     };
 
     // Allocates a unique monotonic virtual-queue identifier for a D3D12 CommandQueueObj.
@@ -60,11 +64,15 @@ namespace ame::xbox::d3d12
     // Reads the word from guest memory; an unreadable word does not pass.
     bool memoryWaitPassesNow(const MemoryWait& w) noexcept;
 
-    // True when `va` has been waited on with a non-monotonic comparison (EQUAL, NOT_EQUAL, LESS, LESS_EQUAL), so
-    // producers cut segments after BottomOfPipe writes to `va`.
-    bool isWatchedNonMonotonic(uint64_t va) noexcept;
+    // Whether a producer on `writer_vq` cuts its segment right after writing `va`: when `va` has been waited on with
+    // a non-monotonic comparison (EQUAL, NOT_EQUAL, LESS, LESS_EQUAL), so that the segment's completion matches the
+    // intermediate value landing; or by another VQ, so that its waits chain onto the submitted write (rule 3)
+    // instead of parking until the rest of the producer's list is translated and submitted.
+    bool cutsAfterWrite(uint64_t va, uint64_t writer_vq) noexcept;
+    // How many cuts cutsAfterWrite asked for only because another VQ waits on the address.
+    uint64_t memoryWaitCutsAfterWrites() noexcept;
 
-    // Pre-scans a BottomOfPipe / GPU fence write into the ledger as `snapshotted` when work is enqueued on `vq_id`.
+    // Pre-scans a Write*BitValue*X / GPU fence write into the ledger as `snapshotted` when work is enqueued on `vq_id`.
     uint64_t noteSnapshottedWrite(uint64_t vq_id, uint64_t va, uint64_t value, uint32_t bytes = 8);
     // Marks a previously snapshotted write as `translated` in the segment currently being recorded on its VQ.
     void noteTranslatedWrite(uint64_t entry_id, uint64_t va, bool gpu_write);

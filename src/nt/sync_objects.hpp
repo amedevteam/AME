@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nt/guest_clock.hpp"
 #include "nt/handle_table.hpp"
 #include "nt/nt_types.hpp"
 #include "nt/vfs.hpp"
@@ -34,8 +35,8 @@ namespace ame::nt
         Ntstatus wait(std::optional<int64_t> timeout_100ns);
 
         static uint64_t currentThreadId() noexcept;
-        static std::optional<std::chrono::steady_clock::time_point> computeDeadline(
-            std::optional<int64_t> timeout_100ns) noexcept;
+        // In guest time (guestDeadline): timeouts do not run while guest time is paused.
+        static std::optional<GuestClock::time_point> computeDeadline(std::optional<int64_t> timeout_100ns) noexcept;
 
       protected:
         platform::SyncHandle handle_{platform::kInvalidSyncHandle};
@@ -146,6 +147,10 @@ namespace ame::nt
         void exitCurrentThread(Ntstatus status) noexcept;
 
         void attachOsThread(std::thread t) noexcept { os_thread_ = std::move(t); }
+        // The host thread has returned from its body, so join() does not block. NtTerminateThread marks a thread
+        // exited while its host thread may still be running guest code.
+        void markOsThreadDone() noexcept { os_thread_done_.store(true, std::memory_order_release); }
+        bool osThreadDone() const noexcept { return os_thread_done_.load(std::memory_order_acquire); }
         void join() noexcept;
 
       private:
@@ -161,6 +166,7 @@ namespace ame::nt
 
         std::atomic<Ntstatus> exit_status_{kStatusPending};
         std::atomic<bool> exited_{false};
+        std::atomic<bool> os_thread_done_{false};
         std::thread os_thread_{};
     };
 

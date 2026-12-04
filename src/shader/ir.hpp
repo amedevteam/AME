@@ -701,6 +701,9 @@ namespace ame::shader::ir
         std::vector<BasicBlock> blocks{};
     };
 
+    // The mimg_flag bits of an image_sample* / image_gather4* opcode (0 for other opcodes).
+    uint16_t mimgFlagsOf(gfx10::OpId id) noexcept;
+
     // Conservative: true unless `ins` certainly leaves VGPR `reg` unchanged.
     bool mayWriteVgpr(const Instruction& ins, uint32_t reg) noexcept;
 

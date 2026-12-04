@@ -7,6 +7,7 @@
 #include "xbox/hle_modules.hpp"
 
 #include "common/byte_writer.hpp"
+#include "common/config.hpp"
 #include "nt/vfs.hpp"
 #include "platform/host_file.hpp"
 #include "platform/host_write_tracker.hpp"
@@ -540,6 +541,9 @@ namespace ame::xbox
         {
             DstorageQueueDesc1 desc{};
             std::string name{};
+            // Held by flushQueue from taking a batch until it has run, so batches of one queue run one after
+            // another in submission order (fences only move forward). Taken before `mutex`.
+            std::mutex submit_mutex{};
             std::mutex mutex{};
             std::vector<DsCommand> pending{};
             bool closed{false};
@@ -704,16 +708,7 @@ namespace ame::xbox
             static std::mutex mutex;
             static std::map<uint64_t, uint32_t> counts;
             static uint64_t total = 0;
-            static const std::optional<std::filesystem::path> dump_dir = []() -> std::optional<std::filesystem::path> {
-                const char* v = std::getenv("AME_DSTORAGE_DUMP");
-                if (!v || !*v)
-                {
-                    return std::nullopt;
-                }
-                std::error_code ec;
-                std::filesystem::create_directories(v, ec);
-                return std::filesystem::path(v);
-            }();
+            const std::string& dump_dir = ame::config().xbox.dstorage_dump;
             std::lock_guard lock(mutex);
             const uint32_t n = counts[r.options]++;
             if (n == 0)
@@ -735,13 +730,15 @@ namespace ame::xbox
                              tally.c_str());
             }
             const bool compressed = (r.options & (kOptZlib | kOptBcpackMask)) != 0;
-            if (dump_dir && compressed && n < 64)
+            if (!dump_dir.empty() && compressed && n < 64)
             {
+                std::error_code ec;
+                std::filesystem::create_directories(dump_dir, ec);
                 char name[96];
                 std::snprintf(name, sizeof(name), "%06llX_%02u_%u_%u_%u.bin",
                               static_cast<unsigned long long>(r.options), n, r.source_size, r.intermediate_size,
                               r.destination_size);
-                if (std::FILE* f = std::fopen((*dump_dir / name).string().c_str(), "wb"))
+                if (std::FILE* f = std::fopen((std::filesystem::path(dump_dir) / name).string().c_str(), "wb"))
                 {
                     std::fwrite(src.data(), 1, src.size(), f);
                     std::fclose(f);
@@ -925,6 +922,7 @@ namespace ame::xbox
 
         void flushQueue(DsQueue& q)
         {
+            std::lock_guard submit(q.submit_mutex);
             std::vector<DsCommand> work;
             {
                 std::lock_guard lock(q.mutex);
@@ -1557,20 +1555,8 @@ namespace ame::xbox
 
         Hresult bcpackDecompress(uint32_t bc_index, std::span<const uint8_t> packed, std::span<uint8_t> out)
         {
-            enum class Choice : uint8_t
-            {
-                both,
-                native,
-                dll,
-            };
-            static const Choice which = [] {
-                const char* v = std::getenv("AME_BCPACK_DECODER");
-                if (v && std::strcmp(v, "native") == 0)
-                {
-                    return Choice::native;
-                }
-                return v && std::strcmp(v, "dll") == 0 ? Choice::dll : Choice::both;
-            }();
+            using Choice = BcpackDecoder;
+            const Choice which = ame::config().xbox.bcpack_decoder;
             static std::atomic<uint32_t> native_served{0};
             static std::atomic<uint32_t> dll_served{0};
             if (which != Choice::dll)

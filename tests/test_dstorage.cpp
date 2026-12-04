@@ -9,6 +9,7 @@
 //
 // Usage: test_dstorage <sysroot/Windows/System32/ntdll.dll>. Skips without sysroot or native execution.
 
+#include "check.hpp"
 #include "nt/ldr.hpp"
 #include "nt/runtime.hpp"
 #include "platform/native_exec.hpp"
@@ -19,7 +20,10 @@
 
 #include <zlib.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +32,7 @@
 #include <fstream>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef AME_SEH_WIN64_EXE
@@ -39,18 +44,6 @@ namespace
     namespace ds = ame::xbox::dstorage;
     namespace bcpack = ame::xbox::dstorage::bcpack;
     using ame::xbox::Hresult;
-
-    int g_failures = 0;
-
-#define CHECK(cond)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(cond))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);                                     \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
 
     template <class Ret, class... Args>
     Ret callWin64(uint64_t fn_va, Args... args) noexcept
@@ -805,6 +798,74 @@ namespace
                     kOffset);
     }
 
+    std::vector<ame::xbox::XmemRange> g_remapped;
+
+    // xmem reports the pages whose mapping changed and nothing else: mapping a page again to the frame it shows keeps
+    // it (and is not reported), another frame, an unmap, or a frame freed since are changes.
+    void checkRemapNotifications(const ame::xbox::HleRegistry& reg)
+    {
+        const uint64_t alloc = reg.resolve("xmem.dll", ame::pe::ImportSymbol{.name = "XMemAllocatePhysicalPages"});
+        const uint64_t free_pages = reg.resolve("xmem.dll", ame::pe::ImportSymbol{.name = "XMemFreePhysicalPages"});
+        const uint64_t map = reg.resolve("xmem.dll", ame::pe::ImportSymbol{.name = "XMemMapPhysicalPages"});
+        const uint64_t valloc = reg.resolve("xmem.dll", ame::pe::ImportSymbol{.name = "XMemVirtualAlloc"});
+        constexpr uint64_t kPage = 64 * 1024;
+        constexpr uint32_t kMemReserve = 0x2000;
+        constexpr uint32_t kMem64KPages = 0x20400000;
+        constexpr uint32_t kPageReadWrite = 0x04;
+        std::array<uint64_t, 4> pages{};
+        uint64_t count = pages.size();
+        if (!alloc || !map || !valloc || !callWin64<int32_t>(alloc, uint64_t{0}, &count, pages.data()) ||
+            count != pages.size())
+        {
+            std::fprintf(stderr, "[FAIL] XMemAllocatePhysicalPages\n");
+            ++g_failures;
+            return;
+        }
+        const uint64_t va = callWin64<uint64_t>(valloc, uint64_t{0}, uint64_t{3 * kPage}, kMemReserve | kMem64KPages,
+                                                uint64_t{0}, kPageReadWrite);
+        CHECK(va != 0);
+        if (va == 0)
+        {
+            return;
+        }
+        ame::xbox::xmemSetMappingChangeHook([](const ame::xbox::XmemRange* ranges, size_t n) {
+            g_remapped.insert(g_remapped.end(), ranges, ranges + n);
+        });
+        auto map_pages = [&](uint64_t at, std::array<uint64_t, 3> frames) {
+            g_remapped.clear();
+            CHECK(callWin64<uint64_t>(map, at, uint64_t{frames.size()}, static_cast<const uint64_t*>(frames.data())) ==
+                  at);
+        };
+        auto reported = [](std::initializer_list<ame::xbox::XmemRange> want) {
+            return g_remapped.size() == want.size() &&
+                   std::equal(want.begin(), want.end(), g_remapped.begin(), [](const auto& a, const auto& b) {
+                       return a.va == b.va && a.size == b.size;
+                   });
+        };
+        map_pages(va, {pages[0], pages[1], pages[2]});
+        CHECK(reported({{va, 3 * kPage}}));
+        auto* bytes = reinterpret_cast<uint8_t*>(va);
+        bytes[kPage + 5] = 0x5A;
+        map_pages(va, {pages[0], pages[1], pages[2]});
+        CHECK(reported({}));
+        CHECK(bytes[kPage + 5] == 0x5A);
+        map_pages(va, {pages[0], pages[3], pages[2]});
+        CHECK(reported({{va + kPage, kPage}}));
+        // Freed and allocated again: the same frame number, other contents.
+        uint64_t one = 1;
+        callWin64<int32_t>(free_pages, uint64_t{1}, static_cast<const uint64_t*>(&pages[2]));
+        CHECK(callWin64<int32_t>(alloc, uint64_t{0}, &one, &pages[2]) && one == 1);
+        map_pages(va, {pages[0], pages[3], pages[2]});
+        CHECK(reported({{va + 2 * kPage, kPage}}));
+        g_remapped.clear();
+        CHECK(callWin64<uint64_t>(map, va, uint64_t{3}, static_cast<const uint64_t*>(nullptr)) == va);
+        CHECK(reported({{va, 3 * kPage}}));
+        ame::xbox::xmemSetMappingChangeHook(nullptr);
+        callWin64<int32_t>(free_pages, uint64_t{pages.size()}, static_cast<const uint64_t*>(pages.data()));
+        std::printf("[PASS] xmem mapping changes: unchanged pages kept and not reported, changed, freed and "
+                    "unmapped ones reported\n");
+    }
+
     // The title's path: a file queue reading BCPack streams at an offset.
     void checkFileSource(Harness& h, const std::filesystem::path& dir)
     {
@@ -917,6 +978,61 @@ namespace
         callWin64<int32_t>(close, event);
         std::printf("[PASS] completion: status before/after Submit, fence, EnqueueSetEvent, error event and record, "
                     "cancellation\n");
+    }
+
+    // Records when its Signal starts and returns; with `hold` set, Signal waits for it to clear. No syscalls: it
+    // runs as guest code.
+    std::atomic<uint32_t> g_signal_seq{0};
+
+    struct OrderFence
+    {
+        const uint64_t* vtable;
+        uint64_t value;
+        std::atomic<uint32_t> entered{0};
+        std::atomic<uint32_t> left{0};
+        std::atomic<bool> hold{false};
+    };
+
+    Hresult AME_WINABI orderFenceSignal(OrderFence* self, uint64_t value)
+    {
+        self->entered.store(++g_signal_seq);
+        while (self->hold.load())
+        {
+            __builtin_ia32_pause();
+        }
+        self->value = value;
+        self->left.store(++g_signal_seq);
+        return 0;
+    }
+
+    // Two threads submit one queue: the second batch runs only after the first one, so its fence signal cannot
+    // overtake the first batch's.
+    void checkConcurrentSubmit(Harness& h)
+    {
+        void* q = h.memory_queue;
+        std::array<uint64_t, 11> fence_table{};
+        fence_table[10] = reinterpret_cast<uint64_t>(&orderFenceSignal);
+        OrderFence first{fence_table.data(), 0};
+        OrderFence second{fence_table.data(), 0};
+        first.hold.store(true);
+
+        callWin64<void>(slot(q, 5), q, static_cast<void*>(&first), uint64_t{1});
+        std::thread submit_first([&] { callWin64<void>(slot(q, 6), q); });
+        while (first.entered.load() == 0)
+        {
+            std::this_thread::yield();
+        }
+        callWin64<void>(slot(q, 5), q, static_cast<void*>(&second), uint64_t{2});
+        std::thread submit_second([&] { callWin64<void>(slot(q, 6), q); });
+        // Give the second Submit time to overtake the first batch if it can.
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        CHECK(second.entered.load() == 0);
+        first.hold.store(false);
+        submit_first.join();
+        submit_second.join();
+        CHECK(first.value == 1 && second.value == 2);
+        CHECK(second.entered.load() > first.left.load());
+        std::printf("[PASS] concurrent Submit: one queue's batches run in submission order\n");
     }
 
     bool validBc7Block(const uint8_t* b)
@@ -1168,8 +1284,10 @@ int main(int argc, char** argv)
     checkSwizzledRequests(h);
     checkZlibErrors(h);
     checkPhysical(h, reg);
+    checkRemapNotifications(reg);
     checkFileSource(h, title_dir);
     checkCompletion(h);
+    checkConcurrentSubmit(h);
     checkTitleSamples(h);
 
     for (void* q : {h.memory_queue, h.file_queue})

@@ -163,6 +163,8 @@ static void async_completion(XAsyncBlock* block)
     g_completion_ran += 1;
 }
 
+static int spin_until(volatile uint32_t* value, uint32_t expected);
+
 // XAsyncRun on a manual queue: work and completion only happen when the title dispatches each port.
 static uint32_t test_xasync(void)
 {
@@ -225,12 +227,14 @@ static uint32_t test_xasync(void)
         return 0x19;
     }
 
-    // The default process queue dispatches on thread-pool workers (guest threads).
+    // The default process queue dispatches on thread-pool workers (guest threads). A call without payload may
+    // answer XAsyncGetStatus(wait) before its completion callback has run (xasyncgetstatus.md).
     XAsyncBlock pooled;
     memset(&pooled, 0, sizeof(pooled));
     pooled.callback = async_completion;
     if (((run_fn)SLOT(tq, 0x30))(tq, &pooled, async_work) != 0 ||
-        ((get_status_fn)SLOT(tq, 0x18))(tq, &pooled, 1 /*wait*/) != 0 || g_work_ran != 0x12 || g_completion_ran != 2)
+        ((get_status_fn)SLOT(tq, 0x18))(tq, &pooled, 1 /*wait*/) != 0 || g_work_ran != 0x12 ||
+        !spin_until(&g_completion_ran, 2))
     {
         return 0x1A;
     }
@@ -375,6 +379,61 @@ static void recording_completion(XAsyncBlock* block)
 {
     (void)block;
     trace(0x20u);
+}
+
+// Waits on its own call from inside the completion callback, then frees the block (poisoned here), the way GTA 6's
+// XAsyncRun wrapper releases its op. A block with a context consumes its payload first.
+static volatile HRESULT g_self_wait_status = 1;
+
+static void self_wait_completion(XAsyncBlock* block)
+{
+    uint32_t value = 0;
+    if (block->context &&
+        ((get_result_fn)SLOT(g_tq, 0x58))(g_tq, block, kProviderIdentity, sizeof(value), &value, 0) != 0)
+    {
+        g_self_wait_status = 2;
+        return;
+    }
+    g_self_wait_status = ((get_status_fn)SLOT(g_tq, 0x18))(g_tq, block, 1 /*wait*/);
+    memset(block, 0xCD, sizeof(*block));
+}
+
+// Waits on its own call before fetching its payload: the call is still registered then, so the wait must not
+// block on this very callback.
+static volatile HRESULT g_wait_then_fetch_status = 1;
+
+static void wait_then_fetch_completion(XAsyncBlock* block)
+{
+    uint32_t value = 0;
+    const HRESULT status = ((get_status_fn)SLOT(g_tq, 0x18))(g_tq, block, 1 /*wait*/);
+    if (status != 0 ||
+        ((get_result_fn)SLOT(g_tq, 0x58))(g_tq, block, kProviderIdentity, sizeof(value), &value, 0) != 0 ||
+        value != 0xC0FFEEu)
+    {
+        g_wait_then_fetch_status = status != 0 ? status : 2;
+        return;
+    }
+    g_wait_then_fetch_status = 0;
+    memset(block, 0xCD, sizeof(*block));
+}
+
+static void reuse_completion(XAsyncBlock* block)
+{
+    (void)block;
+    trace(0x30u);
+}
+
+static int block_poisoned(const XAsyncBlock* block)
+{
+    const uint8_t* bytes = (const uint8_t*)block;
+    for (size_t i = 0; i < sizeof(*block); ++i)
+    {
+        if (bytes[i] != 0xCD)
+        {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static uint32_t test_xasync_rules(void)
@@ -558,6 +617,65 @@ static uint32_t test_xasync_rules(void)
         ((get_status_fn)SLOT(g_tq, 0x18))(g_tq, &b, 0) != 0 || g_work_ran != 1)
     {
         return 0x18;
+    }
+
+    // Once a call has nothing left to fetch, XAsyncGetStatus(wait) from its own completion callback answers at
+    // once, and the runtime does not write the block after the callback returned.
+    memset(&b, 0, sizeof(b));
+    b.queue = base;
+    b.callback = self_wait_completion;
+    g_self_wait_status = 1;
+    if (((run_fn)SLOT(g_tq, 0x30))(g_tq, &b, async_work) != 0 || !TQ_DISPATCH(base, 0) || !TQ_DISPATCH(base, 1) ||
+        g_self_wait_status != 0 || !block_poisoned(&b))
+    {
+        return 0x21;
+    }
+    memset(&b, 0, sizeof(b));
+    b.queue = base;
+    b.context = (void*)1;
+    b.callback = self_wait_completion;
+    g_self_wait_status = 1;
+    if (((begin_fn)SLOT(g_tq, 0x38))(g_tq, &b, (void*)1, kProviderIdentity, "p", recording_provider) != 0 ||
+        !TQ_DISPATCH(base, 0) || !TQ_DISPATCH(base, 1) || g_self_wait_status != 0 || !block_poisoned(&b))
+    {
+        return 0x22;
+    }
+    memset(&b, 0, sizeof(b));
+    b.queue = base;
+    b.context = (void*)1;
+    b.callback = wait_then_fetch_completion;
+    g_wait_then_fetch_status = 1;
+    if (((begin_fn)SLOT(g_tq, 0x38))(g_tq, &b, (void*)1, kProviderIdentity, "p", recording_provider) != 0 ||
+        !TQ_DISPATCH(base, 0) || !TQ_DISPATCH(base, 1) || g_wait_then_fetch_status != 0 || !block_poisoned(&b))
+    {
+        return 0x23;
+    }
+
+    // A call without payload leaves the block to the title as soon as it reports its final status. The title may
+    // reuse it before the completion callback was dispatched; that callback is still the one the call began with.
+    memset(&b, 0, sizeof(b));
+    b.queue = base;
+    b.callback = recording_completion;
+    g_trace_len = 0;
+    if (((run_fn)SLOT(g_tq, 0x30))(g_tq, &b, async_work) != 0 || !TQ_DISPATCH(base, 0) ||
+        ((get_status_fn)SLOT(g_tq, 0x18))(g_tq, &b, 0) != 0)
+    {
+        return 0x24;
+    }
+    memset(&b, 0, sizeof(b));
+    b.queue = base;
+    b.callback = reuse_completion;
+    if (((run_fn)SLOT(g_tq, 0x30))(g_tq, &b, async_work) != 0 || !TQ_DISPATCH(base, 1) || !TQ_DISPATCH(base, 0) ||
+        !TQ_DISPATCH(base, 1) || TQ_DISPATCH(base, 1))
+    {
+        return 0x25;
+    }
+    {
+        const uint32_t expected[] = {0x20, 0x30};
+        if (!trace_is(expected, 2))
+        {
+            return 0x26;
+        }
     }
     ((close_queue_fn)SLOT(g_tq, 0x88))(g_tq, base);
 
@@ -1208,6 +1326,24 @@ static void gi_on_device(uint64_t token, void* context, void* device, uint64_t t
     g_gi_connects = n + 1;
 }
 
+// Unregisters itself from inside its first invocation, which comes from blocking enumeration on the registering
+// thread.
+static void* g_gi_self;
+static volatile uint32_t g_gi_self_calls;
+static volatile uint32_t g_gi_self_unregistered;
+
+static void gi_unregister_self(uint64_t token, void* context, void* device, uint64_t timestamp,
+                               uint32_t current_status, uint32_t previous_status)
+{
+    (void)context;
+    (void)device;
+    (void)timestamp;
+    (void)current_status;
+    (void)previous_status;
+    g_gi_self_calls = g_gi_self_calls + 1;
+    g_gi_self_unregistered = ((gi_unregister_fn)SLOT(g_gi_self, 0x68))(g_gi_self, token, ~0ull);
+}
+
 // The host injects one gamepad (neutral reading, then A+X with the left stick half right and the right trigger at a
 // quarter), and hot-plugs a second one once it sees the rumble request this sends.
 static uint32_t test_gameinput_gamepad(void* gi)
@@ -1329,6 +1465,21 @@ static uint32_t test_gameinput_gamepad(void* gi)
     {
         return 0x72;
     }
+
+    // Both pads are connected, but the callback is gone after its first invocation, and unregistering itself from
+    // inside it returns at once.
+    g_gi_self = gi;
+    token = 0;
+    if (((gi_register_device_callback_fn)SLOT(gi, 0x48))(gi, 0, GI_KIND_GAMEPAD, GI_DEVICE_CONNECTED,
+                                                         GI_BLOCKING_ENUMERATION, 0, gi_unregister_self, &token) != 0 ||
+        token == 0)
+    {
+        return 0x75;
+    }
+    if (g_gi_self_calls != 1 || !g_gi_self_unregistered)
+    {
+        return 0x76;
+    }
     return 0;
 }
 
@@ -1430,6 +1581,179 @@ static uint32_t test_runtime_slots(void)
     {
         return 0x65;
     }
+    return 0;
+}
+
+// XStore.h: an offline console owning the full game (test_pe_exec sets StoreId 9NL3WWNZLZZN) and no add-ons.
+static const GUID kStoreProvider = {0x0dd112ac, 0x7c24, 0x448c, {0xb9, 0x2b, 0x39, 0x60, 0xfb, 0x5b, 0xd3, 0x0c}};
+static const GUID kStoreIid = {0xb09d803c, 0x2414, 0x4a05, {0x82, 0xc6, 0x66, 0xdf, 0xdc, 0x9e, 0x9a, 0x44}};
+static const GUID kStoreDurablesIid = {0x2d42fea5, 0xe71d, 0x4b76, {0x97, 0xcd, 0xc5, 0x0a, 0xfb, 0xb3, 0xae, 0x5d}};
+
+typedef struct
+{
+    char skuStoreId[18];
+    _Bool isActive;
+    _Bool isTrialOwnedByThisUser;
+    _Bool isDiscLicense;
+    _Bool isTrial;
+    uint32_t trialTimeRemainingInSeconds;
+    char trialUniqueId[64];
+    int64_t expirationDate;
+} XStoreGameLicense;
+_Static_assert(sizeof(XStoreGameLicense) == 104, "XStoreGameLicense layout");
+
+typedef HRESULT (*store_create_context_fn)(void* self, void* user, void** context);
+typedef void (*store_close_fn)(void* self, void* handle);
+typedef HRESULT (*store_context_async_fn)(void* self, void* context, XAsyncBlock* block);
+typedef HRESULT (*store_license_result_fn)(void* self, XAsyncBlock* block, XStoreGameLicense* license);
+typedef HRESULT (*store_count_result_fn)(void* self, XAsyncBlock* block, uint32_t* count);
+typedef HRESULT (*store_products_async_fn)(void* self, void* context, uint32_t kinds, uint32_t per_page,
+                                           XAsyncBlock* block);
+typedef HRESULT (*store_handle_result_fn)(void* self, XAsyncBlock* block, void** handle);
+typedef HRESULT (*store_enumerate_fn)(void* self, void* query, void* context, _Bool (*cb)(const void*, void*));
+typedef _Bool (*store_query_bool_fn)(void* self, void* handle);
+typedef HRESULT (*store_string_async_fn)(void* self, void* context, const char* id, XAsyncBlock* block);
+typedef HRESULT (*store_package_id_fn)(void* self, const char* store_id, size_t size, char* buffer);
+typedef HRESULT (*store_register_fn)(void* self, void* handle, void* queue, void* context, void (*cb)(void*),
+                                     uint64_t* token);
+typedef _Bool (*store_unregister_fn)(void* self, void* handle, uint64_t token, _Bool wait);
+typedef HRESULT (*store_consumable_result_fn)(void* self, XAsyncBlock* block, uint32_t* quantity);
+
+static volatile uint32_t g_store_products_seen;
+
+static _Bool store_product_callback(const void* product, void* context)
+{
+    (void)product;
+    (void)context;
+    g_store_products_seen++;
+    return 1;
+}
+
+static void store_license_changed(void* context)
+{
+    (void)context;
+}
+
+static uint32_t test_store(void)
+{
+    void* tq = 0;
+    void* store = 0;
+    void* durables = 0;
+    void* context = 0;
+    if (QueryApiImpl(&kTaskQueueProvider, &kTaskQueueProvider, &tq) != 0 ||
+        QueryApiImpl(&kStoreProvider, &kStoreIid, &store) != 0 || !store ||
+        QueryApiImpl(&kStoreProvider, &kStoreDurablesIid, &durables) != 0 || !durables ||
+        ((store_create_context_fn)SLOT(store, 0x18))(store, local_user_handle(), &context) != 0 || !context)
+    {
+        return 0x80;
+    }
+
+    // XStoreQueryGameLicenseAsync / Result: a full, active, non-trial license for the game's own SKU.
+    XAsyncBlock b;
+    memset(&b, 0, sizeof(b));
+    XStoreGameLicense license;
+    memset(&license, 0xCC, sizeof(license));
+    static const char kSku[] = "9NL3WWNZLZZN/0010";
+    static const uint8_t kZero[64];
+    if (((store_context_async_fn)SLOT(store, 0xE0))(store, context, &b) != 0 ||
+        ((get_status_fn)SLOT(tq, 0x18))(tq, &b, 1) != 0 ||
+        ((store_license_result_fn)SLOT(store, 0xE8))(store, &b, &license) != 0)
+    {
+        return 0x81;
+    }
+    if (!bytes_equal(license.skuStoreId, kSku, sizeof(kSku)) || !license.isActive || license.isTrial ||
+        license.isTrialOwnedByThisUser || license.isDiscLicense || license.trialTimeRemainingInSeconds != 0 ||
+        !bytes_equal(license.trialUniqueId, kZero, sizeof(license.trialUniqueId)) || license.expirationDate != 0)
+    {
+        return 0x82;
+    }
+
+    // No add-on licenses, and entitled-product queries come back empty with no more pages.
+    memset(&b, 0, sizeof(b));
+    uint32_t count = 7;
+    if (((store_context_async_fn)SLOT(store, 0xF0))(store, context, &b) != 0 ||
+        ((get_status_fn)SLOT(tq, 0x18))(tq, &b, 1) != 0 ||
+        ((store_count_result_fn)SLOT(store, 0xF8))(store, &b, &count) != 0 || count != 0)
+    {
+        return 0x83;
+    }
+    memset(&b, 0, sizeof(b));
+    void* query = 0;
+    if (((store_products_async_fn)SLOT(store, 0x48))(store, context, 0x1F, 25, &b) != 0 ||
+        ((get_status_fn)SLOT(tq, 0x18))(tq, &b, 1) != 0 ||
+        ((store_handle_result_fn)SLOT(store, 0x50))(store, &b, &query) != 0 || !query ||
+        ((store_enumerate_fn)SLOT(store, 0x78))(store, query, 0, store_product_callback) != 0 ||
+        g_store_products_seen != 0 || ((store_query_bool_fn)SLOT(store, 0x80))(store, query))
+    {
+        return 0x84;
+    }
+    ((store_close_fn)SLOT(store, 0x98))(store, query);
+
+    // The game's own package is licensed; a package that is not installed has no identifier.
+    memset(&b, 0, sizeof(b));
+    void* package_license = 0;
+    if (((store_string_async_fn)SLOT(store, 0xA0))(store, context, "7952987A", &b) != 0 ||
+        ((get_status_fn)SLOT(tq, 0x18))(tq, &b, 1) != 0 ||
+        ((store_handle_result_fn)SLOT(store, 0xA8))(store, &b, &package_license) != 0 || !package_license ||
+        !((store_query_bool_fn)SLOT(store, 0xB0))(store, package_license))
+    {
+        return 0x85;
+    }
+    const HRESULT kNoPackageIdentifier = (HRESULT)0x89245208;
+    memset(&b, 0, sizeof(b));
+    void* other = (void*)1;
+    if (((store_string_async_fn)SLOT(store, 0xA0))(store, context, "NotInstalled", &b) != 0 ||
+        ((get_status_fn)SLOT(tq, 0x18))(tq, &b, 1) != kNoPackageIdentifier ||
+        ((store_handle_result_fn)SLOT(store, 0xA8))(store, &b, &other) != kNoPackageIdentifier || other != 0)
+    {
+        return 0x86;
+    }
+
+    // License events register but never fire.
+    uint64_t token = 0;
+    if (((store_register_fn)SLOT(store, 0x210))(store, context, tq, 0, store_license_changed, &token) != 0 ||
+        token == 0 || !((store_unregister_fn)SLOT(store, 0x218))(store, context, token, 0) ||
+        ((store_register_fn)SLOT(store, 0x220))(store, package_license, tq, 0, store_license_changed, &token) !=
+            0 ||
+        !((store_unregister_fn)SLOT(store, 0x228))(store, package_license, token, 0))
+    {
+        return 0x87;
+    }
+    ((store_close_fn)SLOT(store, 0xB8))(store, package_license);
+
+    // XStoreQueryPackageIdentifier maps only the game's StoreId.
+    char package[33];
+    if (((store_package_id_fn)SLOT(store, 0x208))(store, "9NL3WWNZLZZN", sizeof(package), package) != 0 ||
+        !bytes_equal(package, "7952987A", 9) ||
+        ((store_package_id_fn)SLOT(store, 0x208))(store, "9OTHERPRODUC", sizeof(package), package) !=
+            (HRESULT)0x80070057)
+    {
+        return 0x88;
+    }
+
+    // Durables without a package (through the second interface) are not owned.
+    memset(&b, 0, sizeof(b));
+    void* durable_license = 0;
+    if (((store_string_async_fn)SLOT(durables, 0x238))(durables, context, "9DURABLEADDON", &b) != 0 ||
+        ((get_status_fn)SLOT(tq, 0x18))(tq, &b, 1) != 0 ||
+        ((store_handle_result_fn)SLOT(durables, 0x240))(durables, &b, &durable_license) != 0 || !durable_license ||
+        ((store_query_bool_fn)SLOT(store, 0xB0))(store, durable_license))
+    {
+        return 0x89;
+    }
+    ((store_close_fn)SLOT(store, 0xB8))(store, durable_license);
+
+    // Store-service calls complete with E_GAMESTORE_NETWORK_ERROR.
+    const HRESULT kNetworkError = (HRESULT)0x89245301;
+    memset(&b, 0, sizeof(b));
+    uint32_t quantity = 0;
+    if (((store_string_async_fn)SLOT(store, 0x108))(store, context, "9CONSUMABLE1", &b) != 0 ||
+        ((get_status_fn)SLOT(tq, 0x18))(tq, &b, 1) != kNetworkError ||
+        ((store_consumable_result_fn)SLOT(store, 0x110))(store, &b, &quantity) != kNetworkError)
+    {
+        return 0x8A;
+    }
+    ((store_close_fn)SLOT(store, 0x20))(store, context);
     return 0;
 }
 
@@ -1832,6 +2156,10 @@ uint64_t main_entry(uint64_t expected_teb, uint64_t expected_peb, uint64_t unuse
     if (rc == 0)
     {
         rc = test_runtime_slots();
+    }
+    if (rc == 0)
+    {
+        rc = test_store();
     }
     if (rc == 0)
     {

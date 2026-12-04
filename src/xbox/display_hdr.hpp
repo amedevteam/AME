@@ -2,6 +2,7 @@
 
 // HDR output: XDisplayTryEnableHdrMode and the presenter's HDR setup (AME_HDR, AME_HDR_LUMINANCE).
 
+#include "common/config.hpp"
 #include "platform/host_window.hpp"
 
 #include <optional>
@@ -9,12 +10,7 @@
 
 namespace ame::xbox
 {
-    enum class HdrMode
-    {
-        automatic,
-        off,
-        on,
-    };
+    using ame::HdrMode;
 
     // XDisplayHdrModeInfo (XDisplay.h)
     struct HdrLuminance
@@ -40,8 +36,6 @@ namespace ame::xbox
         HdrLuminance luminance{kDefaultHdrLuminance};
     };
 
-    // Null or unparsable means off.
-    HdrMode parseHdrMode(const char* value) noexcept;
     // "min,max[,max_full_frame]"; max_full_frame defaults to max. Nullopt when malformed or not 0 <= min < max.
     std::optional<HdrLuminance> parseHdrLuminance(std::string_view value) noexcept;
 

@@ -1,5 +1,8 @@
 #include "apps/dev/diff_graphics.hpp"
+#include "apps/dev/diff_rt.hpp"
 #include "apps/dev/diff_shaders.hpp"
+#include "apps/dev/time_shaders.hpp"
+#include "apps/dev/replay_bink.hpp"
 #include "apps/dev/shader_archive.hpp"
 #include "apps/dev/validate_shaders.hpp"
 #include "common/pe_image.hpp"
@@ -48,6 +51,9 @@ namespace
                      "  validate-shaders [paths]   Batch compile native programs to SPIR-V + spirv-val failure census\n"
                      "  diff-shaders <rpf>         Run compute programs wave-emulated and per thread, compare outputs\n"
                      "  diff-graphics <rpf>        Draw pixel shaders translated by the emitter and the IR, compare\n"
+                     "  diff-rt <rpf> --name S     Run RT compute programs emulated and lifted on synthetic scenes\n"
+                     "  time-shaders <rpf> --name S  GPU time of compute programs over host and device-local buffers\n"
+                     "  replay-bink --ps <spv>     Draw the Bink YUV->RGB pass as the runtime does; check chroma rows\n"
 #ifdef AME_HAS_BENCH_SHADERS
                      "  bench-shaders [paths]      SPIR-V optimizer size/time and driver compile cost per program\n"
 #endif
@@ -724,9 +730,24 @@ int main(int argc, char** argv)
         return ame::dev::cmdDiffShaders(argc, argv);
     }
 
+    if (cmd == "time-shaders")
+    {
+        return ame::dev::cmdTimeShaders(argc, argv);
+    }
+
+    if (cmd == "diff-rt")
+    {
+        return ame::dev::cmdDiffRt(argc, argv);
+    }
+
     if (cmd == "diff-graphics")
     {
         return ame::dev::cmdDiffGraphics(argc, argv);
+    }
+
+    if (cmd == "replay-bink")
+    {
+        return ame::dev::cmdReplayBink(argc, argv);
     }
 
 #ifdef AME_HAS_BENCH_SHADERS

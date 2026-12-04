@@ -4,6 +4,7 @@
 
 #include "xbox/hle_com.hpp"
 #include "xbox/hle_modules.hpp"
+#include "nt/guest_clock.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -293,6 +294,9 @@ namespace ame::xbox
             void* context{};
             DeviceCallbackFn fn{};
             bool stopped{false};
+            // The thread running this callback right now, if any. The dispatcher and a blocking enumeration on the
+            // registering thread can run different callbacks at once, so this is per callback.
+            std::thread::id invoking{};
             // Status last reported per device; a callback fires when the masked status changes.
             std::unordered_map<GiDevice*, uint32_t> reported{};
         };
@@ -305,8 +309,8 @@ namespace ame::xbox
             std::mutex callback_mutex{};
             std::condition_variable callback_cv{};
             std::vector<std::shared_ptr<DeviceCallback>> callbacks{};
-            uint64_t in_flight_token{0};
-            std::thread::id dispatcher_thread{};
+            // Callbacks in their blocking enumeration: not dispatched yet, but Stop/Unregister reach them.
+            std::vector<std::shared_ptr<DeviceCallback>> enumerating{};
             bool dispatcher_running{false};
             bool shutting_down{false};
             bool rescan{false};
@@ -603,9 +607,19 @@ namespace ame::xbox
             return (kind & gi::toGameinputKind(r.snap.kind)) ? r.snap.sequence : 0;
         }
 
+        // Input timestamps as the title sees them: in guest time, which stands still while the runtime pauses it,
+        // so they stay comparable with its QueryPerformanceCounter. A reading taken before a pause ends up shifted
+        // by the whole pause; history is only half a second.
+        uint64_t guestInputUs(uint64_t host_us)
+        {
+            const auto lag_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(nt::guestTimeLag()).count());
+            return host_us - std::min(host_us, lag_us);
+        }
+
         uint64_t AME_WINABI reading_get_timestamp(SelfT self)
         {
-            return reading(self).snap.timestamp_us;
+            return guestInputUs(reading(self).snap.timestamp_us);
         }
 
         void AME_WINABI reading_get_device(SelfT self, void** device)
@@ -910,16 +924,16 @@ namespace ame::xbox
                         continue;
                     }
                     it->second = status;
-                    st.in_flight_token = cb->token;
+                    cb->invoking = std::this_thread::get_id();
                 }
                 AME_LOG_DEBUG("gameinput", "Device callback %llu: %s (kind 0x%X) status 0x%X -> 0x%X",
                               static_cast<unsigned long long>(cb->token), d->name.c_str(), d->info.supported_input,
                               previous, status);
-                callGuest(cb->fn, cb->token, cb->context, static_cast<void*>(d), platform::inputTimestampUs(),
-                           status, previous);
+                callGuest(cb->fn, cb->token, cb->context, static_cast<void*>(d),
+                          guestInputUs(platform::inputTimestampUs()), status, previous);
                 {
                     std::lock_guard lock(st.callback_mutex);
-                    st.in_flight_token = 0;
+                    cb->invoking = {};
                 }
                 st.callback_cv.notify_all();
             }
@@ -928,10 +942,6 @@ namespace ame::xbox
         uint64_t AME_WINABI dispatcher_main(void*)
         {
             auto& st = state();
-            {
-                std::lock_guard lock(st.callback_mutex);
-                st.dispatcher_thread = std::this_thread::get_id();
-            }
             uint64_t generation = ~0ull;
             for (;;)
             {
@@ -979,7 +989,6 @@ namespace ame::xbox
             {
                 std::lock_guard lock(st.callback_mutex);
                 st.dispatcher_running = false;
-                st.dispatcher_thread = {};
             }
             st.callback_cv.notify_all();
             return 0;
@@ -1026,7 +1035,7 @@ namespace ame::xbox
 
         uint64_t AME_WINABI gi_get_current_timestamp(SelfT)
         {
-            return platform::inputTimestampUs();
+            return guestInputUs(platform::inputTimestampUs());
         }
 
         Hresult AME_WINABI gi_get_current_reading(SelfT, uint32_t kind, void* device, void** reading)
@@ -1167,15 +1176,24 @@ namespace ame::xbox
                     cb->reported[d] = deviceStatus(*d);
                 }
             }
-            else if (enumeration == gi::kBlockingEnumeration)
+            auto& st = state();
+            if (enumeration == gi::kBlockingEnumeration)
             {
+                {
+                    std::lock_guard lock(st.callback_mutex);
+                    st.enumerating.push_back(cb);
+                }
                 deliverDeviceChanges(cb, devices);
             }
 
-            auto& st = state();
             {
                 std::lock_guard lock(st.callback_mutex);
-                st.callbacks.push_back(cb);
+                std::erase(st.enumerating, cb);
+                // A callback can stop or unregister itself from its blocking enumeration (it is handed its token).
+                if (!cb->stopped)
+                {
+                    st.callbacks.push_back(cb);
+                }
                 // Hot-plug only happens through the hub; without one there is nothing to watch.
                 if (hub())
                 {
@@ -1200,37 +1218,42 @@ namespace ame::xbox
             return handOutToken(token);
         }
 
+        // Caller holds callback_mutex. Marks the token's callback stopped and returns it.
+        std::shared_ptr<DeviceCallback> stopCallbackLocked(GameinputState& st, uint64_t token)
+        {
+            for (const auto* list : {&st.callbacks, &st.enumerating})
+            {
+                for (const auto& cb : *list)
+                {
+                    if (cb->token == token)
+                    {
+                        cb->stopped = true;
+                        return cb;
+                    }
+                }
+            }
+            return nullptr;
+        }
+
         void AME_WINABI gi_stop_callback(SelfT, uint64_t token)
         {
             auto& st = state();
             std::lock_guard lock(st.callback_mutex);
-            for (auto& cb : st.callbacks)
-            {
-                if (cb->token == token)
-                {
-                    cb->stopped = true;
-                }
-            }
+            (void)stopCallbackLocked(st, token);
         }
 
         bool AME_WINABI gi_unregister_callback(SelfT, uint64_t token, uint64_t timeout_us)
         {
             auto& st = state();
             std::unique_lock lock(st.callback_mutex);
-            for (auto& cb : st.callbacks)
-            {
-                if (cb->token == token)
-                {
-                    cb->stopped = true;
-                }
-            }
-            std::erase_if(st.callbacks, [&](const auto& cb) { return cb->token == token; });
+            const auto cb = stopCallbackLocked(st, token);
+            std::erase_if(st.callbacks, [&](const auto& c) { return c->token == token; });
             // Wait for an in-flight invocation unless we are inside it (a callback unregistering itself).
-            if (st.in_flight_token != token || st.dispatcher_thread == std::this_thread::get_id())
+            if (!cb || cb->invoking == std::thread::id{} || cb->invoking == std::this_thread::get_id())
             {
                 return true;
             }
-            auto done = [&] { return st.in_flight_token != token; };
+            auto done = [&] { return cb->invoking == std::thread::id{}; };
             if (timeout_us == ~0ull)
             {
                 st.callback_cv.wait(lock, done);

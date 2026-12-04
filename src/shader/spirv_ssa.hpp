@@ -26,6 +26,6 @@ namespace ame::shader
                                                                     std::string* error = nullptr,
                                                                     SsaPromoteStats* stats = nullptr);
 
-    // AME_SHADER_SSA=0 keeps registers as Function variables (for comparisons); read once.
+    // AME_SHADER_SSA=0 keeps registers as Function variables (for comparisons).
     bool ssaPromotionEnabled();
 } // namespace ame::shader

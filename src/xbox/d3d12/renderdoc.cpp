@@ -1,5 +1,6 @@
 #include "xbox/d3d12/renderdoc.hpp"
 
+#include "common/config.hpp"
 #include "common/log.hpp"
 #include "platform/host_library.hpp"
 
@@ -78,8 +79,8 @@ namespace ame::xbox::d3d12
         {
             return true;
         }
-        const char* where = std::getenv("AME_RENDERDOC");
-        if (!where || !*where)
+        const std::string& where = ame::config().debug.renderdoc;
+        if (where.empty())
         {
             return false;
         }
@@ -114,20 +115,13 @@ namespace ame::xbox::d3d12
         // Its crash handler would take the signals the runtime uses for guest exceptions.
         s.api->unload_crash_handler();
         // RenderDoc's default template lands in the temp dir; captures hold whole 4K targets and imported memory.
-        if (const char* dir = std::getenv("AME_RENDERDOC_CAPTURE_DIR"); dir && *dir)
+        if (const std::string& dir = ame::config().debug.renderdoc_capture_dir; !dir.empty())
         {
             const std::string capture_template = (std::filesystem::path(dir) / "ame").string();
             s.api->set_capture_file_path_template(capture_template.c_str());
         }
-        if (const char* frames = std::getenv("AME_RENDERDOC_CAPTURE"))
-        {
-            char* end = nullptr;
-            s.first = std::strtoull(frames, &end, 10);
-            if (end && *end == '+')
-            {
-                s.count = std::max<uint64_t>(1, std::strtoull(end + 1, nullptr, 10));
-            }
-        }
+        s.first = ame::config().debug.renderdoc_capture.first;
+        s.count = ame::config().debug.renderdoc_capture.count;
         AME_LOG_INFO("d3d12_xs", "RenderDoc loaded from %s (attach with qrenderdoc%s)", path.string().c_str(),
                      s.first ? ", AME_RENDERDOC_CAPTURE set" : "");
         return true;

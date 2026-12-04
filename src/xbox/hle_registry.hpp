@@ -60,6 +60,7 @@ namespace ame::xbox
         uint64_t pls_size_bytes{0};           // MicrosoftGame.config PersistentLocalStorage/SizeMB
         std::string package_root{"G:\\"};     // Mounted package (title install) as the guest sees it
         std::string package_identifier{};     // XPackageGetCurrentProcessPackageIdentifier
+        std::string store_id{};               // MicrosoftGame.config StoreId: the game license SKU's product
         uint32_t title_id{0};                 // XGameGetXboxTitleId
         uint64_t title_image_base{0};         // Scanned for the exported __XMemAllocationHooks__
         platform::InputHub* input{nullptr};  // GameInput devices and readings; null means no devices attached
@@ -87,6 +88,9 @@ namespace ame::xbox
         void registerExport(std::string_view dll, std::string_view symbol, uint64_t fn_addr, uint16_t ordinal = 0);
         // Export forwarded by ntdll's loader, e.g. ("advapi32.dll", "RegCloseKey", "kernelbase.RegCloseKey").
         void registerForwarder(std::string_view dll, std::string_view symbol, std::string_view forwarder);
+        // An HLE DLL that shadows a package DLL keeps the original reachable as `alias` (mounted next to the
+        // synthesized images), so handlers can load it and call through to the code the title shipped.
+        void keepPackageOriginal(std::string_view dll, std::string_view alias);
         // A system DLL GameOS ships but the sysroot lacks. Imported names no module implements are forwarded to
         // the first of `forward_hosts` (sysroot DLLs such as "kernelbase.dll") that exports them, and get logging
         // stubs otherwise.
@@ -128,6 +132,7 @@ namespace ame::xbox
             std::unordered_map<std::string, uint16_t> ordinal_of{};
             std::unordered_map<std::string, std::string> forwarders{};
             std::vector<std::string> forward_hosts{};
+            std::string package_original_alias{};
         };
 
         static std::string lower(std::string_view s);

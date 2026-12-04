@@ -184,8 +184,48 @@ namespace ame::xbox::d3d12
             {
                 return;
             }
-            // UMA and identical descs: the resource is its memory, whatever the layout.
-            record(self, {.op = Cmd::Kind::copy_buffer, .a = dst->va, .b = src->va, .size = std::min(dst->size, src->size)});
+            if (dst->desc.dimension == kResourceDimensionBuffer || src->desc.dimension == kResourceDimensionBuffer)
+            {
+                // UMA: the buffer is its memory.
+                const uint64_t bytes = std::min(dst->size, src->size);
+                record(self, {.op = Cmd::Kind::copy_buffer, .a = dst->va, .b = src->va, .size = bytes});
+                return;
+            }
+            // A texture's contents live in its shadow image once the GPU wrote it, and a copy of guest memory would
+            // neither read the source's nor reach the destination's (a cleared texture copied over one the title
+            // resets each frame stayed stale). Copy every subresource between the images instead.
+            const ResourceDesc& r = dst->desc;
+            const uint32_t mips = std::max<uint32_t>(1, r.mip_levels);
+            const uint32_t layers =
+                r.dimension == kResourceDimensionTexture3D ? 1u : std::max<uint32_t>(1, r.depth_or_array_size);
+            const uint32_t planes = (dxgiFormat(r.format).flags & kFormatStencil) ? 2u : 1u;
+            const uint32_t count = mips * layers * planes;
+            std::vector<TextureCopyPayload> copies(count);
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                TextureCopyPayload& p = copies[i];
+                TextureCopyLocation d{};
+                d.resource = reinterpret_cast<uint64_t>(dst);
+                d.type = kTextureCopySubresourceIndex;
+                d.subresource_index = i;
+                TextureCopyLocation s = d;
+                s.resource = reinterpret_cast<uint64_t>(src);
+                p.dst = {dst->va, dst->desc, d};
+                p.src = {src->va, src->desc, s};
+            }
+            std::lock_guard lock(self->record_mutex);
+            if (!self->open)
+            {
+                return;
+            }
+            for (const TextureCopyPayload& p : copies)
+            {
+                Cmd c{.op = Cmd::Kind::copy_texture};
+                c.data_offset = static_cast<uint32_t>(self->stream->data.size());
+                const auto* bytes = reinterpret_cast<const uint8_t*>(&p);
+                self->stream->data.insert(self->stream->data.end(), bytes, bytes + sizeof(p));
+                recordLocked(self, c);
+            }
         }
 
         void AME_WINABI list_copy_resource_x(CommandListObj* self, ResourceObj* dst, ResourceObj* src,
@@ -680,22 +720,98 @@ namespace ame::xbox::d3d12
                           .size = count_buffer ? count_buffer->va + count_offset : 0});
         }
 
+        // D3D12XBOX_WRITE_VALUE_BOP_FLAG_GPU_TIMESTAMP / _SYSTEM_TIMESTAMP, also the Cmd::index encoding.
+        constexpr uint32_t kBopTimestampFlags = 0x3;
+        // D3D12XBOX_WRITE_VALUE_TOP_FLAG_GPU_TIMESTAMP (0x4) / _SYSTEM_TIMESTAMP (0x8).
+        constexpr uint32_t kTopTimestampFlags = 0xC;
+        // Undocumented TOP flag the driver accepts (xgs12_pc_xs.dll Write32BitValueTopOfPipeX 0x1800503c0): WRITE_DATA
+        // DST_SEL = GDS, so Destination is a GDS offset rather than memory.
+        constexpr uint32_t kTopFlagGds = 0x100;
+        constexpr uint32_t kShaderStagePixel = 4; // D3D12XBOX_SHADER_STAGE_PIXEL
+
+        // One Write*BitValue*X. `timestamp` is in the BOP encoding and only kept for 64-bit writes: a 32-bit write
+        // with a timestamp flag is an API error the driver reports and then writes Value.
+        void recordWriteValue(CommandListObj* self, GpuVa dst, uint64_t value, uint32_t bytes, uint32_t timestamp,
+                              WriteValuePoint point)
+        {
+            if (dst == 0 || (dst & (bytes - 1u)) != 0u)
+            {
+                return;
+            }
+            record(self, {.op = Cmd::Kind::write_value,
+                          .index = bytes == 8 ? (timestamp & kBopTimestampFlags) : 0u,
+                          .count = bytes,
+                          .xyz = {static_cast<uint32_t>(point), 0, 0},
+                          .a = dst,
+                          .b = bytes == 8 ? value : static_cast<uint32_t>(value)});
+        }
+
         void AME_WINABI list_write32_bop_x(CommandListObj* self, GpuVa dst, uint32_t value, uint32_t /*flush*/,
                                            uint32_t flags)
         {
-            if (dst != 0 && (dst & 3u) == 0u)
-            {
-                record(self, {.op = Cmd::Kind::write_value, .index = flags, .count = 4, .a = dst, .b = value});
-            }
+            recordWriteValue(self, dst, value, 4, flags, WriteValuePoint::bottom_of_pipe);
         }
 
         void AME_WINABI list_write64_bop_x(CommandListObj* self, GpuVa dst, uint64_t value, uint32_t /*flush*/,
                                            uint32_t flags)
         {
-            if (dst != 0 && (dst & 7u) == 0u)
+            recordWriteValue(self, dst, value, 8, flags, WriteValuePoint::bottom_of_pipe);
+        }
+
+        // xgs12_pc_xs.dll emits the same RELEASE_MEM as BottomOfPipeX, with SyncFlags/ControlFlags as its GCR cache
+        // actions instead of D3D12XBOX_FLUSH. Our writes reach other queues through the ledger's timeline semaphores
+        // and the submission's host barrier, which already make preceding writes visible, so the cache actions add
+        // nothing.
+        void AME_WINABI listWrite32BitValueBottomOfPipe2X(CommandListObj* self, GpuVa dst, uint32_t value,
+                                                          uint32_t /*sync_flags*/, uint32_t /*control_flags*/,
+                                                          uint32_t write_flags)
+        {
+            recordWriteValue(self, dst, value, 4, write_flags, WriteValuePoint::bottom_of_pipe);
+        }
+
+        void AME_WINABI listWrite64BitValueBottomOfPipe2X(CommandListObj* self, GpuVa dst, uint64_t value,
+                                                          uint32_t /*sync_flags*/, uint32_t /*control_flags*/,
+                                                          uint32_t write_flags)
+        {
+            recordWriteValue(self, dst, value, 8, write_flags, WriteValuePoint::bottom_of_pipe);
+        }
+
+        bool topWriteTargetsGds(uint32_t flags)
+        {
+            if ((flags & kTopFlagGds) == 0u)
             {
-                record(self, {.op = Cmd::Kind::write_value, .index = flags, .count = 8, .a = dst, .b = value});
+                return false;
             }
+            static std::atomic<bool> logged{false};
+            logOnce(logged, "Write*BitValueTopOfPipeX to GDS (flags 0x%X) dropped: GDS is not modelled", flags);
+            return true;
+        }
+
+        // The engine (ME / PFP / CE), write-confirm and L2 policy flags only change when the command processor's write
+        // is issued or how it is cached; the write still happens before preceding work completes.
+        void AME_WINABI listWrite32BitValueTopOfPipeX(CommandListObj* self, GpuVa dst, uint32_t value, uint32_t flags)
+        {
+            if (!topWriteTargetsGds(flags))
+            {
+                recordWriteValue(self, dst, value, 4, 0, WriteValuePoint::top_of_pipe);
+            }
+        }
+
+        void AME_WINABI listWrite64BitValueTopOfPipeX(CommandListObj* self, GpuVa dst, uint64_t value, uint32_t flags)
+        {
+            if (!topWriteTargetsGds(flags))
+            {
+                recordWriteValue(self, dst, value, 8, (flags & kTopTimestampFlags) >> 2, WriteValuePoint::top_of_pipe);
+            }
+        }
+
+        // Only PIXEL and COMPUTE are valid; the driver reports the others and emits the CS_DONE event for them.
+        void AME_WINABI listWrite32BitValueBottomOfShaderX(CommandListObj* self, GpuVa dst, uint32_t value,
+                                                           uint32_t stage)
+        {
+            recordWriteValue(self, dst, value, 4, 0,
+                             stage == kShaderStagePixel ? WriteValuePoint::bottom_of_pixel_shader
+                                                        : WriteValuePoint::bottom_of_compute_shader);
         }
 
         // A GPU wait on a memory word (memory_wait.hpp); flags only pick the CP engine.
@@ -774,6 +890,13 @@ namespace ame::xbox::d3d12
                 record(self, {.op = Cmd::Kind::resolve_query, .index = start, .count = count, .xyz = {type, 0, 0},
                               .a = reinterpret_cast<uint64_t>(heap), .b = dst->va + offset});
             }
+        }
+
+        // xgs12_pc_xs.dll SetPredication emits SET_PREDICATION with the 64-bit predicate's address and the op in bit
+        // 40; a null buffer ends predication. Its validation (8-byte alignment, extent) only reports.
+        void AME_WINABI list_set_predication(CommandListObj* self, ResourceObj* buffer, uint64_t offset, uint32_t op)
+        {
+            record(self, {.op = Cmd::Kind::set_predication, .index = op, .a = buffer ? buffer->va + offset : 0});
         }
 
         void AME_WINABI list_barrier(CommandListObj* self, uint32_t groups, const BarrierGroup* /*g*/)
@@ -869,10 +992,19 @@ namespace ame::xbox::d3d12
                 t.impl<slots::ID3D12GraphicsCommandList::Write64BitValueBottomOfPipeX, &list_write64_bop_x>();
                 t.impl<slots::ID3D12GraphicsCommandList::Wait32BitValueX, &listWait32X>();
                 t.impl<slots::ID3D12GraphicsCommandList::Wait64BitValueX, &list_wait64_x>();
+                t.impl<slots::ID3D12GraphicsCommandList::Write32BitValueTopOfPipeX, &listWrite32BitValueTopOfPipeX>();
+                t.impl<slots::ID3D12GraphicsCommandList::Write64BitValueTopOfPipeX, &listWrite64BitValueTopOfPipeX>();
+                t.impl<slots::ID3D12GraphicsCommandList::Write32BitValueBottomOfShaderX,
+                       &listWrite32BitValueBottomOfShaderX>();
+                t.impl<slots::ID3D12GraphicsCommandList6::Write32BitValueBottomOfPipe2X,
+                       &listWrite32BitValueBottomOfPipe2X>();
+                t.impl<slots::ID3D12GraphicsCommandList6::Write64BitValueBottomOfPipe2X,
+                       &listWrite64BitValueBottomOfPipe2X>();
                 t.stub<slots::ID3D12GraphicsCommandList::SetPixelShaderDepthForceZOrderX, &list_ignore_bool>();
                 t.impl<slots::ID3D12GraphicsCommandList::BeginQuery, &list_begin_query>();
                 t.impl<slots::ID3D12GraphicsCommandList::EndQuery, &list_end_query>();
                 t.impl<slots::ID3D12GraphicsCommandList::ResolveQueryData, &list_resolve_query_data>();
+                t.impl<slots::ID3D12GraphicsCommandList::SetPredication, &list_set_predication>();
                 t.stub<slots::ID3D12GraphicsCommandList5::RSSetShadingRate, &list_set_shading_rate>();
                 t.impl<slots::ID3D12GraphicsCommandList6::DispatchMesh, &list_dispatch_mesh>();
                 t.stub<slots::ID3D12GraphicsCommandList6::SetShaderScratchSpaceX, &list_set_shader_scratch_space_x>();
@@ -912,11 +1044,13 @@ namespace ame::xbox::d3d12
                 VkBackend& vk = *self->dev->vk;
                 VkQueueState& q = *self->queue;
                 std::lock_guard lock(q.submit_mutex);
-                VkCommandBuffer cb = VK_NULL_HANDLE;
-                auto mirror = vk.resolve(mirror_va, sizeof(uint64_t));
-                if (mirror)
+                // Open first: an import retired between the resolve and beginCommands() would take a mark that
+                // misses this submission.
+                VkCommandBuffer cb = vk.beginCommands(q);
+                const auto mirror = cb != VK_NULL_HANDLE ? vk.resolve(mirror_va, sizeof(uint64_t)) : std::nullopt;
+                if (!mirror)
                 {
-                    cb = vk.beginCommands(q);
+                    vk.discardCommands(q, std::exchange(cb, VK_NULL_HANDLE));
                 }
                 const bool gpu_write = (cb != VK_NULL_HANDLE);
                 noteTranslatedWrite(entry_id, mirror_va, gpu_write);
@@ -964,6 +1098,24 @@ namespace ame::xbox::d3d12
             }
             enqueueFenceWait(*self, *fence, value);
             return kHrOk;
+        }
+
+        // xgs12_pc_xs.dll D3d12GraphicsCommandQueue_Signal2X (0x180020210) is CFence::GpuSignal with the given
+        // bottom-of-pipe cache actions followed by a kickoff; pSyncTopOfPipeParams is ignored. The driver itself
+        // rejects the coherency flags a signal/wait pair already satisfies, and the rest are cache actions that the
+        // timeline semaphore and host barrier of our signal submission cover.
+        Hresult AME_WINABI queueSignal2X(CommandQueueObj* self, FenceObj* fence, uint64_t value,
+                                           const void* /*bottom_of_pipe_sync*/, const void* /*top_of_pipe_sync*/)
+        {
+            return queue_signal(self, fence, value);
+        }
+
+        // D3d12GraphicsCommandQueue_WaitX (0x1800206a0): CFence::GpuWait (a WAIT_REG_MEM64 >= on the fence word) with
+        // top-of-pipe cache actions after it is satisfied; those are covered by the semaphore wait.
+        Hresult AME_WINABI queueWaitX(CommandQueueObj* self, FenceObj* fence, uint64_t value,
+                                        const void* /*top_of_pipe_sync*/)
+        {
+            return queue_wait(self, fence, value);
         }
 
         Hresult AME_WINABI queue_get_timestamp_frequency(CommandQueueObj* self, uint64_t* freq)
@@ -1066,6 +1218,8 @@ namespace ame::xbox::d3d12
             t.stub<slots::ID3D12CommandQueue::SuspendX, &queue_suspend_x>();
             t.stub<slots::ID3D12CommandQueue::ResumeX, &queue_resume_x>();
             t.impl<slots::ID3D12CommandQueue::SignalX, &queue_signal_x>();
+            t.impl<slots::ID3D12CommandQueue::Signal2X, &queueSignal2X>();
+            t.impl<slots::ID3D12CommandQueue::WaitX, &queueWaitX>();
             t.impl<slots::ID3D12CommandQueue::GetDesc, &queue_get_desc>();
             t.impl<slots::ID3D12CommandQueue::ExecuteCommandLists2X, &queue_execute_command_lists_2x>();
             t.impl<slots::ID3D12CommandQueue::CopyPageMappingsX, &queueCopyPageMappingsX>();

@@ -1,11 +1,14 @@
 // d3d12_xs graphics end to end: fixtures/d3d12_graphics_win64.c runs against the HLE with a GTA 6 VS and PS
 // (AME_SHADERS_RPF). Pipeline state stream -> shader objects, RTV, clear, viewport, scissor, draw and copy.
-// The scissored left half takes the PS red channel; the right half keeps the clear colour. Skips (77) without
-// archive or Vulkan.
+// The scissored left half takes the PS red channel; the right half keeps the clear colour. With --dump-draws the
+// submission is dumped per draw (AME_PRESENT_DUMP ...,passes,draws) under a readback cap of 0: every draw's target
+// is written, and its readback released before the next draw records one. Skips (77) without archive or Vulkan.
 
 #include "apps/dev/shader_archive.hpp"
+#include "common/config.hpp"
 #include "nt/runtime.hpp"
 #include "xbox/d3d12/d3d12x_slots.hpp"
+#include "xbox/d3d12/frame_dump.hpp"
 #include "xbox/hle_registry.hpp"
 
 #include <cinttypes>
@@ -13,9 +16,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <optional>
 
 #ifndef AME_D3D12_GRAPHICS_EXE
 #error "AME_D3D12_GRAPHICS_EXE path must be defined"
+#endif
+#ifndef AME_TEST_SCRATCH_DIR
+#error "AME_TEST_SCRATCH_DIR path must be defined"
 #endif
 
 namespace
@@ -77,10 +85,17 @@ namespace
     }
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-    const char* rpf = std::getenv("AME_SHADERS_RPF");
-    if (!rpf || !std::filesystem::exists(rpf))
+    const bool dump_draws = argc > 1 && std::strcmp(argv[1], "--dump-draws") == 0;
+    std::optional<ame::ConfigOverride> settings;
+    if (dump_draws)
+    {
+        settings.emplace();
+        (*settings)->present.dump_readback_mib = 0;
+    }
+    const std::string& rpf = ame::config().debug.shaders_rpf;
+    if (rpf.empty() || !std::filesystem::exists(rpf))
     {
         std::printf("[SKIP] AME_SHADERS_RPF not set or missing\n");
         return kSkip;
@@ -94,7 +109,7 @@ int main()
     if (!vs || !ps || !a8_ps || !root_vs)
     {
         std::fprintf(stderr, "[FAIL] %s / %s / %s / %s not found in %s %s\n", kVsName, kPsName, kA8PsName, kRootVsName,
-                     rpf, err.c_str());
+                     rpf.c_str(), err.c_str());
         return 1;
     }
     archive.reset();
@@ -179,6 +194,22 @@ int main()
     ctx.list_set_root_constant = L::SetGraphicsRoot32BitConstant;
     ctx.list_blend_factor = L::OMSetBlendFactor;
 
+    const std::filesystem::path dump_dir = AME_TEST_SCRATCH_DIR;
+    if (dump_draws)
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dump_dir, ec);
+        auto& d = ame::xbox::d3d12::passDumps();
+        std::lock_guard lock(d.mutex);
+        d.dir = dump_dir;
+        d.frame = 1;
+        d.submission = 0;
+        d.draws = true;
+        d.draw_log = false;
+        d.pass_targets.store(true, std::memory_order_relaxed);
+        d.armed.store(true, std::memory_order_release);
+        ame::xbox::d3d12::resetReadbackPeak();
+    }
     const uint64_t ret = rt.executeEntry(mod->entry_point_va, reinterpret_cast<uint64_t>(&ctx), 0, 0, 0);
     ame::xbox::hleShutdown();
 
@@ -228,6 +259,40 @@ int main()
                      "[FAIL] A8_UNORM clear/blend mismatch: got (%u, %u, %u, %u), want (255, 128, 96, 143) +/-1\n",
                      ctx.a8_tl, ctx.a8_tr, ctx.a8_br, ctx.a8_bl);
         return 1;
+    }
+    if (dump_draws)
+    {
+        // The fixture's one ExecuteCommandLists draws five times, each into one colour target.
+        constexpr uint32_t kDraws = 5;
+        uint32_t found = 0;
+        for (uint32_t i = 0; i < kDraws; ++i)
+        {
+            char prefix[32];
+            std::snprintf(prefix, sizeof(prefix), "frame000001_s000_d%03u_rt0_", i);
+            std::error_code ec;
+            for (const auto& e : std::filesystem::directory_iterator(dump_dir, ec))
+            {
+                if (e.path().filename().string().starts_with(prefix) && e.file_size(ec) > 0)
+                {
+                    ++found;
+                    break;
+                }
+            }
+        }
+        const uint32_t peak = ame::xbox::d3d12::readbacksPeak();
+        std::printf("per-draw dump: %u of %u draw targets written, at most %u readback(s) held at once\n", found,
+                    kDraws, peak);
+        if (found != kDraws)
+        {
+            std::fprintf(stderr, "[FAIL] per-draw dump: %u of %u draw targets in %s\n", found, kDraws,
+                         dump_dir.string().c_str());
+            return 1;
+        }
+        if (peak > 1)
+        {
+            std::fprintf(stderr, "[FAIL] per-draw dump held %u readbacks at once under a cap of 0\n", peak);
+            return 1;
+        }
     }
     std::printf("[PASS] %s + %s: Clear -> stream PSO -> DrawInstanced -> CopyTextureRegion on Vulkan; %s reads a "
                 "root SRV, a root constant and a table CBV; RECTLIST draws whole rectangles; A8_UNORM clear and "

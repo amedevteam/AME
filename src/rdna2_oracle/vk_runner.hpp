@@ -29,6 +29,7 @@ namespace ame::rdna2_oracle
         // shaderBufferFloat{32,64}AtomicMinMax (VK_EXT_shader_atomic_float2)
         bool atomic_float32_min_max{false};
         bool atomic_float64_min_max{false};
+        bool maximal_reconvergence{false}; // VK_KHR_shader_maximal_reconvergence enabled
     };
 
     struct VkComputeDispatch

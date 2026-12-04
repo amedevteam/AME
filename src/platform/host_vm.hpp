@@ -78,6 +78,10 @@ namespace ame::platform
     std::string vmDescribeMapping(uint64_t addr);
     // Copies `size` bytes from this process's `addr` without faulting on unmapped memory (diagnostics).
     bool vmRead(uint64_t addr, void* out, size_t size) noexcept;
+    // Whether every page of [addr, addr + size) lies in readable and writable mappings, all of them anonymous when
+    // `anonymous_only`: what drivers pin for a host-pointer import (VK_EXT_external_memory_host), which they refuse
+    // only after a kernel call that logs the failure. True where the host cannot tell (Linux before 6.11).
+    bool vmRangeWritable(uint64_t addr, uint64_t size, bool anonymous_only) noexcept;
     void closeDmabuf(int fd) noexcept;
 
     enum class VmPlacement : uint8_t
@@ -120,6 +124,10 @@ namespace ame::platform
     // The most memory this process can hold: physical RAM, or less under a memory limit (Linux: the smallest cgroup v2
     // memory.max on the process's cgroup path, e.g. a systemd-run MemoryMax scope). 0 if unknown.
     uint64_t vmMemoryLimit() noexcept;
+    // How much more memory this process can be charged before an allocation fails instead of reclaiming: available
+    // RAM, or less under a memory limit (Linux: the tightest cgroup v2 memory.max minus what that level holds besides
+    // reclaimable file pages). UINT64_MAX if unknown.
+    uint64_t vmMemoryHeadroom() noexcept;
     // Hands memory the host heap allocator keeps cached (freed blocks in per-thread arenas) back to the OS.
     void vmTrimHeap() noexcept;
 } // namespace ame::platform

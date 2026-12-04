@@ -3,11 +3,14 @@
 // and watch() refusing when tracking is off; IntervalSet against the sorted lists it replaced, the overlap index
 // against brute force, and unlocked scans racing consumers. The mode comes from AME_WRITE_TRACKER (one ctest per mode).
 
+#include "check.hpp"
+#include "common/config.hpp"
 #include "platform/host_vm.hpp"
 #include "platform/host_write_tracker.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -22,18 +25,6 @@
 
 namespace
 {
-    int g_failures = 0;
-
-#define CHECK(expr)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(expr))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, __LINE__, #expr);                       \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
-
     using namespace ame::platform;
 
     constexpr size_t kSize = 1 << 20;
@@ -172,6 +163,51 @@ namespace
         CHECK(written(wb));
         tracker().unwatch(wb);
         tracker().unwatch(ws);
+        vmRelease(p, kSize);
+    }
+
+    // A watch made over pages another watch holds (an alias, an image reinterpreting the same memory) arms them
+    // again; a write the older watch had not been told about yet still reaches it, through watch() and watchBatch().
+    void testNewWatchKeepsOlderWrites()
+    {
+        auto* p = static_cast<uint8_t*>(vmReserve(nullptr, kSize));
+        CHECK(p && vmCommit(p, kSize, VmProt::read | VmProt::write));
+        if (!p)
+        {
+            return;
+        }
+        std::memset(p, 1, kSize);
+        settle();
+        const WriteRange older{addr(p), 16 * kPage};
+        const WriteTracker::WatchId wo = tracker().watch(std::span(&older, 1));
+        CHECK(wo != 0);
+        p[3 * kPage] = 2;
+        const WriteRange newer{addr(p) + 2 * kPage, 4 * kPage};
+        const WriteTracker::WatchId wn = tracker().watch(std::span(&newer, 1));
+        CHECK(wn != 0);
+        CHECK(written(wo));
+        // Soft-dirty bits report a write made earlier in the epoch to a watch made after it.
+        CHECK(softDirty() || !written(wn));
+        p[10 * kPage] = 2;
+        std::vector<std::vector<WriteRange>> batch{{{addr(p) + 9 * kPage, 2 * kPage}}};
+        std::vector<WriteTracker::WatchId> ids(1, 0);
+        tracker().watchBatch(batch, ids);
+        CHECK(ids[0] != 0);
+        std::vector<WriteTracker::WatchId> pending;
+        if (tracker().harvest(pending))
+        {
+            CHECK(std::find(pending.begin(), pending.end(), wo) != pending.end());
+            CHECK(std::find(pending.begin(), pending.end(), ids[0]) == pending.end());
+            CHECK(tracker().takePending(wo));
+        }
+        else
+        {
+            CHECK(written(wo));
+        }
+        CHECK(softDirty() || !written(ids[0]));
+        tracker().unwatch(wo);
+        tracker().unwatch(wn);
+        tracker().unwatch(ids[0]);
         vmRelease(p, kSize);
     }
 
@@ -398,6 +434,8 @@ namespace
         {
             void* mapped = ::mmap(p + 4 * kPage, 4 * kPage, PROT_READ, MAP_SHARED | MAP_FIXED, ro_fd, 0);
             ::close(ro_fd);
+            // Mappings replaced outside host_vm are noted by hand, or a harvest finding no page fault would skip.
+            WriteTracker::noteMappingChange();
             CHECK(mapped == p + 4 * kPage);
             pending.clear();
             CHECK(tracker().harvest(pending));
@@ -517,7 +555,7 @@ namespace
         p[kHotGapOffset] = 88;
         pending.clear();
         CHECK(tracker().harvest(pending, &stats));
-        CHECK(stats.spans_scanned == 2);
+        CHECK(stats.skipped || stats.spans_scanned == 2);
         CHECK(stats.span_fallbacks == 0);
         CHECK(stats.unwatched_runs == 0);
         CHECK(pending.empty());
@@ -554,7 +592,7 @@ namespace
         p[kRetiredGapOffset] = 33;
         pending.clear();
         CHECK(tracker().harvest(pending, &stats));
-        CHECK(stats.spans_scanned == 3);
+        CHECK(stats.skipped || stats.spans_scanned == 3);
         CHECK(stats.span_fallbacks == 0);
         CHECK(stats.unwatched_runs == 0);
         CHECK(pending.empty());
@@ -962,7 +1000,7 @@ namespace
         p[3 * kStride + 4 * kPage] = 42;
         pending.clear();
         CHECK(tracker().harvest(pending, &stats));
-        CHECK(stats.spans_scanned == 2);
+        CHECK(stats.skipped || stats.spans_scanned == 2);
         CHECK(stats.unwatched_runs == 0);
         CHECK(pending.empty());
 
@@ -1065,6 +1103,173 @@ namespace
         {
             tracker().unwatch(id);
         }
+        vmRelease(p, kSize);
+    }
+
+    // SpanCoverage against a byte map: later writes replace the parts they cover, since() and dropThrough() by version.
+    void testSpanCoverage()
+    {
+        constexpr uint64_t kBytes = 96;
+        std::mt19937_64 rng(77);
+        int mismatches = 0;
+        for (int round = 0; round < 50; ++round)
+        {
+            ame::SpanCoverage cover;
+            std::vector<uint64_t> version(kBytes, 0); // 0: never written
+            std::vector<uint8_t> unknown(kBytes, 0);
+            uint64_t dropped = 0;
+            for (uint64_t v = 1; v <= 60; ++v)
+            {
+                const uint64_t a = rng() % kBytes;
+                const uint64_t b = a + rng() % (kBytes - a + 1);
+                const bool unk = rng() % 5 == 0;
+                cover.write(a, b, v, unk ? ame::SpanState::unknown : ame::SpanState::written);
+                for (uint64_t i = a; i < b; ++i)
+                {
+                    version[i] = v;
+                    unknown[i] = unk;
+                }
+                if (rng() % 10 == 0)
+                {
+                    dropped = v - rng() % 3;
+                    cover.dropThrough(dropped);
+                    for (uint64_t i = 0; i < kBytes; ++i)
+                    {
+                        version[i] = version[i] <= dropped ? 0 : version[i];
+                    }
+                }
+                const uint64_t after = rng() % (v + 1);
+                const uint64_t qa = rng() % kBytes;
+                const uint64_t qb = qa + rng() % (kBytes - qa + 1);
+                std::vector<uint64_t> got(kBytes, 0);
+                std::vector<uint8_t> got_unknown(kBytes, 0);
+                uint64_t prev_end = 0;
+                for (const ame::CoveredSpan& span : cover.since(after, qa, qb))
+                {
+                    mismatches += span.start < prev_end || span.end <= span.start || span.start < qa || span.end > qb;
+                    prev_end = span.end;
+                    for (uint64_t i = span.start; i < span.end && i < kBytes; ++i)
+                    {
+                        got[i] = span.version;
+                        got_unknown[i] = span.state == ame::SpanState::unknown;
+                    }
+                }
+                for (uint64_t i = 0; i < kBytes; ++i)
+                {
+                    const bool want = i >= qa && i < qb && version[i] > after;
+                    mismatches += want ? (got[i] != version[i] || got_unknown[i] != unknown[i]) : got[i] != 0;
+                }
+            }
+        }
+        CHECK(mismatches == 0);
+    }
+
+    // Reported writes reach a watch as versioned spans of its first range; a watch that keeps them stays pending
+    // until they are taken, and a write seen only through an alias leaves the first range unknown.
+    void testWrittenSpans()
+    {
+        const VmSectionHandle section = vmSectionCreate(kSize);
+        auto* v1 = static_cast<uint8_t*>(
+            vmMapView(section, 0, kSize, nullptr, VmPlacement::anywhere, VmProt::read | VmProt::write));
+        auto* v2 = static_cast<uint8_t*>(
+            vmMapView(section, 0, kSize, nullptr, VmPlacement::anywhere, VmProt::read | VmProt::write));
+        CHECK(section != kInvalidVmSection && v1 && v2);
+        if (section == kInvalidVmSection || !v1 || !v2)
+        {
+            return;
+        }
+        tracker().registerRegion(addr(v1), kSize);
+        tracker().registerRegion(addr(v2), kSize);
+        const std::vector<WriteRange> ranges{{addr(v1) + 16 * kPage, 32 * kPage}, {addr(v2) + 16 * kPage, 32 * kPage}};
+        const WriteTracker::WatchId id = tracker().watch(ranges);
+        CHECK(id != 0);
+        tracker().keepWrittenSpans(id);
+        const uint64_t base = addr(v1) + 16 * kPage;
+
+        const uint64_t v0 = tracker().writerVersion();
+        const WriteRange first{base + 100, 300};
+        const WriteRange second{base + 5 * kPage, 2 * kPage};
+        tracker().noteProducerWrites(std::span(&first, 1));
+        tracker().markWritten(std::span(&second, 1));
+        CHECK(tracker().writerVersion() == v0 + 2);
+        uint8_t causes = 0;
+        CHECK(tracker().takePending(id, &causes));
+        CHECK((causes & write_cause::producer) && (causes & write_cause::reported) && (causes & write_cause::primary));
+        // Not taken yet: still pending.
+        CHECK(tracker().takePending(id));
+        std::vector<ame::CoveredSpan> spans;
+        tracker().takeWrittenSpans(id, v0 + 1, spans);
+        CHECK(spans.size() == 1 && spans[0].start == first.addr && spans[0].end == first.addr + first.size &&
+              spans[0].version == v0 + 1 && spans[0].state == ame::SpanState::written);
+        CHECK(tracker().takePending(id));
+        tracker().takeWrittenSpans(id, tracker().writerVersion(), spans);
+        CHECK(spans.size() == 1 && spans[0].start == second.addr && spans[0].version == v0 + 2);
+        CHECK(tracker().takePending(id));
+        CHECK(!tracker().takePending(id));
+
+        // A write reported only through the alias: the watch's first range is unknown as a whole.
+        const WriteRange alias_only{addr(v2) + 20 * kPage, 64};
+        tracker().noteProducerWrites(std::span(&alias_only, 1));
+        CHECK(tracker().takePending(id, &causes) && (causes & write_cause::primary) == 0);
+        tracker().takeWrittenSpans(id, tracker().writerVersion(), spans);
+        CHECK(spans.size() == 1 && spans[0].start == base && spans[0].end == base + 32 * kPage &&
+              spans[0].state == ame::SpanState::unknown);
+        CHECK(tracker().takePending(id));
+        CHECK(!tracker().takePending(id));
+
+        // A watch that does not keep its spans drops them with its pending flag.
+        const WriteTracker::WatchId plain = tracker().watch(std::span(&ranges[0], 1));
+        tracker().noteProducerWrites(std::span(&first, 1));
+        CHECK(tracker().takePending(plain));
+        CHECK(!tracker().takePending(plain));
+        tracker().takeWrittenSpans(plain, tracker().writerVersion(), spans);
+        CHECK(spans.empty());
+
+        tracker().dropProducerRange(addr(v1), kSize);
+        tracker().dropProducerRange(addr(v2), kSize);
+        tracker().unwatch(id);
+        tracker().unwatch(plain);
+        vmUnmapView(v1, kSize);
+        vmUnmapView(v2, kSize);
+        vmSectionClose(section);
+    }
+
+    // A reported-only watch sees no CPU store, by scan or by its own collection, and every reported write into its
+    // first range as a span with that write's version.
+    void testReportedWatch()
+    {
+        auto* p = static_cast<uint8_t*>(vmReserve(nullptr, kSize));
+        CHECK(p && vmCommit(p, kSize, VmProt::read | VmProt::write));
+        if (!p)
+        {
+            return;
+        }
+        std::memset(p, 1, kSize);
+        settle();
+        const WriteRange range{addr(p) + 4 * kPage, 16 * kPage};
+        const WriteTracker::WatchId id = tracker().watchReported(std::span(&range, 1));
+        CHECK(id != 0);
+        p[6 * kPage] = 2;
+        std::vector<WriteTracker::WatchId> pending;
+        if (tracker().harvest(pending))
+        {
+            CHECK(std::find(pending.begin(), pending.end(), id) == pending.end());
+        }
+        CHECK(!written(id));
+
+        const uint64_t v0 = tracker().writerVersion();
+        const WriteRange loaded{addr(p) + 8 * kPage, 2 * kPage};
+        tracker().noteProducerWrites(std::span(&loaded, 1));
+        CHECK(tracker().writerVersion() == v0 + 1);
+        CHECK(tracker().isPending(id));
+        std::vector<ame::CoveredSpan> spans;
+        tracker().takeWrittenSpans(id, tracker().writerVersion(), spans);
+        CHECK(spans.size() == 1 && spans[0].start == loaded.addr && spans[0].end == loaded.addr + loaded.size &&
+              spans[0].version == v0 + 1 && spans[0].state == ame::SpanState::written);
+        CHECK(tracker().takePending(id));
+        CHECK(!tracker().takePending(id));
+        tracker().dropProducerRange(addr(p), kSize);
+        tracker().unwatch(id);
         vmRelease(p, kSize);
     }
 
@@ -1236,8 +1441,8 @@ namespace
         }
     } // namespace interval_ref
 
-    // IntervalSet gives the old lists' answers and contents for random inserts, subtractions and queries, with
-    // touching, nested and empty ranges and ranges at both ends of the address space.
+    // IntervalSet gives the old lists' answers and contents (and covered lengths and run ends) for random inserts,
+    // subtractions and queries, with touching, nested and empty ranges and ranges at both ends of the address space.
     void testIntervalSet()
     {
         std::mt19937_64 rng(1234);
@@ -1282,6 +1487,22 @@ namespace
                     set.intersect(a, b, got_parts);
                     interval_ref::intersect(ref, a, b, want_parts);
                     mismatches += !interval_ref::same(got_parts, want_parts);
+                    uint64_t want_covered = 0;
+                    for (const ame::Interval& iv : want_parts)
+                    {
+                        want_covered += iv.end - iv.start;
+                    }
+                    mismatches += set.coveredLength(a, b) != want_covered;
+                    // The end of the run holding `a`: what a page-by-page walk from `a` reaches.
+                    uint64_t want_end = a;
+                    for (const ame::Interval& iv : ref)
+                    {
+                        if (iv.start <= a && a < iv.end)
+                        {
+                            want_end = iv.end;
+                        }
+                    }
+                    mismatches += set.endOfIntervalAt(a) != want_end;
                     got = int(set.contains(a, b)) * 2 + int(set.intersects(a, b));
                     want = int(interval_ref::contains(ref, a, b)) * 2 + int(interval_ref::intersects(ref, a, b));
                 }
@@ -1452,6 +1673,351 @@ namespace
         tracker().unwatch(w_one);
         vmRelease(p, kSize);
     }
+
+    // harvest() skips its walk when the process took no page fault and changed no mapping since a walk began
+    // (AME_HARVEST_FAULT_GATE): with nothing written it skips, a write by any thread (the kernel's own included) or a
+    // view mapped over a watched range makes the next one walk and find it, and while a thread writes pages at
+    // random times no write made before a harvest started is missed, skipped harvests in between included.
+    void testFaultGate()
+    {
+#if !defined(_WIN32)
+        if (tracker().mode() != WriteTracking::uffd_wp)
+        {
+            return;
+        }
+        const bool gate = ame::config().platform.harvest_fault_gate;
+        constexpr uint64_t kPages = 64;
+        const VmSectionHandle s = vmSectionCreate(2 * kPages * kPage);
+        void* place = vmReservePlaceholder(kPages * kPage, 0x10000);
+        CHECK(s != kInvalidVmSection && place);
+        if (s == kInvalidVmSection || !place)
+        {
+            return;
+        }
+        auto* p = static_cast<uint8_t*>(
+            vmMapView(s, 0, kPages * kPage, place, VmPlacement::replace, VmProt::read | VmProt::write));
+        CHECK(p == place);
+        if (!p)
+        {
+            vmReleasePlaceholder(place, kPages * kPage);
+            vmSectionClose(s);
+            return;
+        }
+        std::memset(p, 1, kPages * kPage);
+        tracker().registerRegion(addr(p), kPages * kPage);
+        std::vector<WriteTracker::WatchId> ids(kPages);
+        for (uint64_t i = 0; i < kPages; ++i)
+        {
+            const WriteRange r{addr(p) + i * kPage, kPage};
+            ids[i] = tracker().watch(std::span(&r, 1));
+            CHECK(ids[i] != 0);
+        }
+        std::vector<WriteTracker::WatchId> pending;
+        pending.reserve(kPages);
+        WriteTracker::HarvestStats stats{};
+        auto harvestSkips = [&] {
+            // Allocations of the first calls may fault; the gate settles once nothing does.
+            for (int i = 0; i < 8; ++i)
+            {
+                CHECK(tracker().harvest(pending, &stats));
+                if (stats.skipped)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto reported = [&](uint64_t page) {
+            return std::find(pending.begin(), pending.end(), ids[page]) != pending.end() &&
+                   tracker().takePending(ids[page]);
+        };
+        CHECK(harvestSkips() == gate);
+        CHECK(pending.empty());
+
+        p[5 * kPage] = 2;
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(!stats.skipped);
+        CHECK(reported(5));
+        CHECK(harvestSkips() == gate);
+
+        // A write the kernel makes for a syscall faults like the title's.
+        int pipe_fds[2] = {-1, -1};
+        CHECK(::pipe(pipe_fds) == 0);
+        CHECK(::write(pipe_fds[1], "abc", 3) == 3);
+        CHECK(::read(pipe_fds[0], p + 9 * kPage, 3) == 3);
+        ::close(pipe_fds[0]);
+        ::close(pipe_fds[1]);
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(!stats.skipped);
+        CHECK(reported(9));
+        CHECK(harvestSkips() == gate);
+
+        // Other pages of the section mapped over the watched view: no page faults, but every watch changed.
+        CHECK(vmMapView(s, kPages * kPage, kPages * kPage, place, VmPlacement::replace,
+                        VmProt::read | VmProt::write) == place);
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(!stats.skipped);
+        CHECK(reported(0) && reported(kPages - 1));
+        tracker().registerRegion(addr(p), kPages * kPage);
+        for (uint64_t i = 0; i < kPages; ++i)
+        {
+            (void)tracker().takeWritten(ids[i]);
+            (void)tracker().takePending(ids[i]);
+        }
+        CHECK(harvestSkips() == gate);
+
+        // A writer thread marks each page it wrote; whatever was marked before a harvest started is reported by it.
+        std::vector<std::atomic<uint8_t>> written(kPages);
+        std::atomic<bool> stop{false};
+        std::thread writer([&] {
+            std::mt19937_64 rng(7);
+            while (!stop.load(std::memory_order_relaxed))
+            {
+                const uint64_t page = rng() % kPages;
+                if (written[page].load(std::memory_order_acquire) == 0)
+                {
+                    p[page * kPage + rng() % kPage] = static_cast<uint8_t>(rng());
+                    written[page].store(1, std::memory_order_release);
+                }
+                if (rng() % 4 == 0)
+                {
+                    std::this_thread::sleep_for(std::chrono::microseconds(rng() % 300));
+                }
+            }
+        });
+        int missed = 0;
+        int skipped = 0;
+        std::vector<uint64_t> before;
+        for (int round = 0; round < 3000; ++round)
+        {
+            before.clear();
+            for (uint64_t i = 0; i < kPages; ++i)
+            {
+                if (written[i].load(std::memory_order_acquire) != 0)
+                {
+                    before.push_back(i);
+                }
+            }
+            CHECK(tracker().harvest(pending, &stats));
+            skipped += stats.skipped ? 1 : 0;
+            for (const uint64_t i : before)
+            {
+                missed += reported(i) ? 0 : 1;
+                written[i].store(0, std::memory_order_release);
+            }
+            if (round % 3 == 0)
+            {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        }
+        stop = true;
+        writer.join();
+        CHECK(missed == 0);
+        CHECK(gate ? skipped > 0 : skipped == 0);
+        std::printf("write_tracker: fault gate %s, %d of 3000 harvests racing a writer skipped\n",
+                    gate ? "on" : "off", skipped);
+
+        for (const WriteTracker::WatchId id : ids)
+        {
+            tracker().unwatch(id);
+        }
+        tracker().unregisterRegion(addr(p), kPages * kPage);
+        vmReleasePlaceholder(place, kPages * kPage);
+        vmSectionClose(s);
+#endif
+    }
+
+    // harvest() walks a span longer than its scan piece (32 MiB) in pieces on several threads: writes on either side
+    // of every piece boundary are found, a range inside one piece losing its tracking leaves the other pieces' writes
+    // found, and a write made before a harvest starts is never missed while other threads write and harvest.
+    void testLongSpanPieces()
+    {
+        if (tracker().mode() != WriteTracking::uffd_wp)
+        {
+            return;
+        }
+        constexpr uint64_t kWatch = 1ull << 20;
+        constexpr uint64_t kLong = 160ull << 20;
+        constexpr uint64_t kPiece = 32ull << 20;
+        const VmSectionHandle s = vmSectionCreate(kLong);
+        void* place = vmReservePlaceholder(kLong, kLong);
+        CHECK(s != kInvalidVmSection && place);
+        if (s == kInvalidVmSection || !place)
+        {
+            return;
+        }
+        auto* p = static_cast<uint8_t*>(
+            vmMapView(s, 0, kLong, place, VmPlacement::replace, VmProt::read | VmProt::write));
+        CHECK(p == place);
+        if (!p)
+        {
+            vmReleasePlaceholder(place, kLong);
+            vmSectionClose(s);
+            return;
+        }
+        std::memset(p, 1, kLong);
+        const uint64_t base = addr(p);
+        std::vector<std::vector<WriteRange>> batch;
+        for (uint64_t off = 0; off < kLong; off += kWatch)
+        {
+            batch.push_back({{base + off, kWatch}});
+        }
+        std::vector<WriteTracker::WatchId> ids(batch.size(), 0);
+        tracker().watchBatch(batch, ids);
+        CHECK(std::count(ids.begin(), ids.end(), 0) == 0);
+        std::vector<WriteTracker::WatchId> pending;
+        WriteTracker::HarvestStats stats{};
+        CHECK(tracker().harvest(pending, &stats));
+        CHECK(stats.spans_scanned == 1 && stats.pieces_scanned >= kLong / kPiece);
+        CHECK(stats.bytes_scanned == kLong);
+        for (const WriteTracker::WatchId id : pending)
+        {
+            tracker().takePending(id);
+        }
+
+        auto watchOf = [&](uint64_t off) { return ids[off / kWatch]; };
+        auto expectOnly = [&](const std::vector<uint64_t>& offs) {
+            std::vector<WriteTracker::WatchId> out;
+            CHECK(tracker().harvest(out));
+            for (const uint64_t off : offs)
+            {
+                CHECK(std::find(out.begin(), out.end(), watchOf(off)) != out.end());
+            }
+            for (const WriteTracker::WatchId id : out)
+            {
+                CHECK(std::any_of(offs.begin(), offs.end(), [&](uint64_t off) { return watchOf(off) == id; }));
+                tracker().takePending(id);
+            }
+        };
+
+        // The first and last pages, and the pages on both sides of every 32 MiB boundary the span crosses.
+        std::vector<uint64_t> offs{0, kLong - kPage};
+        for (uint64_t b = ((base + kPiece) & ~(kPiece - 1)) - base; b < kLong; b += kPiece)
+        {
+            offs.push_back(b - kPage);
+            offs.push_back(b);
+        }
+        for (const uint64_t off : offs)
+        {
+            p[off] ^= 1;
+        }
+        expectOnly(offs);
+        expectOnly({});
+
+        // A remapped range inside one piece loses VM_UFFD_WP; writes in the pieces around it are still found, and
+        // the remapped watch reads as written.
+        const uint64_t lost = 80ull << 20;
+        CHECK(vmMapView(s, lost, kWatch, p + lost, VmPlacement::replace, VmProt::read | VmProt::write) == p + lost);
+        p[kPage] ^= 1;
+        p[kLong - 2 * kWatch] ^= 1;
+        expectOnly({kPage, lost, kLong - 2 * kWatch});
+        p[lost + kPage] ^= 1;
+        expectOnly({lost + kPage});
+
+        // Every write made before a harvest starts is in its result, with another thread writing elsewhere and
+        // harvesting meanwhile.
+        std::atomic<bool> stop{false};
+        std::thread noise([&] {
+            std::mt19937_64 rng(3);
+            std::vector<WriteTracker::WatchId> out;
+            while (!stop.load(std::memory_order_relaxed))
+            {
+                // The first half only; the checked writes go to the second.
+                p[(rng() % (kLong / 2 / kPage)) * kPage] ^= 1;
+                tracker().harvest(out);
+            }
+        });
+        std::mt19937_64 rng(5);
+        int missed = 0;
+        for (int i = 0; i < 500; ++i)
+        {
+            const uint64_t off = kLong / 2 + (rng() % (kLong / 2 / kPage)) * kPage;
+            p[off] ^= 1;
+            std::vector<WriteTracker::WatchId> out;
+            tracker().harvest(out);
+            missed += std::find(out.begin(), out.end(), watchOf(off)) == out.end();
+            tracker().takePending(watchOf(off));
+        }
+        stop = true;
+        noise.join();
+        CHECK(missed == 0);
+
+        for (const WriteTracker::WatchId id : ids)
+        {
+            tracker().unwatch(id);
+        }
+        vmReleasePlaceholder(place, kLong);
+        vmSectionClose(s);
+    }
+
+    // harvest() with a cursor hands a watch out once per time it is marked pending: one its consumer leaves pending
+    // (an image waiting for its upload) is not handed out again until it is written again, a kept-span watch made
+    // pending again by takePending() is, and a cursor of 0 gets every pending watch.
+    void testHarvestCursor()
+    {
+        if (tracker().mode() != WriteTracking::uffd_wp)
+        {
+            return;
+        }
+        auto* p = static_cast<uint8_t*>(vmReserve(nullptr, kSize));
+        CHECK(p && vmCommit(p, kSize, VmProt::read | VmProt::write));
+        if (!p)
+        {
+            return;
+        }
+        std::memset(p, 1, kSize);
+        settle();
+        const WriteRange r0{addr(p), 4 * kPage};
+        const WriteRange r1{addr(p + 4 * kPage), 4 * kPage};
+        const WriteTracker::WatchId w0 = tracker().watch(std::span(&r0, 1));
+        const WriteTracker::WatchId w1 = tracker().watch(std::span(&r1, 1));
+        CHECK(w0 != 0 && w1 != 0);
+        tracker().keepWrittenSpans(w1);
+        auto has = [](const std::vector<WriteTracker::WatchId>& v, WriteTracker::WatchId id) {
+            return std::find(v.begin(), v.end(), id) != v.end();
+        };
+        std::vector<WriteTracker::WatchId> pending;
+        uint64_t cursor = 0;
+        CHECK(tracker().harvest(pending, nullptr, &cursor));
+        CHECK(cursor != 0);
+
+        p[kPage] = 7;
+        CHECK(tracker().harvest(pending, nullptr, &cursor));
+        CHECK(has(pending, w0) && !has(pending, w1));
+        // Left pending: not handed out again, though harvest() without a cursor still lists it.
+        CHECK(tracker().harvest(pending, nullptr, &cursor));
+        CHECK(!has(pending, w0));
+        CHECK(tracker().harvest(pending));
+        CHECK(has(pending, w0));
+        uint64_t fresh = 0;
+        CHECK(tracker().harvest(pending, nullptr, &fresh));
+        CHECK(has(pending, w0));
+        // Written again while pending: handed out again.
+        tracker().markWritten(std::span(&r0, 1));
+        CHECK(tracker().harvest(pending, nullptr, &cursor));
+        CHECK(has(pending, w0));
+        CHECK(tracker().takePending(w0));
+
+        // A reported write into the kept-span watch: taking the flag leaves it pending for its spans, and it is
+        // handed out again; once the spans are taken it is not.
+        tracker().markWritten(std::span(&r1, 1));
+        CHECK(tracker().harvest(pending, nullptr, &cursor));
+        CHECK(has(pending, w1));
+        CHECK(tracker().takePending(w1));
+        CHECK(tracker().harvest(pending, nullptr, &cursor));
+        CHECK(has(pending, w1));
+        std::vector<ame::CoveredSpan> spans;
+        tracker().takeWrittenSpans(w1, tracker().writerVersion(), spans);
+        CHECK(!spans.empty());
+        CHECK(tracker().takePending(w1));
+        CHECK(tracker().harvest(pending, nullptr, &cursor));
+        CHECK(!has(pending, w1));
+        CHECK(!tracker().isPending(w1));
+
+        tracker().unwatch(w0);
+        tracker().unwatch(w1);
+        vmRelease(p, kSize);
+    }
 } // namespace
 
 int main()
@@ -1469,13 +2035,16 @@ int main()
         tracker().watchBatch(batch, ids);
         CHECK(ids[0] == 0);
         testIntervalSet();
+        testSpanCoverage();
     }
     else
     {
         testIntervalSet();
+        testSpanCoverage();
         testPrivate();
         testSectionViews();
         testOverlappingWatches();
+        testNewWatchKeepsOlderWrites();
         testRemap();
         testEpochs();
         testHarvestAndMarkWritten();
@@ -1486,9 +2055,14 @@ int main()
         testWatchBatch();
         testExcludeBridgedRange();
         testProducerWrites();
+        testWrittenSpans();
+        testReportedWatch();
         testRearmBatch();
         testIndexAgainstBruteForce();
         testScansRacingConsumers();
+        testFaultGate();
+        testLongSpanPieces();
+        testHarvestCursor();
         CHECK(tracker().watchCount() == 0);
     }
     if (g_failures != 0)

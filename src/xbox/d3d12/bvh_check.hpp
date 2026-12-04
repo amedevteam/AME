@@ -1,9 +1,9 @@
 #pragma once
 
 // AME_BVH_CHECK: the invariants XboxBvhBuilder.dll's bottom-up kernels rely on, checked on the CPU against the
-// buffers a dispatch binds. Layout (from the DXIL of the Karras build 0x5D1D0): N leaves, internal nodes
+// buffers a dispatch binds. Layout (from the DXIL of the Karras build BuildSplits 0x5D1D0): N leaves, internal nodes
 // [0, I) with I = max(1, N - 1), leaf j at node I + j, parent[] one dword per node (parent[0] = 0 for the root),
-// children[] two dwords per internal node (-1 = none). The restructure (0xAE100) and the refit (0x53FD0) climb
+// children[] two dwords per internal node (-1 = none). FindTreelets (0xAE100) and Construct (0x53FD0) climb
 // from the leaves with an atomic add on counter[parent]: the first lane at a node stops, the second goes on.
 // Counters must be zero, and every leaf's parent chain must reach node 0, or the climb never ends.
 

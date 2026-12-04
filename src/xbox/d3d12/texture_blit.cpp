@@ -339,13 +339,15 @@ namespace ame::xbox::d3d12
     }
 
     TextureBlitResult executeTextureBlit(Device& dev, VkCommandBuffer cb, bool queue_has_graphics,
-                                         const TextureBlitPayload& p, std::vector<std::function<void()>>& completions)
+                                         const TextureBlitPayload& p, std::vector<std::function<void()>>& completions,
+                                         const QueuePoint& at)
     {
         TextureBlitResult result{};
         if (!dev.images || !dev.vk)
         {
             return result;
         }
+        const ImageLockSite lock_site(GpuProfileCpu::image_held_copy);
         std::lock_guard il(dev.images->mutex());
 
         const VkImageDesc src_desc = dev.imageDescFromResource(p.src_va, p.src_resource, nullptr, true);
@@ -389,18 +391,6 @@ namespace ame::xbox::d3d12
             return result;
         }
 
-        const bool partial_dst = dst_w < dst_img->desc.width || dst_h < dst_img->desc.height;
-        auto prepare_if_needed = [&](VkGuestImage& img, bool load) {
-            if (dev.images->needsPrepare(img, load))
-            {
-                recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-                dev.images->prepare(cb, img, load, &completions);
-            }
-        };
-        prepare_if_needed(*src_img, true);
-        prepare_if_needed(*dst_img, partial_dst);
-
         const VkFormat src_view_fmt = resolveViewFormat(*src_img, p.src_dxgi_format);
         const VkFormat dst_view_fmt = resolveViewFormat(*dst_img, p.dst_dxgi_format);
         const bool color_pair =
@@ -417,6 +407,41 @@ namespace ame::xbox::d3d12
                                  (src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0 &&
                                  (dst_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
         const bool src_linear = (src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        const bool can_copy = !src_img->desc.block_compressed && !dst_img->desc.block_compressed &&
+                              src_img->desc.texel_bytes == dst_img->desc.texel_bytes &&
+                              src_img->aspects == dst_img->aspects;
+
+        const bool partial_dst = dst_w < dst_img->desc.width || dst_h < dst_img->desc.height;
+        // Level 0 of a single-layer destination is overwritten whole when it is not partial and the path taken
+        // fills it: a blit always does, and the compute blit falls back to the copy, which needs a source as large.
+        // Then its previous contents are not loaded; everything else of the destination is.
+        const bool whole_level = !partial_dst && dst_img->desc.layers == 1u && dst_img->desc.depth == 1u &&
+                                 (can_vk_blit || (can_copy && color_pair && src_w >= dst_w && src_h >= dst_h));
+        auto prepare_if_needed = [&](VkGuestImage& img, uint32_t overwritten_levels) {
+            if (dev.images->needsPrepare(img, true))
+            {
+                recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+                dev.images->prepare(cb, img, true, &completions, overwritten_levels);
+            }
+        };
+        prepare_if_needed(*src_img, 0);
+        prepare_if_needed(*dst_img, whole_level ? 1u : 0u);
+        dev.images->referenced(cb, *src_img);
+        dev.images->referenced(cb, *dst_img);
+        // Shader stores to a depth/stencil image's planes reach it before the copy below reads or partly
+        // overwrites it (as in Translation::copyTexture; only a queue with graphics may copy them back).
+        if (queue_has_graphics)
+        {
+            for (VkGuestImage* img : {src_img, dst_img})
+            {
+                if (img->planes_newer != 0)
+                {
+                    dev.images->resolvePlanes(cb, *img, completions);
+                }
+            }
+        }
+
         auto trace = [&](const char* how) {
             if (rgb9e5Trace() && (src_img->rgb9e5_as_b10g11r11 || dst_img->rgb9e5_as_b10g11r11 ||
                                   src_view_fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
@@ -448,7 +473,8 @@ namespace ame::xbox::d3d12
             vkCmdBlitImage(cb, src_img->image, VK_IMAGE_LAYOUT_GENERAL, dst_img->image, VK_IMAGE_LAYOUT_GENERAL, 1,
                            &region, src_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
             trace("vkCmdBlitImage");
-            dst_img->loaded = dst_img->gpu_written = true;
+            dev.images->gpuWrote(*dst_img);
+            dev.images->aspectsWritten(*dst_img, at, &completions);
             result.dst_image = dst_img;
             return result;
         }
@@ -465,15 +491,13 @@ namespace ame::xbox::d3d12
                                 src_linear, completions))
         {
             trace("compute");
-            dst_img->loaded = dst_img->gpu_written = true;
+            dev.images->gpuWrote(*dst_img);
+            dev.images->aspectsWritten(*dst_img, at, &completions);
             result.dst_image = dst_img;
             result.rebound_descriptors = true;
             return result;
         }
 
-        const bool can_copy = !src_img->desc.block_compressed && !dst_img->desc.block_compressed &&
-                              src_img->desc.texel_bytes == dst_img->desc.texel_bytes &&
-                              src_img->aspects == dst_img->aspects;
         if (can_copy)
         {
             recordMemoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -498,7 +522,8 @@ namespace ame::xbox::d3d12
             {
                 trace("vkCmdCopyImage (bits unchanged)");
             }
-            dst_img->loaded = dst_img->gpu_written = true;
+            dev.images->gpuWrote(*dst_img);
+            dev.images->aspectsWritten(*dst_img, at, &completions);
             result.dst_image = dst_img;
             return result;
         }

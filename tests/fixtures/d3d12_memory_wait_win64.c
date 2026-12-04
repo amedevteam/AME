@@ -2,8 +2,9 @@
 // list waits for a word that a DIRECT queue's list writes bottom-of-pipe after producing data, and reads that data.
 // The consumer is submitted first and the producer only after a delay, so without the wait the consumer would copy
 // the stale data at once. Cases: a 64-bit >= wait at the start of a list, a masked 32-bit == wait in the middle of
-// a list (work before it runs before the producer), and a wait nobody satisfies, which is released after the
-// host's timeout (AME_GPU_WAIT_TIMEOUT_MS) instead of hanging. Slots come from the host.
+// a list (work before it runs before the producer), a wait nobody satisfies, which is released after the host's
+// timeout (AME_GPU_WAIT_TIMEOUT_MS) instead of hanging, and a waited write in the middle of the producer's list, after
+// which the producer cuts. Slots come from the host.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -28,7 +29,8 @@ typedef struct
     uint32_t list_close, list_reset, list_copy_buffer, list_write32_bop, list_write64_bop, list_wait32, list_wait64;
     uint32_t queue_execute, queue_signal, queue_wait;
     uint32_t fence_set_event, fence_get_completed, fence_signal;
-    uint32_t failed_check; // out: which check failed
+    uint64_t (*cuts_after_writes)(void); // host: memoryWaitCutsAfterWrites()
+    uint32_t failed_check;               // out: which check failed
 } fixture_context;
 
 __declspec(dllimport) HRESULT D3D12XboxCreateDevice(void* adapter, const void* params, const GUID* riid, void** out);
@@ -383,10 +385,35 @@ uint64_t main_entry(const fixture_context* ctx, uint64_t unused1, uint64_t unuse
     CHECK(55, all(out.cpu, 0x50000000u) &&
                   ((completed_fn)FN(cotenant_fence, ctx->fence_get_completed))(cotenant_fence) == 7ull);
 
-    void* objects[] = {c1,      c2,       c3,        c4,       c5,      c6,   c7,   r6a,  r6b,  co1,  co2,  p1,
-                       p2,      p3,       src.res,   mid.res,  flag.res, early.res, out.res, cotenant_fence,
-                       cotenant_alloc, extra_q[0], extra_q[1], extra_q[2], extra_q[3], producer_fence, consumer_fence,
-                       producer_alloc, consumer_alloc, producer, consumer, dev};
+    // (f) A write another queue already waits on, with more work after it in the producer's list: the producer cuts
+    // right after the write (memory_wait.hpp cutsAfterWrite), so the waiter chains onto a submitted point instead of
+    // parking until the whole list is translated. The consumer reads what the producer wrote before the flag, and the
+    // copy after the flag still runs.
+    fill(mid.cpu, 0xDEAD0000u);
+    memset((void*)out.cpu, 0, BYTES);
+    memset((void*)early.cpu, 0, BYTES);
+    void* c8 = new_list(ctx, dev, LIST_COMPUTE, consumer_alloc);
+    void* p4 = new_list(ctx, dev, LIST_DIRECT, producer_alloc);
+    CHECK(56, c8 != 0 && p4 != 0);
+    ((wait64_fn)FN(c8, ctx->list_wait64))(c8, flag.va + 96, CMP_GREATER_EQUAL, 3, 0);
+    ((copy_fn)FN(c8, ctx->list_copy_buffer))(c8, out.res, 0, mid.res, 0, BYTES);
+    CHECK(57, submit(ctx, consumer, c8, consumer_fence, 9));
+    delay();
+    CHECK(58, out.cpu[0] == 0 && ((completed_fn)FN(consumer_fence, ctx->fence_get_completed))(consumer_fence) < 9);
+    const uint64_t cuts_before = ctx->cuts_after_writes();
+    ((copy_fn)FN(p4, ctx->list_copy_buffer))(p4, mid.res, 0, src.res, 0, BYTES);
+    ((write64_fn)FN(p4, ctx->list_write64_bop))(p4, flag.va + 96, 3, 0, 0);
+    ((copy_fn)FN(p4, ctx->list_copy_buffer))(p4, early.res, 0, src.res, 0, BYTES);
+    CHECK(59, submit(ctx, producer, p4, producer_fence, 4));
+    CHECK(60, ((set_event_fn)FN(consumer_fence, ctx->fence_set_event))(consumer_fence, 9, 0) >= 0 &&
+                  ((set_event_fn)FN(producer_fence, ctx->fence_set_event))(producer_fence, 4, 0) >= 0);
+    CHECK(61, all(out.cpu, 0x50000000u) && all(early.cpu, 0x50000000u));
+    CHECK(62, ctx->cuts_after_writes() > cuts_before);
+
+    void* objects[] = {c1, c2, c3, c4, c5, c6, c7, c8, r6a, r6b, co1, co2, p1, p2, p3, p4, src.res, mid.res,
+                       flag.res, early.res, out.res, cotenant_fence, cotenant_alloc, extra_q[0], extra_q[1],
+                       extra_q[2], extra_q[3], producer_fence, consumer_fence, producer_alloc, consumer_alloc,
+                       producer, consumer, dev};
     for (size_t i = 0; i < sizeof(objects) / sizeof(objects[0]); ++i)
     {
         ((release_fn)FN(objects[i], ctx->unknown_release))(objects[i]);

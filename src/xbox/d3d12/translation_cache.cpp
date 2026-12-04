@@ -1,5 +1,6 @@
 #include "xbox/d3d12/translation_cache.hpp"
 
+#include "common/config.hpp"
 #include "common/file_util.hpp"
 #include "common/log.hpp"
 #include "shader/compiler.hpp"
@@ -53,7 +54,9 @@ namespace ame::xbox::d3d12
     Md5 TranslationCache::keyBase(std::string_view kind, const shader::TargetFeatures& features)
     {
         Md5 h;
-        const std::string env = shader::translatorEnvironment();
+        // The settings flagged kConfigTranslation change what the translator emits (or print only while
+        // translating), so each value is its own key space.
+        const std::string env = translationSettings(ame::config());
         const uint64_t sizes[2] = {kind.size(), env.size()};
         h.updateValue(sizes).update(kind).update(env).updateValue(features);
         return h;

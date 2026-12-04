@@ -32,7 +32,7 @@ namespace ame::shader
         }
 
         // A field added to one of these structs must be added to its io() below as well (then update the count).
-        static_assert(fieldCount<ResourceBinding>() == 25, "update io(resource_binding)");
+        static_assert(fieldCount<ResourceBinding>() == 30, "update io(resource_binding)");
         static_assert(fieldCount<InstResourceInfo>() == 19, "update io(inst_resource_info)");
         static_assert(fieldCount<UserDataRead>() == 2, "update io(user_data_read)");
         static_assert(fieldCount<ResourcePlan>() == 8, "update io(resource_plan)");
@@ -41,7 +41,8 @@ namespace ame::shader
         static_assert(fieldCount<RenderTargetOutput>() == 3, "update io(render_target_output)");
         static_assert(fieldCount<GraphicsInterface>() == 25, "update io(graphics_interface)");
         static_assert(fieldCount<CompiledGraphicsStage>() == 11, "update io(compiled_graphics_stage)");
-        static_assert(fieldCount<CompiledSpirv>() == 16, "update io(compiled_spirv)");
+        static_assert(fieldCount<CompiledSpirv>() == 19, "update io(compiled_spirv)");
+        static_assert(fieldCount<RtCoverage>() == 13, "update io(rt_coverage)");
 
         struct Writer
         {
@@ -181,10 +182,11 @@ namespace ame::shader
         void io(A& a, ResourceBinding& b)
         {
             fields(a, b.binding, b.kind, b.stride_bytes, b.user_data_dword, b.table_offset_bytes, b.descriptor_dwords,
-                   b.is_oracle_builtin, b.is_fallback, b.fallback, b.is_root_descriptor, b.dim, b.stype, b.atomic_image,
-                   b.is_array, b.array_stride_bytes, b.is_address_table, b.typed_table_slot, b.runtime_stride,
-                   b.is_typed_buffer_table, b.is_bindless_resource_indir, b.is_bindless_sampler_indir,
-                   b.uses_heap_typed_table, b.has_inline_desc, b.inline_desc, b.debug_name);
+                   b.is_oracle_builtin, b.is_fallback, b.fallback, b.is_root_descriptor, b.dim, b.stype, b.atomic_image, b.atomic64,
+                   b.depth_compare, b.is_array, b.array_stride_bytes, b.is_address_table, b.is_as_table, b.typed_table_slot, b.words_table_slot,
+                   b.runtime_stride, b.offset_entry, b.is_typed_buffer_table, b.is_bindless_resource_indir,
+                   b.is_bindless_sampler_indir, b.uses_heap_typed_table, b.has_inline_desc, b.inline_desc,
+                   b.debug_name);
         }
 
         template <class A>
@@ -245,11 +247,19 @@ namespace ame::shader
         }
 
         template <class A>
+        void io(A& a, RtCoverage& r)
+        {
+            fields(a, r.sites, r.traversals, r.short_stack, r.one_exit, r.any_hit, r.live_outs, r.live_outs_unknown,
+                   r.classified, r.tir_sites, r.sites_outside, r.lifted, r.lift_decline, r.order_dependent);
+        }
+
+        template <class A>
         void io(A& a, CompiledSpirv& s)
         {
             fields(a, s.words, s.dispatch_blocks, s.cfg, s.cfg_fallback, s.address_table_binding,
-                   s.typed_buffer_table_binding, s.subgroup_size, s.local_size, s.dual_bank, s.half_wave,
-                   s.thread_blockers, s.per_thread, s.simt, s.tir, s.tir_decline);
+                   s.typed_buffer_table_binding, s.typed_table_entries, s.as_table_binding, s.subgroup_size,
+                   s.local_size, s.dual_bank, s.half_wave, s.thread_blockers, s.per_thread, s.simt, s.tir,
+                   s.tir_decline, s.rt);
         }
 
         template <class A>

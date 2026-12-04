@@ -4,6 +4,7 @@
 #include "shader/ir.hpp"
 #include "shader/resource_tracker.hpp"
 
+#include <bitset>
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
@@ -63,6 +64,24 @@ namespace ame::shader
 
     // `entry_exec_set`: every launched thread starts with its EXEC bit set.
     InstructionSet findExecTrue(const ir::Program& prog, bool entry_exec_set);
+
+    // Scalar state as one bit per register: SGPRs at their number, VCC at 106 / 107, M0 and SCC.
+    inline constexpr uint32_t kScalarVcc = 106u;
+    inline constexpr uint32_t kScalarM0 = 124u;
+    inline constexpr uint32_t kScalarScc = 127u;
+    using ScalarRegs = std::bitset<128>;
+
+    // The scalar state an instruction writes (`def`, EXEC aside) and what it reads as a number rather than as a
+    // lane mask whose bit of each lane is that lane's own (an EXEC / VCC operand, a v_cndmask selector): `use`
+    // always, `pass` only where a register of `def` is itself read as a number later (lane mask logic and copies,
+    // whose result is a number exactly where it is read as one).
+    struct ScalarEffects
+    {
+        ScalarRegs def{};
+        ScalarRegs use{};
+        ScalarRegs pass{};
+    };
+    ScalarEffects scalarEffects(const ir::Instruction& ins, bool wave32);
 
     bool isLdsMemoryOp(ir::OpKind op) noexcept;
     bool isGlobalMemOp(ir::OpKind op) noexcept;

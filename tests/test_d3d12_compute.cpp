@@ -2,6 +2,7 @@
 // (AME_SHADERS_RPF). The written buffer must match the CPU expectation. Skips (77) without archive or Vulkan.
 
 #include "apps/dev/shader_archive.hpp"
+#include "common/config.hpp"
 #include "nt/runtime.hpp"
 #include "xbox/d3d12/d3d12x_slots.hpp"
 #include "xbox/hle_registry.hpp"
@@ -66,8 +67,8 @@ namespace
 
 int main()
 {
-    const char* rpf = std::getenv("AME_SHADERS_RPF");
-    if (!rpf || !std::filesystem::exists(rpf))
+    const std::string& rpf = ame::config().debug.shaders_rpf;
+    if (rpf.empty() || !std::filesystem::exists(rpf))
     {
         std::printf("[SKIP] AME_SHADERS_RPF not set or missing\n");
         return kSkip;
@@ -78,7 +79,8 @@ int main()
     auto constants_shader = archive ? ame::dev::findNamedDxbc(*archive, kConstantsShaderName) : std::nullopt;
     if (!shader || !constants_shader)
     {
-        std::fprintf(stderr, "[FAIL] %s / %s not found in %s %s\n", kShaderName, kConstantsShaderName, rpf, err.c_str());
+        std::fprintf(stderr, "[FAIL] %s / %s not found in %s %s\n", kShaderName, kConstantsShaderName, rpf.c_str(),
+                     err.c_str());
         return 1;
     }
     archive.reset();

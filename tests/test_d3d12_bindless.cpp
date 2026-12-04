@@ -8,12 +8,12 @@
 #include "shader/xbox_container.hpp"
 #include "xbox/d3d12/d3d12x_slots.hpp"
 #include "xbox/hle_registry.hpp"
+#include "xbox_dxbc.hpp"
 
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <vector>
-#include <zlib.h>
 
 #ifndef AME_D3D12_BINDLESS_EXE
 #error "AME_D3D12_BINDLESS_EXE path must be defined"
@@ -39,105 +39,6 @@ namespace
         return g;
     }
 
-    template <class T>
-    void writeAt(std::vector<uint8_t>& buf, size_t off, const T& val)
-    {
-        if (buf.size() < off + sizeof(T))
-        {
-            buf.resize(off + sizeof(T), 0u);
-        }
-        std::memcpy(buf.data() + off, &val, sizeof(T));
-    }
-
-    // Builds a minimal Xbox DXBC container holding a single wave32 native compute program (XDAT -> XBCH -> FSSM).
-    std::vector<uint8_t> buildXboxComputeDxbc(const std::vector<uint32_t>& code,
-                                              const std::vector<ame::shader::RootLayoutEntry>& layout,
-                                              uint32_t user_sgprs)
-    {
-        constexpr uint64_t kAbsent = 0xDEADBEEFDEADBEEFull;
-        const size_t rec = 0x80;
-        const size_t rec_total = 0x54 + 0x34;
-        const size_t code_off = rec + rec_total;
-        const size_t code_size = code.size() * sizeof(uint32_t);
-        const size_t layout_off = code_off + code_size;
-        const size_t layout_size = layout.size() * 20u;
-        const size_t payload_size = layout_off + layout_size;
-
-        std::vector<uint8_t> fssm(0x10 + payload_size, 0u);
-        std::memcpy(fssm.data(), "FSSM", 4);
-        writeAt<uint32_t>(fssm, 4, 0x101u);
-        writeAt<uint64_t>(fssm, 8, payload_size);
-
-        const size_t p = 0x10;
-        for (size_t slot_off : {size_t{0x08}, size_t{0x10}, size_t{0x18}, size_t{0x20}, size_t{0x28}, size_t{0x30},
-                                size_t{0x48}})
-        {
-            writeAt<uint64_t>(fssm, p + slot_off, kAbsent);
-        }
-        writeAt<uint64_t>(fssm, p + 0x60, rec); // CS slot
-
-        writeAt<uint64_t>(fssm, p + rec + 0x00, code_off);
-        writeAt<uint64_t>(fssm, p + rec + 0x08, code_size);
-        writeAt<uint32_t>(fssm, p + rec + 0x14, 1u << 5); // wave32
-        writeAt<uint64_t>(fssm, p + rec + 0x28, layout_off);
-        writeAt<uint64_t>(fssm, p + rec + 0x30, 0u);
-        writeAt<uint32_t>(fssm, p + rec + 0x38, static_cast<uint32_t>(layout.size()));
-        writeAt<uint32_t>(fssm, p + rec + 0x3C, 0u);
-        writeAt<uint32_t>(fssm, p + rec + 0x4C, 0u);
-        writeAt<uint32_t>(fssm, p + rec + 0x50, (64u << 20) | 32u); // 64 SGPRs, 32 VGPRs
-
-        const size_t cs_ext = p + rec + 0x54;
-        writeAt<uint32_t>(fssm, cs_ext + 0x24, (user_sgprs & 0x1Fu) << 1); // COMPUTE_PGM_RSRC2
-        writeAt<uint32_t>(fssm, cs_ext + 0x28, 1u);                        // threadgroup X = 1
-        writeAt<uint32_t>(fssm, cs_ext + 0x2C, 1u);                        // threadgroup Y = 1
-        writeAt<uint32_t>(fssm, cs_ext + 0x30, 1u);                        // threadgroup Z = 1
-
-        std::memcpy(fssm.data() + p + code_off, code.data(), code_size);
-        for (size_t i = 0; i < layout.size(); ++i)
-        {
-            const size_t e = p + layout_off + i * 20u;
-            writeAt<uint32_t>(fssm, e + 0, layout[i].root_type);
-            writeAt<uint32_t>(fssm, e + 4, layout[i].table_offset_dwords);
-            writeAt<uint32_t>(fssm, e + 8, layout[i].user_sgprs);
-            writeAt<uint32_t>(fssm, e + 12, layout[i].base_register);
-            writeAt<uint8_t>(fssm, e + 16, layout[i].first_user_data_dword);
-            writeAt<uint8_t>(fssm, e + 17, layout[i].root_slot);
-        }
-
-        uLongf packed_len = ::compressBound(static_cast<uLong>(fssm.size()));
-        std::vector<uint8_t> packed(packed_len);
-        ::compress(packed.data(), &packed_len, fssm.data(), static_cast<uLong>(fssm.size()));
-        packed.resize(packed_len);
-
-        std::vector<uint8_t> xbch(0x18 + packed.size(), 0u);
-        std::memcpy(xbch.data(), "XBCH", 4);
-        writeAt<uint32_t>(xbch, 4, 3u);
-        writeAt<uint64_t>(xbch, 8, packed.size());
-        writeAt<uint64_t>(xbch, 16, fssm.size());
-        std::memcpy(xbch.data() + 0x18, packed.data(), packed.size());
-
-        std::vector<uint8_t> dxil(0x30 + xbch.size(), 0u);
-        std::memcpy(dxil.data() + 0x18, "XDAT", 4);
-        writeAt<uint32_t>(dxil, 0x1C, 1u); // entry_count
-        writeAt<uint32_t>(dxil, 0x24, 0x0Du);
-        writeAt<uint32_t>(dxil, 0x28, 0x30u);
-        writeAt<uint32_t>(dxil, 0x2C, static_cast<uint32_t>(xbch.size()));
-        std::memcpy(dxil.data() + 0x30, xbch.data(), xbch.size());
-
-        const size_t part_off = 36u;
-        const size_t total = part_off + 8u + dxil.size();
-        std::vector<uint8_t> dxbc(total, 0u);
-        std::memcpy(dxbc.data(), "DXBC", 4);
-        writeAt<uint32_t>(dxbc, 20, 1u);
-        writeAt<uint32_t>(dxbc, 24, static_cast<uint32_t>(total));
-        writeAt<uint32_t>(dxbc, 28, 1u);
-        writeAt<uint32_t>(dxbc, 32, static_cast<uint32_t>(part_off));
-        std::memcpy(dxbc.data() + part_off, "DXIL", 4);
-        writeAt<uint32_t>(dxbc, part_off + 4, static_cast<uint32_t>(dxil.size()));
-        std::memcpy(dxbc.data() + part_off + 8, dxil.data(), dxil.size());
-        return dxbc;
-    }
-
     // Mirrors FixtureContext in d3d12_bindless_win64.c.
     struct FixtureContext
     {
@@ -152,11 +53,11 @@ namespace
         uint32_t unknown_release;
         uint32_t dev_create_queue, dev_create_allocator, dev_create_list_x, dev_create_heap, dev_increment;
         uint32_t dev_create_root_signature, dev_create_pso, dev_create_committed, dev_create_srv, dev_create_uav;
-        uint32_t dev_create_sampler, dev_copy_simple, dev_create_fence;
+        uint32_t dev_create_sampler, dev_copy_simple, dev_create_fence, dev_create_dsv;
         uint32_t heap_cpu_start, heap_gpu_start;
         uint32_t res_map;
         uint32_t list_close, list_reset, list_dispatch, list_barrier, list_set_pso, list_set_heaps;
-        uint32_t list_set_root_sig, list_set_root_constants;
+        uint32_t list_set_root_sig, list_set_root_constants, list_clear_dsv;
         uint32_t allocator_reset;
         uint32_t queue_execute, queue_signal;
         uint32_t fence_set_event;
@@ -250,9 +151,9 @@ int main()
     img_sample_layout[2].user_sgprs = 4u;
     img_sample_layout[2].root_slot = 0u;
 
-    const auto buf_dxbc = buildXboxComputeDxbc(buf_code, buf_layout, 8u);
-    const auto img_store_dxbc = buildXboxComputeDxbc(img_store_code, buf_layout, 8u);
-    const auto img_sample_dxbc = buildXboxComputeDxbc(img_sample_code, img_sample_layout, 8u);
+    const auto buf_dxbc = ame::test::buildComputeDxbc(buf_code, buf_layout, 8u);
+    const auto img_store_dxbc = ame::test::buildComputeDxbc(img_store_code, buf_layout, 8u);
+    const auto img_sample_dxbc = ame::test::buildComputeDxbc(img_sample_code, img_sample_layout, 8u);
 
     ame::nt::WindowsRuntime rt;
     if (!rt.initialize())
@@ -305,6 +206,7 @@ int main()
     ctx.dev_create_sampler = slots::ID3D12Device::CreateSampler;
     ctx.dev_copy_simple = slots::ID3D12Device::CopyDescriptorsSimple;
     ctx.dev_create_fence = slots::ID3D12Device::CreateFence;
+    ctx.dev_create_dsv = slots::ID3D12Device::CreateDepthStencilView;
     ctx.heap_cpu_start = slots::ID3D12DescriptorHeap::GetCPUDescriptorHandleForHeapStart;
     ctx.heap_gpu_start = slots::ID3D12DescriptorHeap::GetGPUDescriptorHandleForHeapStart;
     ctx.res_map = slots::ID3D12Resource::Map;
@@ -316,6 +218,7 @@ int main()
     ctx.list_set_heaps = slots::ID3D12GraphicsCommandList::SetDescriptorHeaps;
     ctx.list_set_root_sig = slots::ID3D12GraphicsCommandList::SetComputeRootSignature;
     ctx.list_set_root_constants = slots::ID3D12GraphicsCommandList::SetComputeRoot32BitConstants;
+    ctx.list_clear_dsv = slots::ID3D12GraphicsCommandList::ClearDepthStencilView;
     ctx.allocator_reset = slots::ID3D12CommandAllocator::Reset;
     ctx.queue_execute = slots::ID3D12CommandQueue::ExecuteCommandLists;
     ctx.queue_signal = slots::ID3D12CommandQueue::Signal;
@@ -340,6 +243,6 @@ int main()
         return 1;
     }
     std::printf("[PASS] whole-heap bindless: SSBO/typed/UAV-image/sampled-image/sampler slots 300..8000, OOB=0, "
-                "live overwrite, CopyDescriptorsSimple, and direct guest heap writes\n");
+                "live overwrite, CopyDescriptorsSimple, direct guest heap writes, and a depth/stencil UAV\n");
     return 0;
 }

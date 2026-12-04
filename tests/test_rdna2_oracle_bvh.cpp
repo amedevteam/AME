@@ -1,7 +1,7 @@
 // image_bvh_intersect_ray and image_bvh64_intersect_ray on the Radeon: randomized and edge-case sweeps against
-// the CPU reference (bvh_reference.hpp), and oracle cases built from them.
+// the CPU reference (shader/bvh_reference.hpp), and oracle cases built from them.
 
-#include "bvh_reference.hpp"
+#include "shader/bvh_reference.hpp"
 #include "rdna2_oracle/amdgpu_umd.hpp"
 #include "rdna2_oracle/validator.hpp"
 #include "shader/resource_tracker.hpp"

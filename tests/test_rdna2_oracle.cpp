@@ -107,10 +107,15 @@ namespace
 
     // f64 cases: an f64 high dword can look like an f32 NaN, so the cross-vendor NaN allowance is off.
     bool g_exact_nans = false;
+    // The 32-dword rows of the output (bit k: dwords 32k to 32k + 31) whose NaNs may differ in sign and payload from
+    // the hardware's on any device: v_mul_legacy_f32 returns the driver's multiply NaN (rdna_mul_legacy_f32).
+    uint64_t g_nan_payload_rows = 0;
 
     bool verifyOne(const DispatchSpec& spec,
                     const std::vector<uint32_t>& expected,
-                    std::string_view preferred_vk_device);
+                    std::string_view preferred_vk_device, bool tir_only = false);
+    bool verifyCaseWithRootDescriptors(DispatchSpec spec, const std::vector<uint32_t>& expected,
+                                       std::string_view preferred_vk);
 
     // The case as one thread: the Radeon runs it as a wave with a single lane launched, which is what per-thread
     // compute with per_thread_wave_ops emulates for every thread. There is no CPU reference for this form, so
@@ -191,6 +196,39 @@ namespace
         return true;
     }
 
+    // A wave64 case through TIR, on one 64-wide subgroup where the device has them (@tir64) or on 32-wide
+    // subgroups, the wave split over two (@tir32, tir::splitWave64). TIR does not take the oracle ABI, so such a
+    // case gets the root layout that puts the same values in the same SGPRs: the input VA in s[0:1], the output VA
+    // in s[2:3] and the params in s4..s7.
+    DispatchSpec tirVariant(const DispatchSpec& spec, bool subgroup64)
+    {
+        namespace sh = ame::shader;
+        DispatchSpec t = spec;
+        t.name += subgroup64 ? "@tir64" : "@tir32";
+        t.compile_opts.features.compute_ir = sh::kShaderIrOn;
+        t.compile_opts.features.maximal_reconvergence = true;
+        t.compile_opts.features.subgroup64 = subgroup64;
+        if (!t.root_layout.empty()) return t;
+        auto entry = [](uint32_t type, uint8_t dword, uint32_t count, uint8_t slot) {
+            sh::RootLayoutEntry e{};
+            e.root_type = type;
+            e.first_user_data_dword = dword;
+            e.user_sgprs = count;
+            e.root_slot = slot;
+            return e;
+        };
+        t.root_layout = {entry(sh::root_entry::descriptor, 0, 2, 0), entry(sh::root_entry::descriptor, 2, 2, 1),
+                         entry(sh::root_entry::constants, 4, 4, 2)};
+        t.used_resources.resize(2);
+        t.used_resources[0].root_type = sh::root_entry::descriptor;
+        t.used_resources[0].resource_type = 0; // SRV
+        t.used_resources[0].first_user_data_dword = 0;
+        t.used_resources[1].root_type = sh::root_entry::descriptor;
+        t.used_resources[1].resource_type = 3; // UAV
+        t.used_resources[1].first_user_data_dword = 2;
+        return t;
+    }
+
     bool verifyCase(const DispatchSpec& spec,
                      const std::vector<uint32_t>& expected,
                      std::string_view preferred_vk_device)
@@ -202,6 +240,14 @@ namespace
             dual.name += "@subgroup32";
             dual.compile_opts.features.subgroup64 = false;
             ok &= verifyOne(dual, expected, preferred_vk_device);
+        }
+        if (!spec.compile_opts.wave32)
+        {
+            if (spec.compile_opts.features.subgroup64)
+            {
+                ok &= verifyOne(tirVariant(spec, true), expected, preferred_vk_device, true);
+            }
+            ok &= verifyOne(tirVariant(spec, false), expected, preferred_vk_device, true);
         }
         ok &= verifyLaneAlone(spec, preferred_vk_device);
         return ok;
@@ -218,9 +264,10 @@ namespace
         }
     }
 
+    // `tir_only`: the case only checks the TIR translation, and is skipped when TIR declines the program.
     bool verifyOne(const DispatchSpec& spec,
                     const std::vector<uint32_t>& expected,
-                    std::string_view preferred_vk_device)
+                    std::string_view preferred_vk_device, bool tir_only)
     {
         if (const char* filter = std::getenv("AME_ORACLE_CASES");
             filter != nullptr && spec.name.find(filter) == std::string::npos)
@@ -277,9 +324,15 @@ namespace
         auto is_f32_nan = [](uint32_t bits) noexcept {
             return (bits & 0x7FFFFFFFu) > 0x7F800000u;
         };
-        // An f16 NaN in the low half with an identical high half (16-bit results preserve the upper half).
+        // Each 16-bit half the same or an f16 NaN in both (16-bit results preserve the upper half).
         auto is_f16_nan_pair = [](uint32_t a, uint32_t b) noexcept {
-            return (a >> 16) == (b >> 16) && (a & 0x7FFFu) > 0x7C00u && (b & 0x7FFFu) > 0x7C00u;
+            for (const uint32_t sh : {0u, 16u})
+            {
+                const uint32_t x = (a >> sh) & 0xFFFFu;
+                const uint32_t y = (b >> sh) & 0xFFFFu;
+                if (x != y && !((x & 0x7FFFu) > 0x7C00u && (y & 0x7FFFu) > 0x7C00u)) return false;
+            }
+            return true;
         };
         const bool cross_vendor = (preferred_vk_device == "NVIDIA");
 
@@ -288,16 +341,25 @@ namespace
             std::cerr << "[FAIL] " << spec.name << " (HW vs VK): " << res.error << "\n";
             return false;
         }
+        if (tir_only && !res.tir)
+        {
+            std::cout << "[SKIP] " << spec.name << ": TIR declined (" << res.tir_decline << ")\n";
+            return true;
+        }
         if (!res.exact_match)
         {
-            bool only_nan_payload_diff = cross_vendor && !g_exact_nans && res.hw_output.size() == res.vk_output.size();
+            const bool vendor_nans = cross_vendor && !g_exact_nans;
+            bool only_nan_payload_diff =
+                (vendor_nans || g_nan_payload_rows != 0u) && res.hw_output.size() == res.vk_output.size();
             if (only_nan_payload_diff)
             {
                 for (size_t i = 0; i < res.hw_output.size(); ++i)
                 {
+                    const bool payload_free =
+                        vendor_nans || (i / 32u < 64u && ((g_nan_payload_rows >> (i / 32u)) & 1u) != 0u);
                     if (res.hw_output[i] != res.vk_output[i] &&
-                        !(is_f32_nan(res.hw_output[i]) && is_f32_nan(res.vk_output[i])) &&
-                        !is_f16_nan_pair(res.hw_output[i], res.vk_output[i]))
+                        !(payload_free && is_f32_nan(res.hw_output[i]) && is_f32_nan(res.vk_output[i])) &&
+                        !((vendor_nans || payload_free) && is_f16_nan_pair(res.hw_output[i], res.vk_output[i])))
                     {
                         only_nan_payload_diff = false;
                         break;
@@ -310,13 +372,13 @@ namespace
                 return false;
             }
             std::cout << "[PASS] " << spec.name << " (" << expected.size()
-                      << " dwords match across Radeon HW == NVIDIA SPIR-V, modulo qNaN payload)\n";
+                      << " dwords match across Radeon HW == Vulkan SPIR-V, modulo qNaN payload)\n";
             return true;
         }
 
         std::cout << "[PASS] " << spec.name << " (" << expected.size()
                   << " dwords bit-exact across CPU ref == Radeon HW == Vulkan SPIR-V"
-                  << (res.wave_layout.empty() ? "" : ", " + res.wave_layout) << ")\n";
+                  << (res.wave_layout.empty() ? "" : ", " + res.wave_layout) << (res.tir ? ", TIR" : "") << ")\n";
         return true;
     }
 
@@ -580,7 +642,11 @@ namespace
             spec.input_dwords[i + 32] = b;
             expected[i] = mulLegacyF32Bits(a, b);
         }
-        return verifyCase(spec, expected, preferred_vk);
+        // NaN results are the driver's multiply's.
+        g_nan_payload_rows = 1u;
+        const bool ok = verifyCase(spec, expected, preferred_vk);
+        g_nan_payload_rows = 0u;
+        return ok;
     }
 
     // Test 8: SDWA byte/word extraction, sign extension, and UNUSED_PAD (Wave32)
@@ -726,6 +792,451 @@ namespace
             expected[i] = spec.input_dwords[31u - i];
         }
         return verifyCase(spec, expected, preferred_vk);
+    }
+
+    // LDS accesses past the allocation: a returning atomic and a read give 0, the atomic and the write change
+    // nothing the read could see. Every lane hits the same dwords, so a translation that parks them in shared
+    // spare slots returns what the other lanes left there.
+    bool testLdsOutOfRange(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "lds_out_of_range";
+        spec.lds_bytes = 256u;
+        spec.compile_opts.lds_bytes = 256u;
+        spec.gfx10_code = {
+            0x34020082u,                          // v_lshlrev_b32_e32 v1, 2, v0
+            // The TIR variant's runner binds the output second, so the input must be used.
+            0xDC308000u, 0x09000001u,             // global_load_dword v9, v1, s[0:1]
+            0xBF8C3F70u,                          // s_waitcnt vmcnt(0)
+            0x4A0402FFu, 0x00010000u,             // v_add_nc_u32_e32 v2, 0x10000, v1
+            0x4A0A0081u,                          // v_add_nc_u32_e32 v5, 1, v0
+            0xD8800000u, 0x03000502u,             // ds_add_rtn_u32 v3, v2, v5
+            0xD8340004u, 0x00000502u,             // ds_write_b32 v2, v5 offset:4
+            0xD8D80008u, 0x04000002u,             // ds_read_b32 v4, v2 offset:8
+            0xBF8CC07Fu,                          // s_waitcnt lgkmcnt(0)
+            0xDC708000u, 0x00020301u,             // global_store_dword v1, v3, s[2:3]
+            0xDC708080u, 0x00020401u,             // global_store_dword v1, v4, s[2:3] offset:128
+            0xBF810000u,                          // s_endpgm
+        };
+        spec.output_dword_count = 64;
+        const std::vector<uint32_t> expected(64, 0u);
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        ok &= verifyOne(tirVariant(spec, false), expected, preferred_vk, true);
+        return ok;
+    }
+
+    // v_cndmask_b32 takes the float input modifiers as sign-bit operations on either source (the compiler's
+    // conditional negate and abs), NaNs and integers included.
+    bool testCndmaskModifiers(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "cndmask_modifiers";
+        spec.gfx10_code = {
+            0x34020082u,                          // v_lshlrev_b32_e32 v1, 2, v0
+            0xDC308000u, 0x02000001u,             // global_load_dword v2, v1, s[0:1]
+            0x7D880090u,                          // v_cmp_gt_u32_e32 vcc_lo, 16, v0
+            0xBF8C3F70u,                          // s_waitcnt vmcnt(0)
+            0xD5010003u, 0x41AA0502u,             // v_cndmask_b32_e64 v3, v2, -v2, vcc_lo
+            0xD5010104u, 0x21AA0502u,             // v_cndmask_b32_e64 v4, -|v2|, v2, vcc_lo
+            0xD5010105u, 0x41A80902u,             // v_cndmask_b32_e64 v5, |v2|, -s4, vcc_lo
+            0xDC708000u, 0x00020301u,             // global_store_dword v1, v3, s[2:3]
+            0xDC708080u, 0x00020401u,             // global_store_dword v1, v4, s[2:3] offset:128
+            0xDC708100u, 0x00020501u,             // global_store_dword v1, v5, s[2:3] offset:256
+            0xBF810000u,                          // s_endpgm
+        };
+        const uint32_t kIn[8] = {0x3F800000u, 0xBF800000u, 0x00000000u, 0x80000000u,
+                                 0x7FC00001u, 0xFFC00000u, 0x00000005u, 0x7F800000u};
+        spec.input_dwords.resize(32);
+        for (uint32_t i = 0; i < 32; ++i) spec.input_dwords[i] = kIn[i % 8u] ^ (i < 8u ? 0u : (i << 8));
+        spec.params = {0x40490FDBu, 0u, 0u, 0u};
+        spec.output_dword_count = 96;
+        std::vector<uint32_t> expected(96);
+        for (uint32_t i = 0; i < 32; ++i)
+        {
+            const uint32_t v = spec.input_dwords[i];
+            const bool vcc = i < 16u;
+            expected[i] = vcc ? (v ^ 0x80000000u) : v;
+            expected[32 + i] = vcc ? v : (v | 0x80000000u);
+            expected[64 + i] = vcc ? (spec.params[0] ^ 0x80000000u) : (v & 0x7FFFFFFFu);
+        }
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        ok &= verifyOne(tirVariant(spec, false), expected, preferred_vk, true);
+        return ok;
+    }
+
+    // VOP3P operand selection: inline float constants, neg_lo / neg_hi, op_sel / op_sel_hi.
+    // Every value and result is exact in f16.
+    bool testVop3pOperands(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "vop3p_operands";
+        spec.gfx10_code = {
+            0x34020082u,                          // v_lshlrev_b32_e32 v1, 2, v0
+            0xDC308000u, 0x02000001u,             // global_load_dword v2, v1, s[0:1]
+            0xBF8C3F70u,                          // s_waitcnt vmcnt(0)
+            0xCC0E4003u, 0x1BCDE902u,             // v_pk_fma_f16 v3, v2, 2.0, -1.0
+            0xCC0F4204u, 0x5A020502u,             // v_pk_add_f16 v4, v2, v2 neg_lo:[0,1] neg_hi:[0,1]
+            0xCC0F4005u, 0x1A01E102u,             // v_pk_add_f16 v5, v2, 0.5
+            0xCC0F4006u, 0x0A01E502u,             // v_pk_add_f16 v6, v2, 1.0 op_sel_hi:[1,0]
+            0xCC0F4007u, 0x5A020502u,             // v_pk_add_f16 v7, v2, v2 neg_lo:[0,1]
+            0xCC105008u, 0x0A000902u,             // v_pk_mul_f16 v8, v2, s4 op_sel:[0,1] op_sel_hi:[1,0]
+            0xDC708000u, 0x00020301u,             // global_store_dword v1, v3, s[2:3]
+            0xDC708080u, 0x00020401u,             // global_store_dword v1, v4, s[2:3] offset:128
+            0xDC708100u, 0x00020501u,             // global_store_dword v1, v5, s[2:3] offset:256
+            0xDC708180u, 0x00020601u,             // global_store_dword v1, v6, s[2:3] offset:384
+            0xDC708200u, 0x00020701u,             // global_store_dword v1, v7, s[2:3] offset:512
+            0xDC708280u, 0x00020801u,             // global_store_dword v1, v8, s[2:3] offset:640
+            0xBF810000u,                          // s_endpgm
+        };
+        const float kX[8] = {1.5f, -3.0f, 0.25f, 2.0f, -0.5f, 4.0f, 0.75f, -1.25f};
+        spec.input_dwords.resize(32);
+        std::vector<std::pair<float, float>> x(32);
+        for (uint32_t i = 0; i < 32; ++i)
+        {
+            x[i] = {kX[i % 8u], kX[(i / 4u) % 8u]};
+            spec.input_dwords[i] = packF16x2(x[i].first, x[i].second);
+        }
+        spec.params = {packF16x2(2.0f, 0.5f), 0u, 0u, 0u};
+        spec.output_dword_count = 192;
+        std::vector<uint32_t> expected(192);
+        for (uint32_t i = 0; i < 32; ++i)
+        {
+            const auto [lo, hi] = x[i];
+            // An inline constant is the f16 value in the low half and 0 in the high one (op_sel_hi picks 0).
+            expected[i] = packF16x2(2.0f * lo - 1.0f, 0.0f);
+            expected[32 + i] = packF16x2(0.0f, 0.0f);
+            expected[64 + i] = packF16x2(lo + 0.5f, hi);
+            expected[96 + i] = packF16x2(lo + 1.0f, hi + 1.0f);
+            expected[128 + i] = packF16x2(0.0f, hi + hi);
+            expected[160 + i] = packF16x2(lo * 0.5f, hi * 2.0f);
+        }
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        ok &= verifyOne(tirVariant(spec, false), expected, preferred_vk, true);
+        return ok;
+    }
+
+    // Input modifiers together with DPP and SDWA: the permuted or selected source takes neg / abs.
+    bool testDppSdwaModifiers(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "dpp_sdwa_modifiers";
+        spec.gfx10_code = {
+            0x34020082u,                          // v_lshlrev_b32_e32 v1, 2, v0
+            0xDC308000u, 0x02000001u,             // global_load_dword v2, v1, s[0:1]
+            0x7D880090u,                          // v_cmp_gt_u32_e32 vcc_lo, 16, v0
+            0xBF8C3F70u,                          // s_waitcnt vmcnt(0)
+            0x060604FAu, 0xFF90B102u,             // v_add_f32_dpp v3, -v2, |v2| quad_perm:[1,0,3,2]
+            0x020804FAu, 0xFF40B102u,             // v_cndmask_b32_dpp v4, v2, -v2, vcc_lo quad_perm:[1,0,3,2]
+            0x020A04F9u, 0x26150602u,             // v_cndmask_b32_sdwa v5, -v2, |v2|, vcc_lo src0_sel:WORD_1
+            0x100C04F9u, 0x26160502u,             // v_mul_f32_sdwa v6, -v2, |v2| dst_sel:WORD_1 dst_unused:UNUSED_PAD
+            0xDC708000u, 0x00020301u,             // global_store_dword v1, v3, s[2:3]
+            0xDC708080u, 0x00020401u,             // global_store_dword v1, v4, s[2:3] offset:128
+            0xDC708100u, 0x00020501u,             // global_store_dword v1, v5, s[2:3] offset:256
+            0xDC708180u, 0x00020601u,             // global_store_dword v1, v6, s[2:3] offset:384
+            0xBF810000u,                          // s_endpgm
+        };
+        const float kX[8] = {1.5f, -3.0f, 0.25f, 2.0f, -0.5f, 4.0f, 0.75f, -1.25f};
+        spec.input_dwords.resize(32);
+        for (uint32_t i = 0; i < 32; ++i) spec.input_dwords[i] = f32ToU32(kX[(i * 3u) % 8u] * static_cast<float>(1u + i / 8u));
+        spec.output_dword_count = 128;
+        std::vector<uint32_t> expected(128);
+        for (uint32_t i = 0; i < 32; ++i)
+        {
+            const uint32_t v = spec.input_dwords[i];
+            const uint32_t p = spec.input_dwords[i ^ 1u];
+            const bool vcc = i < 16u;
+            expected[i] = f32ToU32(-u32ToF32(p) + std::fabs(u32ToF32(v)));
+            expected[32 + i] = vcc ? (v ^ 0x80000000u) : p;
+            expected[64 + i] = vcc ? (v & 0x7FFFFFFFu) : ((v >> 16) ^ 0x80000000u);
+            expected[96 + i] = (f32ToU32(-u32ToF32(v) * std::fabs(u32ToF32(v))) & 0xFFFFu) << 16;
+        }
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        ok &= verifyOne(tirVariant(spec, false), expected, preferred_vk, true);
+        return ok;
+    }
+
+    // Bit field extracts at the edges: v_bfe width is S2[4:0] (32 is 0), a field reaching past bit 31 is the shifted
+    // source (sign-extended from bit 31 for the signed forms), and s_bfe takes widths up to 127.
+    bool testBfeEdges(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "bfe_edges";
+        spec.gfx10_code = {
+            0x34020082u,                          // v_lshlrev_b32_e32 v1, 2, v0
+            0xDC308000u, 0x02000001u,             // global_load_dword v2, v1, s[0:1]
+            0x16060087u,                          // v_mul_u32_u24_e32 v3, 7, v0
+            0x3606069Fu,                          // v_and_b32_e32 v3, 31, v3
+            0x1608008Du,                          // v_mul_u32_u24_e32 v4, 13, v0
+            0x4A080883u,                          // v_add_nc_u32_e32 v4, 3, v4
+            0x360808BFu,                          // v_and_b32_e32 v4, 63, v4
+            0x9406FF04u, 0x00180010u,             // s_bfe_i32 s6, s4, 0x180010
+            0x9387FF04u, 0x00400004u,             // s_bfe_u32 s7, s4, 0x400004
+            0xBF8C3F70u,                          // s_waitcnt vmcnt(0)
+            0xD5480005u, 0x04120702u,             // v_bfe_u32 v5, v2, v3, v4
+            0xD5490006u, 0x04120702u,             // v_bfe_i32 v6, v2, v3, v4
+            0x7E0E0206u,                          // v_mov_b32_e32 v7, s6
+            0x7E100207u,                          // v_mov_b32_e32 v8, s7
+            0xDC708000u, 0x00020501u,             // global_store_dword v1, v5, s[2:3]
+            0xDC708080u, 0x00020601u,             // global_store_dword v1, v6, s[2:3] offset:128
+            0xDC708100u, 0x00020701u,             // global_store_dword v1, v7, s[2:3] offset:256
+            0xDC708180u, 0x00020801u,             // global_store_dword v1, v8, s[2:3] offset:384
+            0xBF810000u,                          // s_endpgm
+        };
+        spec.input_dwords.resize(32);
+        for (uint32_t i = 0; i < 32; ++i) spec.input_dwords[i] = (i & 1u) ? 0x80000000u | (i * 0x01234567u) : 0x7654321Fu ^ (i << 20);
+        spec.params = {0x80001234u, 0u, 0u, 0u};
+        spec.output_dword_count = 128;
+        auto bfe = [](uint32_t x, uint32_t off, uint32_t w, bool sgn) -> uint32_t {
+            if (w == 0u) return 0u;
+            if (off + w >= 32u) return sgn ? static_cast<uint32_t>(static_cast<int32_t>(x) >> off) : x >> off;
+            const uint32_t f = (x >> off) & ((1u << w) - 1u);
+            return sgn ? static_cast<uint32_t>(static_cast<int32_t>(f << (32u - w)) >> (32u - w)) : f;
+        };
+        std::vector<uint32_t> expected(128);
+        for (uint32_t i = 0; i < 32; ++i)
+        {
+            const uint32_t off = (i * 7u) & 31u;
+            const uint32_t w = (i * 13u + 3u) & 31u;
+            expected[i] = bfe(spec.input_dwords[i], off, w, false);
+            expected[32 + i] = bfe(spec.input_dwords[i], off, w, true);
+            expected[64 + i] = bfe(spec.params[0], 16u, 24u, true);
+            expected[96 + i] = bfe(spec.params[0], 4u, 64u, false);
+        }
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        ok &= verifyOne(tirVariant(spec, false), expected, preferred_vk, true);
+        return ok;
+    }
+
+    // v_perm_b32 selectors 8-11 (the top bit of bytes 1, 3, 5, 7 of {S0, S1}), 12 (0x00), 13+ (0xFF) and bytes.
+    bool testPermSelectors(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "perm_selectors";
+        spec.gfx10_code = {
+            0x34020082u,                          // v_lshlrev_b32_e32 v1, 2, v0
+            0xDC308000u, 0x02000001u,             // global_load_dword v2, v1, s[0:1]
+            0xBF8C3F70u,                          // s_waitcnt vmcnt(0)
+            0xD7440003u, 0x03FC0902u, 0x0B0A0908u, // v_perm_b32 v3, v2, s4, 0x0b0a0908
+            0xD7440004u, 0x03FC0902u, 0x0D0C0603u, // v_perm_b32 v4, v2, s4, 0x0d0c0603
+            0xDC708000u, 0x00020301u,             // global_store_dword v1, v3, s[2:3]
+            0xDC708080u, 0x00020401u,             // global_store_dword v1, v4, s[2:3] offset:128
+            0xBF810000u,                          // s_endpgm
+        };
+        spec.input_dwords.resize(32);
+        for (uint32_t i = 0; i < 32; ++i) spec.input_dwords[i] = ((i & 1u) << 31) | ((i & 2u) << 14) | (i * 0x00110101u);
+        spec.params = {0x12348765u, 0u, 0u, 0u};
+        spec.output_dword_count = 64;
+        auto perm = [](uint32_t s0, uint32_t s1, uint32_t sel) {
+            const uint64_t in = (static_cast<uint64_t>(s0) << 32) | s1;
+            uint32_t d = 0;
+            for (uint32_t k = 0; k < 4u; ++k)
+            {
+                const uint32_t c = (sel >> (8u * k)) & 0xFFu;
+                uint32_t b = 0xFFu;
+                if (c < 8u) b = static_cast<uint32_t>(in >> (8u * c)) & 0xFFu;
+                else if (c < 12u) b = ((in >> (8u * (2u * (c - 8u) + 1u) + 7u)) & 1u) ? 0xFFu : 0u;
+                else if (c == 12u) b = 0u;
+                d |= b << (8u * k);
+            }
+            return d;
+        };
+        std::vector<uint32_t> expected(64);
+        for (uint32_t i = 0; i < 32; ++i)
+        {
+            expected[i] = perm(spec.input_dwords[i], spec.params[0], 0x0B0A0908u);
+            expected[32 + i] = perm(spec.input_dwords[i], spec.params[0], 0x0D0C0603u);
+        }
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        ok &= verifyOne(tirVariant(spec, false), expected, preferred_vk, true);
+        return ok;
+    }
+
+    // s_lshl{1..4}_add_u32 set SCC when (S0 << N) + S1 overflows 32 bits, through the shift or through the add.
+    bool testLshlAddScc(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "lshl_add_scc";
+        spec.gfx10_code = {
+            0x34020082u,                          // v_lshlrev_b32_e32 v1, 2, v0
+            0xDC308000u, 0x09000001u,             // global_load_dword v9, v1, s[0:1] (see lds_out_of_range)
+            0xBF8C3F70u,                          // s_waitcnt vmcnt(0)
+            0x97900504u,                          // s_lshl2_add_u32 s16, s4, s5
+            0x85118081u,                          // s_cselect_b32 s17, 1, 0
+            0x98120405u,                          // s_lshl3_add_u32 s18, s5, s4
+            0x85138081u,                          // s_cselect_b32 s19, 1, 0
+            0x97140404u,                          // s_lshl1_add_u32 s20, s4, s4
+            0x85158081u,                          // s_cselect_b32 s21, 1, 0
+            0x7E040210u,                          // v_mov_b32_e32 v2, s16
+            0x7E060211u,                          // v_mov_b32_e32 v3, s17
+            0x7E080212u,                          // v_mov_b32_e32 v4, s18
+            0x7E0A0213u,                          // v_mov_b32_e32 v5, s19
+            0x7E0C0214u,                          // v_mov_b32_e32 v6, s20
+            0x7E0E0215u,                          // v_mov_b32_e32 v7, s21
+            0xDC708000u, 0x00020201u,             // global_store_dword v1, v2, s[2:3]
+            0xDC708080u, 0x00020301u,             // global_store_dword v1, v3, s[2:3] offset:128
+            0xDC708100u, 0x00020401u,             // global_store_dword v1, v4, s[2:3] offset:256
+            0xDC708180u, 0x00020501u,             // global_store_dword v1, v5, s[2:3] offset:384
+            0xDC708200u, 0x00020601u,             // global_store_dword v1, v6, s[2:3] offset:512
+            0xDC708280u, 0x00020701u,             // global_store_dword v1, v7, s[2:3] offset:640
+            0xBF810000u,                          // s_endpgm
+        };
+        spec.input_dwords.assign(32, 0u);
+        const uint32_t s4 = 0x30000001u;
+        const uint32_t s5 = 0xF0000000u;
+        spec.params = {s4, s5, 0u, 0u};
+        spec.output_dword_count = 192;
+        auto lshl_add = [](uint32_t a, uint32_t b, uint32_t n) { return (static_cast<uint64_t>(a) << n) + b; };
+        const uint64_t r[3] = {lshl_add(s4, s5, 2u), lshl_add(s5, s4, 3u), lshl_add(s4, s4, 1u)};
+        std::vector<uint32_t> expected(192);
+        for (uint32_t i = 0; i < 32; ++i)
+        {
+            for (uint32_t k = 0; k < 3u; ++k)
+            {
+                expected[64u * k + i] = static_cast<uint32_t>(r[k]);
+                expected[64u * k + 32u + i] = r[k] >= 0x100000000ull ? 1u : 0u;
+            }
+        }
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        ok &= verifyOne(tirVariant(spec, false), expected, preferred_vk, true);
+        return ok;
+    }
+
+    // A raw V# the program builds from s[0:1] (NUM_RECORDS 40 bytes, OOB_SELECT 3): dwordx2/x4 loads and stores
+    // range-check each dword, so a load straddling the end returns its leading dwords and zeros, and a store writes
+    // its leading dwords only.
+    bool testRuntimeVsharpPerDword(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "runtime_vsharp_per_dword";
+        spec.gfx10_code = {
+            0x34020082u,                          // v_lshlrev_b32_e32 v1, 2, v0
+            0x340E0084u,                          // v_lshlrev_b32_e32 v7, 4, v0
+            0x340C0083u,                          // v_lshlrev_b32_e32 v6, 3, v0
+            0xBE880300u,                          // s_mov_b32 s8, s0
+            0xBE890301u,                          // s_mov_b32 s9, s1
+            0xB00A0028u,                          // s_movk_i32 s10, 0x28
+            0xBE8B03FFu, 0x31014FACu,             // s_mov_b32 s11, 0x31014fac
+            0xE0381000u, 0x80020201u,             // buffer_load_dwordx4 v[2:5], v1, s[8:11], 0 offen
+            0xE0341004u, 0x80020801u,             // buffer_load_dwordx2 v[8:9], v1, s[8:11], 0 offen offset:4
+            0xBF8C3F70u,                          // s_waitcnt vmcnt(0)
+            0xDC788000u, 0x00020207u,             // global_store_dwordx4 v7, v[2:5], s[2:3]
+            0xDC748200u, 0x00020806u,             // global_store_dwordx2 v6, v[8:9], s[2:3] offset:512
+            0x800CFF02u, 0x00000400u,             // s_add_u32 s12, s2, 0x400
+            0x820D8003u,                          // s_addc_u32 s13, s3, 0
+            0xB00E0058u,                          // s_movk_i32 s14, 0x58
+            0xBE8F03FFu, 0x31014FACu,             // s_mov_b32 s15, 0x31014fac
+            0xE0781000u, 0x80030207u,             // buffer_store_dwordx4 v[2:5], v7, s[12:15], 0 offen
+            0xBF810000u,                          // s_endpgm
+        };
+        // FSSM with the buffer addresses as root constants: the V# base has no known binding, so the access goes
+        // through the address table with the V#'s own bounds.
+        namespace sh = ame::shader;
+        auto entry = [](uint32_t type, uint8_t dword, uint32_t count, uint8_t slot) {
+            sh::RootLayoutEntry e{};
+            e.root_type = type;
+            e.first_user_data_dword = dword;
+            e.user_sgprs = count;
+            e.root_slot = slot;
+            return e;
+        };
+        spec.root_layout = {entry(sh::root_entry::constants, 0, 4, 0), entry(sh::root_entry::constants, 4, 4, 1)};
+        spec.input_dwords.resize(64);
+        for (uint32_t i = 0; i < 64; ++i) spec.input_dwords[i] = 0x51ED2700u + i * 0x01010101u;
+        spec.output_dword_count = 384;
+        std::vector<uint32_t> expected(384);
+        auto at = [&](uint32_t byte) { return byte + 4u <= 40u ? spec.input_dwords[byte / 4u] : 0u; };
+        // The x4 store through a V# of 88 bytes at output byte 1024: lane 5 writes its first two dwords only.
+        for (uint32_t lane = 0; lane < 32; ++lane)
+        {
+            for (uint32_t k = 0; k < 4u; ++k)
+            {
+                if (lane * 16u + 4u * k + 4u <= 88u) expected[256u + lane * 4u + k] = at(lane * 4u + 4u * k);
+            }
+        }
+        for (uint32_t lane = 0; lane < 32; ++lane)
+        {
+            for (uint32_t k = 0; k < 4u; ++k) expected[lane * 4u + k] = at(lane * 4u + 4u * k);
+            for (uint32_t k = 0; k < 2u; ++k) expected[128u + lane * 2u + k] = at(lane * 4u + 4u + 4u * k);
+        }
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        ok &= verifyOne(tirVariant(spec, false), expected, preferred_vk, true);
+        return ok;
+    }
+
+    // D16 format loads write only the 16-bit halves they load: d16_x and the odd last channel of d16_xyz keep the
+    // high half of the VGPR, d16_hi_x keeps the low half.
+    bool testD16FormatHalves(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "d16_format_halves";
+        spec.gfx10_code = {
+            0x340C0082u,                          // v_lshlrev_b32_e32 v6, 2, v0
+            0x7E0402FFu, 0xDEADBEEFu,             // v_mov_b32_e32 v2, 0xdeadbeef
+            0x7E0602FFu, 0xDEADBEEFu,             // v_mov_b32_e32 v3, 0xdeadbeef
+            0x7E0802FFu, 0xDEADBEEFu,             // v_mov_b32_e32 v4, 0xdeadbeef
+            0x7E0A02FFu, 0xDEADBEEFu,             // v_mov_b32_e32 v5, 0xdeadbeef
+            0xBE880300u,                          // s_mov_b32 s8, s0
+            0x8809FF01u, 0x00100000u,             // s_or_b32 s9, s1, 0x100000 (stride 16)
+            0xB00A0020u,                          // s_movk_i32 s10, 0x20
+            0xBE8B03FFu, 0x3004DFACu,             // s_mov_b32 s11, 0x3004dfac (32_32_32_32_FLOAT)
+            0xE2002000u, 0x80020200u,             // buffer_load_format_d16_x v2, v0, s[8:11], 0 idxen
+            0xE2082000u, 0x80020300u,             // buffer_load_format_d16_xyz v[3:4], v0, s[8:11], 0 idxen
+            0xE0982000u, 0x80020500u,             // buffer_load_format_d16_hi_x v5, v0, s[8:11], 0 idxen
+            0xBF8C3F70u,                          // s_waitcnt vmcnt(0)
+            0xDC708000u, 0x00020206u,             // global_store_dword v6, v2, s[2:3]
+            0xDC708080u, 0x00020306u,             // global_store_dword v6, v3, s[2:3] offset:128
+            0xDC708100u, 0x00020406u,             // global_store_dword v6, v4, s[2:3] offset:256
+            0xDC708180u, 0x00020506u,             // global_store_dword v6, v5, s[2:3] offset:384
+            0xBF810000u,                          // s_endpgm
+        };
+        const float kX[8] = {1.5f, -3.0f, 0.25f, 2.0f, -0.5f, 4.0f, 0.75f, -1.25f};
+        spec.input_dwords.resize(128);
+        for (uint32_t i = 0; i < 128; ++i) spec.input_dwords[i] = f32ToU32(kX[i % 8u] * static_cast<float>(1u + i / 8u));
+        spec.output_dword_count = 128;
+        std::vector<uint32_t> expected(128);
+        for (uint32_t i = 0; i < 32; ++i)
+        {
+            auto h = [&](uint32_t c) { return packF16x2(u32ToF32(spec.input_dwords[4u * i + c]), 0.0f); };
+            expected[i] = 0xDEAD0000u | h(0);
+            expected[32 + i] = (h(1) << 16) | h(0);
+            expected[64 + i] = 0xDEAD0000u | h(2);
+            expected[96 + i] = (h(0) << 16) | 0xBEEFu;
+        }
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        ok &= verifyOne(tirVariant(spec, false), expected, preferred_vk, true);
+        return ok;
+    }
+
+    // src_vccz / src_execz as SALU operands: whether the whole mask is zero, the same in every lane.
+    bool testMaskZeroOperands(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "mask_zero_operands";
+        spec.gfx10_code = {
+            0x34020082u,                          // v_lshlrev_b32_e32 v1, 2, v0
+            0xDC308000u, 0x09000001u,             // global_load_dword v9, v1, s[0:1] (see lds_out_of_range)
+            0xBF8C3F70u,                          // s_waitcnt vmcnt(0)
+            0x7D880090u,                          // v_cmp_gt_u32_e32 vcc_lo, 16, v0
+            0xBE8603FBu,                          // s_mov_b32 s6, src_vccz
+            0x7D8200FFu, 0x00000064u,             // v_cmp_lt_u32_e32 vcc_lo, 0x64, v0
+            0xBE8703FBu,                          // s_mov_b32 s7, src_vccz
+            0xBE8803FCu,                          // s_mov_b32 s8, src_execz
+            0x7E040206u,                          // v_mov_b32_e32 v2, s6
+            0x7E060207u,                          // v_mov_b32_e32 v3, s7
+            0x7E080208u,                          // v_mov_b32_e32 v4, s8
+            0xDC708000u, 0x00020201u,             // global_store_dword v1, v2, s[2:3]
+            0xDC708080u, 0x00020301u,             // global_store_dword v1, v3, s[2:3] offset:128
+            0xDC708100u, 0x00020401u,             // global_store_dword v1, v4, s[2:3] offset:256
+            0xBF810000u,                          // s_endpgm
+        };
+        spec.input_dwords.assign(32, 0u);
+        spec.output_dword_count = 96;
+        std::vector<uint32_t> expected(96, 0u);
+        for (uint32_t i = 0; i < 32; ++i) expected[32 + i] = 1u;
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        ok &= verifyOne(tirVariant(spec, false), expected, preferred_vk, true);
+        ok &= verifyOne(tirVariant(spec, true), expected, preferred_vk, true);
+        return ok;
     }
 
     // Test 11: Wave64 64-bit EXEC masking + v_mbcnt_lo/hi lane index (Wave64, workgroup_size={64,1,1})
@@ -1307,12 +1818,13 @@ namespace
     }
 
     // Test 16b: wave64 cross-lane points over 64 workgroups, each with its own EXEC mask and lane data.
-    bool testWave64CrossLaneSweep(std::string_view preferred_vk)
+    // `permlanex16`: v6 from v_permlanex16_b32 instead of ds_permute_b32 (which TIR does not take).
+    bool testWave64CrossLaneSweep(std::string_view preferred_vk, bool permlanex16)
     {
         constexpr uint32_t kGroups = 64u;
         constexpr uint32_t kSlots = 9u; // dwords per lane and workgroup: v3..v10, v12
         DispatchSpec spec{};
-        spec.name = "wave64_cross_lane_sweep";
+        spec.name = permlanex16 ? "wave64_cross_lane_sweep_permlanex16" : "wave64_cross_lane_sweep";
         spec.compile_opts.wave32 = false;
         spec.compile_opts.workgroup_size = {64u, 1u, 1u};
         spec.grid_size = {kGroups, 1u, 1u};
@@ -1382,6 +1894,11 @@ namespace
             0xDC708000u, 0x00020C0Fu,     // [ 89] global_store_dword v15, v12, s[2:3]
             0xBF810000u,                  // [ 91] s_endpgm
         };
+        if (permlanex16)
+        {
+            spec.gfx10_code[45] = 0xD7780006u; // v_permlanex16_b32 v6, v2, s21, s9
+            spec.gfx10_code[46] = 0x00242B02u;
+        }
         const auto masks = wave64SweepMasks(kGroups);
         spec.input_dwords.resize(128u + kGroups * 64u);
         for (uint32_t g = 0; g < kGroups; ++g)
@@ -1424,15 +1941,27 @@ namespace
                     out(1, i) = d[first];
                     const uint32_t src = target(i);
                     out(2, i) = laneOn(exec, src) ? d[src] : 0u;
-                    uint32_t pushed = 0u;
-                    for (uint32_t j = i & 32u; j < (i & 32u) + 32u; ++j)
+                    if (permlanex16)
                     {
-                        if (laneOn(exec, j) && target(j) == i)
-                        {
-                            pushed = d[j];
-                        }
+                        // Lane i reads the lane of the other 16-lane row of its half that nibble i & 15 of
+                        // {s9, s21} selects; an inactive source leaves v6 as it was (no FI, no BOUND_CTRL).
+                        const uint64_t sel = (static_cast<uint64_t>(g << 3) << 32) | ((g ^ 42u) & 63u);
+                        const uint32_t from =
+                            (i & 32u) | ((i & 16u) ^ 16u) | static_cast<uint32_t>((sel >> (4u * (i & 15u))) & 15u);
+                        if (laneOn(exec, from)) out(3, i) = d[from];
                     }
-                    out(3, i) = pushed;
+                    else
+                    {
+                        uint32_t pushed = 0u;
+                        for (uint32_t j = i & 32u; j < (i & 32u) + 32u; ++j)
+                        {
+                            if (laneOn(exec, j) && target(j) == i)
+                            {
+                                pushed = d[j];
+                            }
+                        }
+                        out(3, i) = pushed;
+                    }
                     out(4, i) = static_cast<uint32_t>(std::popcount(ballot & ((1ull << i) - 1ull)));
                     out(6, i) = laneOn(ballot, i) ? 1u : 0u;
                     if (laneOn(ballot, i))
@@ -1444,6 +1973,595 @@ namespace
                             static_cast<uint32_t>(ballot >> 32);
             }
             out(5, (g ^ 42u) & 63u) = s18;
+        }
+        return verifyCase(spec, expected, preferred_vk);
+    }
+
+    // Test 16b2: a per-lane loop (trip count d & 7) over 64 workgroups with their own EXEC masks, whose iterations
+    // observe the wave: the active lane count, the first active lane and its value, the prefix count, an upper
+    // lane's value, and a branch on whether any lane has fewer than 3 trips left. The wave runs until its last lane
+    // is done. `lanes`: the workgroup size, the lanes of the wave launched (EXEC never holds the others).
+    // `wave32`: the same over the low 32 lanes of the masks as a wave32 (lanes at most 32).
+    bool testWave64LoopSweep(std::string_view preferred_vk, uint32_t lanes, bool wave32 = false)
+    {
+        constexpr uint32_t kGroups = 64u;
+        const uint32_t wave = wave32 ? 32u : 64u;
+        const uint32_t probe = lanes - 17u; // the lane v_readlane_b32 reads
+        DispatchSpec spec{};
+        const std::string base = wave32 ? "wave32_loop_sweep" : "wave64_loop_sweep";
+        spec.name = lanes == wave ? base : base + "_" + std::to_string(lanes) + "lanes";
+        spec.compile_opts.wave32 = wave32;
+        spec.compile_opts.workgroup_size = {lanes, 1u, 1u};
+        spec.grid_size = {kGroups, 1u, 1u};
+        spec.sgpr_count = 32u;
+        spec.gfx10_code = {
+            0x8F098308u,              // [  0] s_lshl_b32 s9, s8, 3
+            wave32 ? 0xF4000280u : 0xF4040280u, 0x12000000u, // [  1] s_load_dword(x2) s10 (s[10:11]), s[0:1], s9
+            0x8F0C8608u,              // [  3] s_lshl_b32 s12, s8, 6
+            0x4A02000Cu,              // [  4] v_add_nc_u32_e32 v1, s12, v0
+            0x34020282u,              // [  5] v_lshlrev_b32_e32 v1, 2, v1
+            0x4A1A02FFu, 0x00000200u, // [  6] v_add_nc_u32_e32 v13, 0x200, v1
+            0xDC308000u, 0x0200000Du, // [  8] global_load_dword v2, v13, s[0:1]
+            0x7E0A02FFu, 0xDEAD0000u, // [ 10] v_mov_b32_e32 v5, 0xdead0000
+            0x7E0C02FFu, 0xDEAD0000u, // [ 12] v_mov_b32_e32 v6, 0xdead0000
+            0xBF8C0070u,              // [ 14] s_waitcnt vmcnt(0) lgkmcnt(0)
+            0x36060487u,              // [ 15] v_and_b32_e32 v3, 7, v2
+            wave32 ? 0xBEFE030Au : 0xBEFE040Au, // [ 16] s_mov_b32 exec_lo, s10 (s_mov_b64 exec, s[10:11])
+            0x7E0A0280u,              // [ 17] v_mov_b32_e32 v5, 0
+            0x7E0C0280u,              // [ 18] v_mov_b32_e32 v6, 0
+            0xBE940380u,              // [ 19] s_mov_b32 s20, 0
+            0x7D8A0680u,              // [ 20] loop: v_cmp_ne_u32_e32 vcc, 0, v3
+            wave32 ? 0x877E6A7Eu : 0x87FE6A7Eu, // [ 21] s_and_b32 exec_lo, exec_lo, vcc_lo (s_and_b64 exec, exec, vcc)
+            0xBF880014u,              // [ 22] s_cbranch_execz done
+            wave32 ? 0xBE9E0F7Eu : 0xBE9E107Eu, // [ 23] s_bcnt1_i32_b32 s30, exec_lo (s_bcnt1_i32_b64 s30, exec)
+            0x7E3E0502u,              // [ 24] v_readfirstlane_b32 s31, v2
+            wave32 ? 0xBE9D137Eu : 0xBE9D147Eu, // [ 25] s_ff1_i32_b32 s29, exec_lo (s_ff1_i32_b64 s29, exec)
+            0xD7650007u, 0x0201007Eu, // [ 26] v_mbcnt_lo_u32_b32 v7, exec_lo, 0
+            0xD7660007u, wave32 ? 0x02020E80u : 0x02020E7Fu, // [ 28] v_mbcnt_hi_u32_b32 v7, 0 (exec_hi), v7
+            0xD760001Cu, 0x02010102u | ((0x80u + probe) << 9), // [ 30] v_readlane_b32 s28, v2, probe
+            0xD5430005u, 0x00790705u, // [ 32] v_mad_u32_u24 v5, v5, 3, s30
+            0x4A0A0F05u,              // [ 34] v_add_nc_u32_e32 v5, v5, v7
+            0x3A0A0A1Fu,              // [ 35] v_xor_b32_e32 v5, s31, v5
+            0x4A0C0C1Du,              // [ 36] v_add_nc_u32_e32 v6, s29, v6
+            0x3A0C0C1Cu,              // [ 37] v_xor_b32_e32 v6, s28, v6
+            0x7D880683u,              // [ 38] v_cmp_gt_u32_e32 vcc, 3, v3
+            0xBF860001u,              // [ 39] s_cbranch_vccz skip
+            0x80148114u,              // [ 40] s_add_u32 s20, s20, 1
+            0x4E060681u,              // [ 41] skip: v_subrev_nc_u32_e32 v3, 1, v3
+            0xBF82FFE9u,              // [ 42] s_branch loop
+            // [ 43] done: s_mov_b32 exec_lo, -1 / s_bfm_b32 exec_lo, lanes, 0 (s_mov_b64 exec, -1 / s_bfm_b64)
+            wave32 ? (lanes == 32u ? 0xBEFE03C1u : 0x927E8080u + lanes) : (lanes == 64u ? 0xBEFE04C1u : 0x92FE8080u + lanes),
+            0x4A0C0C14u,              // [ 44] v_add_nc_u32_e32 v6, s20, v6
+            0x930DFF08u, lanes * 8u,  // [ 45] s_mul_i32 s13, s8, lanes * 8
+            0x341C0082u,              // [ 47] v_lshlrev_b32_e32 v14, 2, v0
+            0x4A1C1C0Du,              // [ 48] v_add_nc_u32_e32 v14, s13, v14
+            0xDC708000u, 0x0002050Eu, // [ 49] global_store_dword v14, v5, s[2:3]
+            0xDC708000u | (lanes * 4u), 0x0002060Eu, // [ 51] global_store_dword v14, v6, s[2:3] offset:lanes * 4
+            0xBF810000u,              // [ 53] s_endpgm
+        };
+        auto masks = wave64SweepMasks(kGroups);
+        const uint64_t launched = lanes == 64u ? ~0ull : (1ull << lanes) - 1ull;
+        for (uint64_t& m : masks) m &= launched;
+        spec.input_dwords.resize(128u + kGroups * 64u);
+        for (uint32_t g = 0; g < kGroups; ++g)
+        {
+            spec.input_dwords[2u * g] = static_cast<uint32_t>(masks[g]);
+            spec.input_dwords[2u * g + 1u] = static_cast<uint32_t>(masks[g] >> 32);
+        }
+        for (uint32_t i = 0; i < kGroups * 64u; ++i)
+        {
+            spec.input_dwords[128u + i] = hashInput(i);
+        }
+        spec.output_dword_count = kGroups * 2u * lanes;
+
+        std::vector<uint32_t> expected(spec.output_dword_count, kDead);
+        for (uint32_t g = 0; g < kGroups; ++g)
+        {
+            const uint32_t* d = &spec.input_dwords[128u + g * 64u];
+            std::array<uint32_t, 64> v3{};
+            std::array<uint32_t, 64> v5{};
+            std::array<uint32_t, 64> v6{};
+            uint64_t exec = masks[g];
+            for (uint32_t i = 0; i < 64u; ++i)
+            {
+                v3[i] = d[i] & 7u;
+                v5[i] = laneOn(exec, i) ? 0u : kDead;
+                v6[i] = laneOn(exec, i) ? 0u : kDead;
+            }
+            uint32_t s20 = 0;
+            for (;;)
+            {
+                for (uint32_t i = 0; i < 64u; ++i)
+                {
+                    if (v3[i] == 0u) exec &= ~(1ull << i);
+                }
+                if (exec == 0u) break;
+                const uint32_t count = static_cast<uint32_t>(std::popcount(exec));
+                const uint32_t first = static_cast<uint32_t>(std::countr_zero(exec));
+                bool any_below3 = false;
+                for (uint32_t i = 0; i < 64u; ++i)
+                {
+                    if (!laneOn(exec, i)) continue;
+                    const uint32_t below = static_cast<uint32_t>(std::popcount(exec & ((1ull << i) - 1ull)));
+                    v5[i] = (((v5[i] & 0xFFFFFFu) * 3u + count) + below) ^ d[first];
+                    v6[i] = (v6[i] + first) ^ d[probe];
+                    any_below3 = any_below3 || v3[i] < 3u;
+                }
+                if (any_below3) ++s20;
+                for (uint32_t i = 0; i < 64u; ++i)
+                {
+                    if (laneOn(exec, i)) --v3[i];
+                }
+            }
+            for (uint32_t i = 0; i < lanes; ++i)
+            {
+                expected[g * 2u * lanes + i] = v5[i];
+                expected[g * 2u * lanes + lanes + i] = v6[i] + s20;
+            }
+        }
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        // verifyCase checks the subgroup class of wave32 programs only through the emitter.
+        if (wave32) ok &= verifyOne(tirVariant(spec, false), expected, preferred_vk, true);
+        return ok;
+    }
+
+    // Test 16b3: wave64 reductions as the compiler writes them (WaveActiveSum / WaveActiveMin): whole-wave mode, the
+    // identity in the lanes EXEC did not hold, DPP8 and row_mirror folds of each row, v_permlanex16 across the rows of
+    // each half, and the halves combined through v_readlane_b32 of lane 32, over 64 workgroups' EXEC masks.
+    // `waves`: per workgroup, each wave reducing its own lanes under the workgroup's mask.
+    bool testWave64ReduceSweep(std::string_view preferred_vk, uint32_t waves)
+    {
+        constexpr uint32_t kGroups = 64u;
+        const uint32_t lanes = 64u * waves;
+        DispatchSpec spec{};
+        spec.name = waves == 1u ? "wave64_reduce_sweep" : "wave64_reduce_sweep_" + std::to_string(waves) + "waves";
+        spec.compile_opts.wave32 = false;
+        spec.compile_opts.workgroup_size = {lanes, 1u, 1u};
+        spec.grid_size = {kGroups, 1u, 1u};
+        spec.sgpr_count = 32u;
+        spec.gfx10_code = {
+            0x8F098308u,              // s_lshl_b32 s9, s8, 3
+            0xF4040280u, 0x12000000u, // s_load_dwordx2 s[10:11], s[0:1], s9
+            0x8F0C0008u | ((0x80u + 5u + waves) << 8), // s_lshl_b32 s12, s8, log2(lanes)
+            0x4A02000Cu,              // v_add_nc_u32_e32 v1, s12, v0
+            0x34020282u,              // v_lshlrev_b32_e32 v1, 2, v1
+            0x4A1A02FFu, 0x00000200u, // v_add_nc_u32_e32 v13, 0x200, v1
+            0xDC308000u, 0x0200000Du, // global_load_dword v2, v13, s[0:1]
+            0xBF8C0070u,              // s_waitcnt vmcnt(0) lgkmcnt(0)
+            0xBEFE040Au,              // s_mov_b64 exec, s[10:11]
+            0xBE8625C1u,              // s_or_saveexec_b64 s[6:7], -1
+            0x8794060Au,              // s_and_b64 s[20:21], s[10:11], s[6:7]
+            0xD5010003u, 0x00520480u, // v_cndmask_b32_e64 v3, 0, v2, s[20:21]
+            0x4A0606E9u, 0xDE54C103u, // v_add_nc_u32_dpp v3, v3, v3 dpp8:[1,0,3,2,5,4,7,6]
+            0x4A0606E9u, 0xB3E21A03u, // v_add_nc_u32_dpp v3, v3, v3 dpp8:[2,3,0,1,6,7,4,5]
+            0x4A0606E9u, 0x688FAC03u, // v_add_nc_u32_dpp v3, v3, v3 dpp8:[4,5,6,7,0,1,2,3]
+            0x4A0606FAu, 0xFF014003u, // v_add_nc_u32_dpp v3, v3, v3 row_mirror row_mask:0xf bank_mask:0xf
+            0xD7780004u, 0x02010103u, // v_permlanex16_b32 v4, v3, 0, 0
+            0x4A060704u,              // v_add_nc_u32_e32 v3, v4, v3
+            0xD7600016u, 0x02014103u, // v_readlane_b32 s22, v3, 32
+            0x4A060616u,              // v_add_nc_u32_e32 v3, s22, v3
+            0xD7600017u, 0x02010103u, // v_readlane_b32 s23, v3, 0
+            0xBEFE0406u,              // s_mov_b64 exec, s[6:7]
+            0xBE8625C1u,              // s_or_saveexec_b64 s[6:7], -1
+            0x8794060Au,              // s_and_b64 s[20:21], s[10:11], s[6:7]
+            0xD5010003u, 0x005204C1u, // v_cndmask_b32_e64 v3, -1, v2, s[20:21]
+            0x260606E9u, 0xDE54C103u, // v_min_u32_dpp v3, v3, v3 dpp8:[1,0,3,2,5,4,7,6]
+            0x260606E9u, 0xB3E21A03u, // v_min_u32_dpp v3, v3, v3 dpp8:[2,3,0,1,6,7,4,5]
+            0x260606E9u, 0x688FAC03u, // v_min_u32_dpp v3, v3, v3 dpp8:[4,5,6,7,0,1,2,3]
+            0x260606FAu, 0xFF014003u, // v_min_u32_dpp v3, v3, v3 row_mirror row_mask:0xf bank_mask:0xf
+            0xD7780004u, 0x02010103u, // v_permlanex16_b32 v4, v3, 0, 0
+            0x26060704u,              // v_min_u32_e32 v3, v4, v3
+            0xD7600016u, 0x02014103u, // v_readlane_b32 s22, v3, 32
+            0x26060616u,              // v_min_u32_e32 v3, s22, v3
+            0xD7600018u, 0x02010103u, // v_readlane_b32 s24, v3, 0
+            0xBEFE0406u,              // s_mov_b64 exec, s[6:7]
+            0xBEFE04C1u,              // s_mov_b64 exec, -1
+            0x7E0A0217u,              // v_mov_b32_e32 v5, s23
+            0x7E0C0218u,              // v_mov_b32_e32 v6, s24
+            0x930DFF08u, lanes * 8u,  // s_mul_i32 s13, s8, lanes * 8
+            0x341C0082u,              // v_lshlrev_b32_e32 v14, 2, v0
+            0x4A1C1C0Du,              // v_add_nc_u32_e32 v14, s13, v14
+            0xDC708000u, 0x0002050Eu, // global_store_dword v14, v5, s[2:3]
+            0xDC708000u | (lanes * 4u), 0x0002060Eu, // global_store_dword v14, v6, s[2:3] offset:lanes * 4
+            0xBF810000u,              // s_endpgm
+        };
+        const auto masks = wave64SweepMasks(kGroups);
+        spec.input_dwords.resize(128u + kGroups * lanes);
+        for (uint32_t g = 0; g < kGroups; ++g)
+        {
+            spec.input_dwords[2u * g] = static_cast<uint32_t>(masks[g]);
+            spec.input_dwords[2u * g + 1u] = static_cast<uint32_t>(masks[g] >> 32);
+        }
+        for (uint32_t i = 0; i < kGroups * lanes; ++i)
+        {
+            spec.input_dwords[128u + i] = hashInput(i);
+        }
+        spec.output_dword_count = kGroups * 2u * lanes;
+
+        std::vector<uint32_t> expected(spec.output_dword_count);
+        for (uint32_t g = 0; g < kGroups; ++g)
+        {
+            for (uint32_t w = 0; w < waves; ++w)
+            {
+                const uint32_t* d = &spec.input_dwords[128u + g * lanes + w * 64u];
+                uint32_t sum = 0u;
+                uint32_t min = 0xFFFFFFFFu;
+                for (uint32_t i = 0; i < 64u; ++i)
+                {
+                    if (!laneOn(masks[g], i)) continue;
+                    sum += d[i];
+                    min = std::min(min, d[i]);
+                }
+                for (uint32_t i = 0; i < 64u; ++i)
+                {
+                    expected[g * 2u * lanes + w * 64u + i] = sum;
+                    expected[g * 2u * lanes + lanes + w * 64u + i] = min;
+                }
+            }
+        }
+        return verifyCase(spec, expected, preferred_vk);
+    }
+
+    // Test 16b3b: a wave64 exclusive prefix sum as the compiler writes it (WavePrefixSum, the game's instance
+    // culling compaction): row_shr DPP scans of each row, v_permlanex16 under EXEC 0xffff0000 halves to carry
+    // row 0 into row 1 of each half, then lane 31 read and added under EXEC 0xffffffff00000000.
+    bool testWave64PrefixScanSweep(std::string_view preferred_vk)
+    {
+        constexpr uint32_t kGroups = 64u;
+        DispatchSpec spec{};
+        spec.name = "wave64_prefix_scan_sweep";
+        spec.compile_opts.wave32 = false;
+        spec.compile_opts.workgroup_size = {64u, 1u, 1u};
+        spec.grid_size = {kGroups, 1u, 1u};
+        spec.sgpr_count = 32u;
+        spec.gfx10_code = {
+            0x8F098308u,              // s_lshl_b32 s9, s8, 3
+            0xF4040280u, 0x12000000u, // s_load_dwordx2 s[10:11], s[0:1], s9
+            0x8F0C8608u,              // s_lshl_b32 s12, s8, 6
+            0x4A02000Cu,              // v_add_nc_u32_e32 v1, s12, v0
+            0x34020282u,              // v_lshlrev_b32_e32 v1, 2, v1
+            0x4A1A02FFu, 0x00000200u, // v_add_nc_u32_e32 v13, 0x200, v1
+            0xDC308000u, 0x0200000Du, // global_load_dword v2, v13, s[0:1]
+            0xBF8C0070u,              // s_waitcnt vmcnt(0) lgkmcnt(0)
+            0xBEFE040Au,              // s_mov_b64 exec, s[10:11]
+            0xBE8625C1u,              // s_or_saveexec_b64 s[6:7], -1
+            0xD5010001u, 0x001A0480u, // v_cndmask_b32_e64 v1, 0, v2, s[6:7]
+            0x7E040301u,              // v_mov_b32_e32 v2, v1
+            0x4A0404FAu, 0xFF091102u, // v_add_nc_u32_dpp v2, v2, v2 row_shr:1 bound_ctrl:1
+            0x4A0404FAu, 0xFF011202u, // v_add_nc_u32_dpp v2, v2, v2 row_shr:2
+            0x4A0404FAu, 0xFF011402u, // v_add_nc_u32_dpp v2, v2, v2 row_shr:4
+            0x4A0404FAu, 0xFF011802u, // v_add_nc_u32_dpp v2, v2, v2 row_shr:8
+            0xBEFE03FFu, 0xFFFF0000u, // s_mov_b32 exec_lo, 0xffff0000
+            0xBEFF03FFu, 0xFFFF0000u, // s_mov_b32 exec_hi, 0xffff0000
+            0xD7784803u, 0x03058302u, // v_permlanex16_b32 v3, v2, -1, -1 op_sel:[1,1]
+            0x4A040503u,              // v_add_nc_u32_e32 v2, v3, v2
+            0xD7600016u, 0x00013F02u, // v_readlane_b32 s22, v2, 31
+            0xBEFE0380u,              // s_mov_b32 exec_lo, 0
+            0xBEFF03C1u,              // s_mov_b32 exec_hi, -1
+            0x4A040416u,              // v_add_nc_u32_e32 v2, s22, v2
+            0xBEFE03C1u,              // s_mov_b32 exec_lo, -1
+            0xBEFF03C1u,              // s_mov_b32 exec_hi, -1
+            0x4C040302u,              // v_sub_nc_u32_e32 v2, v2, v1
+            0xBEFE0406u,              // s_mov_b64 exec, s[6:7]
+            0xBEFE04C1u,              // s_mov_b64 exec, -1
+            0x930DFF08u, 0x00000100u, // s_mul_i32 s13, s8, 0x100
+            0x341C0082u,              // v_lshlrev_b32_e32 v14, 2, v0
+            0x4A1C1C0Du,              // v_add_nc_u32_e32 v14, s13, v14
+            0xDC708000u, 0x0002020Eu, // global_store_dword v14, v2, s[2:3]
+            0xBF810000u,              // s_endpgm
+        };
+        const auto masks = wave64SweepMasks(kGroups);
+        spec.input_dwords.resize(128u + kGroups * 64u);
+        for (uint32_t g = 0; g < kGroups; ++g)
+        {
+            spec.input_dwords[2u * g] = static_cast<uint32_t>(masks[g]);
+            spec.input_dwords[2u * g + 1u] = static_cast<uint32_t>(masks[g] >> 32);
+        }
+        for (uint32_t i = 0; i < kGroups * 64u; ++i)
+        {
+            spec.input_dwords[128u + i] = hashInput(i);
+        }
+        spec.output_dword_count = kGroups * 64u;
+
+        // Lanes EXEC did not hold scanned 0, so every lane ends with the sum of the held lanes below it.
+        std::vector<uint32_t> expected(spec.output_dword_count);
+        for (uint32_t g = 0; g < kGroups; ++g)
+        {
+            uint32_t sum = 0u;
+            for (uint32_t i = 0; i < 64u; ++i)
+            {
+                expected[g * 64u + i] = sum;
+                if (laneOn(masks[g], i)) sum += spec.input_dwords[128u + g * 64u + i];
+            }
+        }
+        return verifyCase(spec, expected, preferred_vk);
+    }
+
+    // Test 16b3c: a wave64 search loop as the compiler writes it (the game's instance culling picks a LOD level this
+    // way): each turn the lanes that match leave through s_and_saveexec, s_andn2 takes them out of the remaining
+    // mask and its SCC repeats the loop while any lane remains; a uniform turn limit leaves through another exit.
+    bool testWave64SearchLoopSweep(std::string_view preferred_vk)
+    {
+        constexpr uint32_t kGroups = 64u;
+        DispatchSpec spec{};
+        spec.name = "wave64_search_loop_sweep";
+        spec.compile_opts.wave32 = false;
+        spec.compile_opts.workgroup_size = {64u, 1u, 1u};
+        spec.grid_size = {kGroups, 1u, 1u};
+        spec.sgpr_count = 64u;
+        spec.gfx10_code = {
+            0x8F098308u,              // s_lshl_b32 s9, s8, 3
+            0xF4040280u, 0x12000000u, // s_load_dwordx2 s[10:11], s[0:1], s9
+            0x8F0C8608u,              // s_lshl_b32 s12, s8, 6
+            0x4A02000Cu,              // v_add_nc_u32_e32 v1, s12, v0
+            0x34020282u,              // v_lshlrev_b32_e32 v1, 2, v1
+            0x4A1A02FFu, 0x00000200u, // v_add_nc_u32_e32 v13, 0x200, v1
+            0xDC308000u, 0x0200000Du, // global_load_dword v2, v13, s[0:1]
+            0xBF8C0070u,              // s_waitcnt vmcnt(0) lgkmcnt(0)
+            0x36040487u,              // v_and_b32_e32 v2, 7, v2
+            0x7E120281u,              // v_mov_b32_e32 v9, 1
+            0x7E080289u,              // v_mov_b32_e32 v4, 9
+            0xBEFE040Au,              // s_mov_b64 exec, s[10:11]
+            0xBEBE0385u,              // s_mov_b32 s62, 5
+            0xBE90047Eu,              // s_mov_b64 s[16:17], exec
+            0xBE9E047Eu,              // s_mov_b64 s[30:31], exec
+            0xBE940380u,              // s_mov_b32 s20, 0
+            0xBF820001u,              // s_branch L0538
+            0x87FE1E00u,              // L0530: s_and_b64 exec, s[0:1], s[30:31]
+            0x81148114u,              // L0538: s_add_i32 s20, s20, 1
+            0x7E080214u,              // v_mov_b32_e32 v4, s20
+            0xBF093E14u,              // s_cmp_ge_u32 s20, s62
+            0xBF850010u,              // s_cbranch_scc1 L_limit
+            0xD4C60000u, 0x02020414u, // v_cmp_ge_u32_e64 s[0:1], s20, v2
+            0xBE802400u,              // s_and_saveexec_b64 s[0:1], s[0:1]
+            0x7E120280u,              // v_mov_b32_e32 v9, 0
+            0x8A9E7E1Eu,              // s_andn2_b64 s[30:31], s[30:31], exec
+            0xBF85FFF5u,              // s_cbranch_scc1 L0530
+            0xBEFE04C1u,              // L_done: s_mov_b64 exec, -1
+            0x930DFF08u, 0x00000200u, // s_mul_i32 s13, s8, 0x200
+            0x341C0082u,              // v_lshlrev_b32_e32 v14, 2, v0
+            0x4A1C1C0Du,              // v_add_nc_u32_e32 v14, s13, v14
+            0xDC708000u, 0x0002040Eu, // global_store_dword v14, v4, s[2:3]
+            0xDC708100u, 0x0002090Eu, // global_store_dword v14, v9, s[2:3] offset:256
+            0xBF810000u,              // s_endpgm
+            0x7E1202C1u,              // L_limit: v_mov_b32_e32 v9, -1
+            0xBF82FFF4u,              // s_branch L_done
+        };
+        const auto masks = wave64SweepMasks(kGroups);
+        spec.input_dwords.resize(128u + kGroups * 64u);
+        for (uint32_t g = 0; g < kGroups; ++g)
+        {
+            spec.input_dwords[2u * g] = static_cast<uint32_t>(masks[g]);
+            spec.input_dwords[2u * g + 1u] = static_cast<uint32_t>(masks[g] >> 32);
+        }
+        for (uint32_t i = 0; i < kGroups * 64u; ++i)
+        {
+            spec.input_dwords[128u + i] = hashInput(i);
+        }
+        spec.output_dword_count = kGroups * 128u;
+
+        std::vector<uint32_t> expected(spec.output_dword_count);
+        for (uint32_t g = 0; g < kGroups; ++g)
+        {
+            for (uint32_t i = 0; i < 64u; ++i)
+            {
+                const uint32_t v = spec.input_dwords[128u + g * 64u + i] & 7u;
+                const bool on = laneOn(masks[g], i);
+                expected[g * 128u + i] = !on ? 9u : v <= 4u ? std::max(v, 1u) : 5u;
+                expected[g * 128u + 64u + i] = !on ? 1u : v <= 4u ? 0u : 0xFFFFFFFFu;
+            }
+        }
+        return verifyCase(spec, expected, preferred_vk);
+    }
+
+    // Test 16b3d: wave64 slot allocation through a returning atomic (the game's instance culling appends visible
+    // instances this way): every lane EXEC holds adds 1 to the workgroup's counter and marks the slot it got back,
+    // so the counter and slots 0 to count - 1 come out the same in whatever order the lanes' adds land.
+    bool testWave64AtomicSlotsSweep(std::string_view preferred_vk)
+    {
+        constexpr uint32_t kGroups = 64u;
+        DispatchSpec spec{};
+        spec.name = "wave64_atomic_slots_sweep";
+        spec.compile_opts.wave32 = false;
+        spec.compile_opts.workgroup_size = {64u, 1u, 1u};
+        spec.grid_size = {kGroups, 1u, 1u};
+        spec.sgpr_count = 32u;
+        spec.gfx10_code = {
+            0x8F098308u,              // s_lshl_b32 s9, s8, 3
+            0xF4040280u, 0x12000000u, // s_load_dwordx2 s[10:11], s[0:1], s9
+            0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+            0xBEFE040Au,              // s_mov_b64 exec, s[10:11]
+            0x930DFF08u, 0x00000200u, // s_mul_i32 s13, s8, 0x200
+            0x7E1C020Du,              // v_mov_b32_e32 v14, s13
+            0x7E060281u,              // v_mov_b32_e32 v3, 1
+            0xDCC98000u, 0x0802030Eu, // global_atomic_add v8, v14, v3, s[2:3] glc
+            0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+            0x34121082u,              // v_lshlrev_b32_e32 v9, 2, v8
+            0x4A12120Du,              // v_add_nc_u32_e32 v9, s13, v9
+            0xDC708004u, 0x00020309u, // global_store_dword v9, v3, s[2:3] offset:4
+            0xBF810000u,              // s_endpgm
+        };
+        const auto masks = wave64SweepMasks(kGroups);
+        spec.input_dwords.resize(128u);
+        for (uint32_t g = 0; g < kGroups; ++g)
+        {
+            spec.input_dwords[2u * g] = static_cast<uint32_t>(masks[g]);
+            spec.input_dwords[2u * g + 1u] = static_cast<uint32_t>(masks[g] >> 32);
+        }
+        spec.output_dword_count = kGroups * 128u;
+
+        std::vector<uint32_t> expected(spec.output_dword_count);
+        for (uint32_t g = 0; g < kGroups; ++g)
+        {
+            const uint32_t count = static_cast<uint32_t>(std::popcount(masks[g]));
+            expected[g * 128u] = count;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                expected[g * 128u + 1u + i] = 1u;
+            }
+        }
+        return verifyCase(spec, expected, preferred_vk);
+    }
+
+    // Test 16b3e: list slot allocation as CS_Prop_BatchCull writes it (code 040e474fdc2584ca, 0x279C-0x2864):
+    // MUBUF atomics with no VGPR address (`off`, the address is the V# base plus SOFFSET), first each lane EXEC
+    // holds adding 1 for itself, then the wave's sum (dpp8, row_mirror, permlanex16 and readlanes 32 and 0 under
+    // the whole wave) added by the first lane only (s_ff1 of EXEC against mbcnt) and handed to the wave by
+    // v_readfirstlane after EXEC is restored. Per workgroup: the counter, a mark at each slot handed out, the
+    // electing atomic's return in each lane, the readfirstlane value, the wave sum and s_bcnt1 of EXEC.
+    bool testWave64ElectedAtomicSweep(std::string_view preferred_vk)
+    {
+        constexpr uint32_t kGroups = 64u;
+        constexpr uint32_t kRegion = 512u;
+        DispatchSpec spec{};
+        spec.name = "wave64_elected_atomic_sweep";
+        spec.compile_opts.wave32 = false;
+        spec.compile_opts.workgroup_size = {64u, 1u, 1u};
+        spec.grid_size = {kGroups, 1u, 1u};
+        spec.sgpr_count = 64u;
+        spec.gfx10_code = {
+            0x8F098308u,              // s_lshl_b32 s9, s8, 3
+            0xF4040280u, 0x12000000u, // s_load_dwordx2 s[10:11], s[0:1], s9
+            0x8F0C8608u,              // s_lshl_b32 s12, s8, 6
+            0x4A02000Cu,              // v_add_nc_u32_e32 v1, s12, v0
+            0x34020282u,              // v_lshlrev_b32_e32 v1, 2, v1
+            0x4A1A02FFu, 0x00000200u, // v_add_nc_u32_e32 v13, 0x200, v1
+            0xDC308000u, 0x0200000Du, // global_load_dword v2, v13, s[0:1]
+            0xBE900302u,              // s_mov_b32 s16, s2
+            0xBE910303u,              // s_mov_b32 s17, s3
+            0xBE9203C1u,              // s_mov_b32 s18, -1
+            0xBE9303FFu, 0x11014FACu, // s_mov_b32 s19, 0x11014fac
+            0x930DFF08u, 0x00000800u, // s_mul_i32 s13, s8, 0x800
+            0xBF8C0070u,              // s_waitcnt vmcnt(0) lgkmcnt(0)
+            0xBEFE040Au,              // s_mov_b64 exec, s[10:11]
+            0x7E060281u,              // v_mov_b32_e32 v3, 1
+            0xE0C84000u, 0x0D040300u, // buffer_atomic_add v3, off, s[16:19], s13 glc
+            0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+            0x34120682u,              // v_lshlrev_b32_e32 v9, 2, v3
+            0x4A12120Du,              // v_add_nc_u32_e32 v9, s13, v9
+            0x7E080281u,              // v_mov_b32_e32 v4, 1
+            0xDC708004u, 0x00020409u, // global_store_dword v9, v4, s[2:3] offset:4
+            0x7E1C0302u,              // v_mov_b32_e32 v14, v2
+            0xBEAA25C1u,              // s_or_saveexec_b64 s[42:43], -1
+            0xD5010001u, 0x00AA1C80u, // v_cndmask_b32_e64 v1, 0, v14, s[42:43]
+            0x4A0202E9u, 0xDE54C101u, // v_add_nc_u32_dpp v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+            0x4A0202E9u, 0x93601201u, // v_add_nc_u32_dpp v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+            0x4A0202E9u, 0x00092401u, // v_add_nc_u32_dpp v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+            0x4A0202FAu, 0xFF094001u, // v_add_nc_u32_dpp v1, v1, v1 row_mirror bound_ctrl:1
+            0xD7780002u, 0x02010101u, // v_permlanex16_b32 v2, v1, 0, 0
+            0x4A020302u,              // v_add_nc_u32_e32 v1, v2, v1
+            0xD7600031u, 0x02014101u, // v_readlane_b32 s49, v1, 32
+            0x4A020231u,              // v_add_nc_u32_e32 v1, s49, v1
+            0xD7600031u, 0x02010101u, // v_readlane_b32 s49, v1, 0
+            0xBEFE042Au,              // s_mov_b64 exec, s[42:43]
+            0xD765000Eu, 0x020100C1u, // v_mbcnt_lo_u32_b32 v14, -1, 0
+            0xBEB2147Eu,              // s_ff1_i32_b64 s50, exec
+            0xBEAA047Eu,              // s_mov_b64 s[42:43], exec
+            0xD766000Fu, 0x02021CC1u, // v_mbcnt_hi_u32_b32 v15, -1, v14
+            0x7E1C0280u,              // v_mov_b32_e32 v14, 0
+            0x7D241E32u,              // v_cmpx_eq_i32_e32 s50, v15
+            0xBF880005u,              // s_cbranch_execz 5
+            0x7E1C0231u,              // v_mov_b32_e32 v14, s49
+            0xBF800000u,              // s_nop 0
+            0xBF800000u,              // s_nop 0
+            0xE0C84000u, 0x0D040E00u, // buffer_atomic_add v14, off, s[16:19], s13 glc
+            0xBEFE042Au,              // s_mov_b64 exec, s[42:43]
+            0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+            0x7E64050Eu,              // v_readfirstlane_b32 s50, v14
+            0x34140082u,              // v_lshlrev_b32_e32 v10, 2, v0
+            0x4A14140Du,              // v_add_nc_u32_e32 v10, s13, v10
+            0xDC708200u, 0x00020E0Au, // global_store_dword v10, v14, s[2:3] offset:512
+            0x7E160232u,              // v_mov_b32_e32 v11, s50
+            0xDC708300u, 0x00020B0Au, // global_store_dword v10, v11, s[2:3] offset:768
+            0x7E180231u,              // v_mov_b32_e32 v12, s49
+            0xDC708400u, 0x00020C0Au, // global_store_dword v10, v12, s[2:3] offset:1024
+            0xBEB3107Eu,              // s_bcnt1_i32_b64 s51, exec
+            0x7E0A0233u,              // v_mov_b32_e32 v5, s51
+            0xDC708500u, 0x0002050Au, // global_store_dword v10, v5, s[2:3] offset:1280
+            0xBF810000u,              // s_endpgm
+        };
+        const auto masks = wave64SweepMasks(kGroups);
+        spec.input_dwords.resize(128u + kGroups * 64u);
+        for (uint32_t g = 0; g < kGroups; ++g)
+        {
+            spec.input_dwords[2u * g] = static_cast<uint32_t>(masks[g]);
+            spec.input_dwords[2u * g + 1u] = static_cast<uint32_t>(masks[g] >> 32);
+        }
+        for (uint32_t i = 0; i < kGroups * 64u; ++i)
+        {
+            spec.input_dwords[128u + i] = hashInput(i) & 0xFFFFu;
+        }
+        spec.output_dword_count = kGroups * kRegion;
+
+        std::vector<uint32_t> expected(spec.output_dword_count);
+        for (uint32_t g = 0; g < kGroups; ++g)
+        {
+            const uint32_t count = static_cast<uint32_t>(std::popcount(masks[g]));
+            uint32_t sum = 0u;
+            for (uint32_t i = 0; i < 64u; ++i)
+            {
+                if (laneOn(masks[g], i)) sum += spec.input_dwords[128u + g * 64u + i];
+            }
+            uint32_t* out = expected.data() + g * kRegion;
+            out[0] = count + sum;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                out[1u + i] = 1u;
+            }
+            for (uint32_t i = 0; i < 64u; ++i)
+            {
+                if (!laneOn(masks[g], i)) continue;
+                out[128u + i] = static_cast<uint32_t>(std::countr_zero(masks[g])) == i ? count : 0u;
+                out[192u + i] = count;
+                out[256u + i] = sum;
+                out[320u + i] = count;
+            }
+        }
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        ok &= verifyCaseWithRootDescriptors(spec, expected, preferred_vk);
+        return ok;
+    }
+
+    // Test 16b4: wave-synchronous LDS in a wave64: each lane reads the slot another lane wrote (across the halves)
+    // with no s_barrier, then overwrites its own slot, which a lane of the other half reads afterwards.
+    bool testWave64LdsLockstep(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "wave64_lds_lockstep";
+        spec.compile_opts.wave32 = false;
+        spec.compile_opts.workgroup_size = {64u, 1u, 1u};
+        spec.compile_opts.lds_bytes = 256u;
+        spec.lds_bytes = 256u;
+        spec.gfx10_code = {
+            0x34020082u,              // v_lshlrev_b32_e32 v1, 2, v0
+            0xDC308000u, 0x02000001u, // global_load_dword v2, v1, s[0:1]
+            0x3A1202FFu, 0x00000084u, // v_xor_b32_e32 v9, 0x84, v1
+            0x4A1802FFu, 0x00000044u, // v_add_nc_u32_e32 v12, 0x44, v1
+            0x361818FFu, 0x000000FFu, // v_and_b32_e32 v12, 0xff, v12
+            0xBF8C3F70u,              // s_waitcnt vmcnt(0)
+            0xD8340000u, 0x00000201u, // ds_write_b32 v1, v2
+            0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+            0xD8D80000u, 0x0A000009u, // ds_read_b32 v10, v9
+            0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+            0xD8340000u, 0x00000A01u, // ds_write_b32 v1, v10
+            0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+            0xD8D80000u, 0x0B00000Cu, // ds_read_b32 v11, v12
+            0xBF8CC07Fu,              // s_waitcnt lgkmcnt(0)
+            0xDC708000u, 0x00020A01u, // global_store_dword v1, v10, s[2:3]
+            0xDC708100u, 0x00020B01u, // global_store_dword v1, v11, s[2:3] offset:256
+            0xBF810000u,              // s_endpgm
+        };
+        spec.input_dwords.resize(64u);
+        for (uint32_t i = 0; i < 64u; ++i)
+        {
+            spec.input_dwords[i] = hashInput(i);
+        }
+        spec.output_dword_count = 128u;
+        std::vector<uint32_t> expected(128u);
+        for (uint32_t i = 0; i < 64u; ++i)
+        {
+            expected[i] = spec.input_dwords[i ^ 33u];
+            expected[64u + i] = spec.input_dwords[((i + 17u) & 63u) ^ 33u];
         }
         return verifyCase(spec, expected, preferred_vk);
     }
@@ -1580,6 +2698,50 @@ namespace
             const uint32_t lane = t % 64u;
             expected[t] = spec.input_dwords[159u - t];
             expected[160u + t] = ((lane << 8) | (wave < 2u ? 64u : 32u)) + spec.input_dwords[wave * 64u + 31u];
+        }
+        return verifyCase(spec, expected, preferred_vk);
+    }
+
+    // Test 16d2: three waves per workgroup, an EXEC-skip around wave operations that cross the halves (readfirstlane,
+    // s_bcnt1 of EXEC, readlane of lane 40). With lanes below `limit` running it, waves past the limit skip it and
+    // the others do not; split over 32-wide subgroups the skip is dropped (tir::findNeutralExecSkips) so that every
+    // wave reaches the exchanges. Limits 20, 84 and 150 leave lane 40 of a partial wave inactive, whose VGPR the
+    // readlane still reads.
+    bool testWave64ExecSkipWaves(std::string_view preferred_vk, uint32_t limit)
+    {
+        constexpr uint32_t kLanes = 192u;
+        DispatchSpec spec{};
+        spec.name = "wave64_exec_skip_waves_" + std::to_string(limit);
+        spec.compile_opts.wave32 = false;
+        spec.compile_opts.workgroup_size = {kLanes, 1u, 1u};
+        spec.params = {limit, 0u, 0u, 0u};
+        spec.gfx10_code = {
+            0x34020082u,              // [  0] v_lshlrev_b32_e32 v1, 2, v0
+            0xDC308000u, 0x03000001u, // [  1] global_load_dword v3, v1, s[0:1]
+            0x7E0402FFu, 0xDEAD0000u, // [  3] v_mov_b32_e32 v2, 0xdead0000
+            0xBF8C3F70u,              // [  5] s_waitcnt vmcnt(0)
+            0x7D880004u,              // [  6] v_cmp_gt_u32_e32 vcc, s4, v0
+            0xBE8A246Au,              // [  7] s_and_saveexec_b64 s[10:11], vcc
+            0xBF880007u,              // [  8] s_cbranch_execz 7
+            0x7E180503u,              // [  9] v_readfirstlane_b32 s12, v3
+            0xBE8D107Eu,              // [ 10] s_bcnt1_i32_b64 s13, exec
+            0xD760000Eu, 0x00015103u, // [ 11] v_readlane_b32 s14, v3, 40
+            0x7E04020Cu,              // [ 13] v_mov_b32_e32 v2, s12
+            0x4A04040Du,              // [ 14] v_add_nc_u32_e32 v2, s13, v2
+            0x4A04040Eu,              // [ 15] v_add_nc_u32_e32 v2, s14, v2
+            0x88FE0A7Eu,              // [ 16] s_or_b64 exec, exec, s[10:11]
+            0xDC708000u, 0x00020201u, // [ 17] global_store_dword v1, v2, s[2:3]
+            0xBF810000u,              // [ 19] s_endpgm
+        };
+        spec.input_dwords.resize(kLanes);
+        for (uint32_t i = 0; i < kLanes; ++i) spec.input_dwords[i] = hashInput(i);
+        spec.output_dword_count = kLanes;
+        std::vector<uint32_t> expected(kLanes, 0xDEAD0000u);
+        for (uint32_t t = 0; t < std::min(limit, kLanes); ++t)
+        {
+            const uint32_t base = t / 64u * 64u;
+            const uint32_t count = std::min(64u, limit - base);
+            expected[t] = spec.input_dwords[base] + count + spec.input_dwords[base + 40u];
         }
         return verifyCase(spec, expected, preferred_vk);
     }
@@ -4553,6 +5715,553 @@ namespace
 
     bool runBvhCases(std::string_view preferred_vk, bool wave64);
 
+    // The case again (named <name>_root) as a program whose input and output addresses at s[0:1] and s[2:3] are
+    // root descriptors (SRV, UAV): the compute path that may go through TIR, which raw code does not.
+    bool verifyCaseWithRootDescriptors(DispatchSpec spec, const std::vector<uint32_t>& expected,
+                                       std::string_view preferred_vk)
+    {
+        namespace sh = ame::shader;
+        auto descriptor = [](uint8_t dword, uint8_t slot, uint32_t resource_type) {
+            sh::RootLayoutEntry e{};
+            e.root_type = sh::root_entry::descriptor;
+            e.first_user_data_dword = dword;
+            e.user_sgprs = 2u;
+            e.root_slot = slot;
+            sh::UsedResourceEntry r{};
+            r.root_type = sh::root_entry::descriptor;
+            r.resource_type = resource_type;
+            r.first_user_data_dword = dword;
+            return std::pair{e, r};
+        };
+        const auto [in_entry, in_res] = descriptor(0u, 0u, 0u);   // SRV
+        const auto [out_entry, out_res] = descriptor(2u, 1u, 3u); // UAV
+        spec.name += "_root";
+        spec.root_layout = {in_entry, out_entry};
+        spec.used_resources = {in_res, out_res};
+        return verifyCase(spec, expected, preferred_vk);
+    }
+
+    // FMAs round once on GFX10.3. Each lane's c cancels the rounded product a * b, so a fused result is the
+    // product's rounding error and an unfused one is 0 (RADV splits an Fma that is not NoContraction).
+    namespace fused
+    {
+        // f16 <-> double for the finite values used here (denormals included); rounding to nearest even.
+        double f16ToDouble(uint16_t h)
+        {
+            const double sign = (h & 0x8000u) != 0u ? -1.0 : 1.0;
+            const uint32_t exp = (h >> 10) & 0x1Fu;
+            if (exp == 0u) return sign * std::ldexp(static_cast<double>(h & 0x3FFu), -24);
+            return sign * std::ldexp(1.0 + (h & 0x3FFu) / 1024.0, static_cast<int>(exp) - 15);
+        }
+        uint16_t f16FromDouble(double x)
+        {
+            const uint16_t sign = std::signbit(x) ? 0x8000u : 0u;
+            if (std::fabs(x) < 0x1p-14)
+            {
+                return static_cast<uint16_t>(sign | static_cast<uint16_t>(std::nearbyint(std::fabs(x) * 0x1p24)));
+            }
+            int e = 0;
+            std::frexp(std::fabs(x), &e);
+            e -= 1;
+            double frac = std::nearbyint((std::fabs(x) / std::ldexp(1.0, e) - 1.0) * 1024.0);
+            if (frac == 1024.0)
+            {
+                frac = 0.0;
+                ++e;
+            }
+            return static_cast<uint16_t>(sign | ((e + 15) << 10) | static_cast<uint16_t>(frac));
+        }
+        // a, b, and c = -round(a * b), all f16.
+        std::array<uint16_t, 3> f16Triple(double a, double b)
+        {
+            const uint16_t ha = f16FromDouble(a);
+            const uint16_t hb = f16FromDouble(b);
+            const uint16_t hc = f16FromDouble(-(f16ToDouble(ha) * f16ToDouble(hb)));
+            return {ha, hb, hc};
+        }
+        uint16_t f16Fma(const std::array<uint16_t, 3>& t)
+        {
+            // The product of two f16 values is exact in a double, and so is its sum with an f16 c here.
+            return f16FromDouble(f16ToDouble(t[0]) * f16ToDouble(t[1]) + f16ToDouble(t[2]));
+        }
+    } // namespace fused
+
+    bool testFusedMultiplyAdd(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "fused_multiply_add";
+        spec.vgpr_count = 24u;
+        spec.gfx10_code = {
+            0x34020082u,               // v_lshlrev_b32_e32 v1, 2, v0
+            0x34040083u,               // v_lshlrev_b32_e32 v2, 3, v0
+            0xDC308000u, 0x03000001u,  // global_load_dword v3, v1, s[0:1]
+            0xDC308080u, 0x04000001u,  // global_load_dword v4, v1, s[0:1] offset:128
+            0xDC308100u, 0x05000001u,  // global_load_dword v5, v1, s[0:1] offset:256
+            0xDC308180u, 0x06000001u,  // global_load_dword v6, v1, s[0:1] offset:384
+            0xDC308200u, 0x07000001u,  // global_load_dword v7, v1, s[0:1] offset:512
+            0xDC308280u, 0x08000001u,  // global_load_dword v8, v1, s[0:1] offset:640
+            0xDC348300u, 0x0A000002u,  // global_load_dwordx2 v[10:11], v2, s[0:1] offset:768
+            0xDC348400u, 0x0C000002u,  // global_load_dwordx2 v[12:13], v2, s[0:1] offset:1024
+            0xDC348500u, 0x0E000002u,  // global_load_dwordx2 v[14:15], v2, s[0:1] offset:1280
+            0xBF8C3F70u,               // s_waitcnt vmcnt(0)
+            0xD54B0014u, 0x04160903u,  // v_fma_f32 v20, v3, v4, v5
+            0xDC708000u, 0x00021401u,  // global_store_dword v1, v20, s[2:3]
+            0x7E280305u,               // v_mov_b32_e32 v20, v5
+            0x56280903u,               // v_fmac_f32_e32 v20, v3, v4
+            0xDC708080u, 0x00021401u,  // global_store_dword v1, v20, s[2:3] offset:128
+            0xCC200014u, 0x04160903u,  // v_fma_mix_f32 v20, v3, v4, v5
+            0xDC708100u, 0x00021401u,  // global_store_dword v1, v20, s[2:3] offset:256
+            0xD74B0014u, 0x04220F06u,  // v_fma_f16 v20, v6, v7, v8
+            0x362828FFu, 0x0000FFFFu,  // v_and_b32_e32 v20, 0xffff, v20
+            0xDC708180u, 0x00021401u,  // global_store_dword v1, v20, s[2:3] offset:384
+            0x7E280308u,               // v_mov_b32_e32 v20, v8
+            0x6C280F06u,               // v_fmac_f16_e32 v20, v6, v7
+            0x362828FFu, 0x0000FFFFu,  // v_and_b32_e32 v20, 0xffff, v20
+            0xDC708200u, 0x00021401u,  // global_store_dword v1, v20, s[2:3] offset:512
+            0xCC0E4014u, 0x1C220F06u,  // v_pk_fma_f16 v20, v6, v7, v8
+            0xDC708280u, 0x00021401u,  // global_store_dword v1, v20, s[2:3] offset:640
+            0x7E280308u,               // v_mov_b32_e32 v20, v8
+            0x78280F06u,               // v_pk_fmac_f16 v20, v6, v7
+            0xDC708300u, 0x00021401u,  // global_store_dword v1, v20, s[2:3] offset:768
+            0xD54C0014u, 0x043A190Au,  // v_fma_f64 v[20:21], v[10:11], v[12:13], v[14:15]
+            0xDC748380u, 0x00021402u,  // global_store_dwordx2 v2, v[20:21], s[2:3] offset:896
+            0xBF810000u,               // s_endpgm
+        };
+        spec.input_dwords.resize(384);
+        spec.output_dword_count = 288u;
+        std::vector<uint32_t> expected(spec.output_dword_count);
+        for (uint32_t i = 0; i < 32; ++i)
+        {
+            const float sign = (i & 1u) != 0u ? -1.0f : 1.0f;
+            const float a = sign * (1.0f + static_cast<float>(i + 1u) * 0x1p-12f);
+            const float b = 1.0f + static_cast<float>(i + 2u) * 0x1p-11f;
+            const float c = -(a * b);
+            spec.input_dwords[i] = f32ToU32(a);
+            spec.input_dwords[32u + i] = f32ToU32(b);
+            spec.input_dwords[64u + i] = f32ToU32(c);
+            const uint32_t f32 = f32ToU32(std::fma(a, b, c));
+
+            const auto lo = fused::f16Triple(sign * (1.0 + (i + 1u) * 0x1p-6), 1.0 + (i + 2u) * 0x1p-7);
+            const auto hi = fused::f16Triple(1.0 + (i + 5u) * 0x1p-7, -(1.0 + (i + 7u) * 0x1p-8));
+            for (uint32_t k = 0; k < 3; ++k)
+            {
+                spec.input_dwords[96u + 32u * k + i] = lo[k] | (static_cast<uint32_t>(hi[k]) << 16);
+            }
+            const uint32_t f16_lo = fused::f16Fma(lo);
+            const uint32_t f16_pk = f16_lo | (static_cast<uint32_t>(fused::f16Fma(hi)) << 16);
+
+            const double da = sign * (1.0 + (i + 1u) * 0x1p-30);
+            const double db = 1.0 + (i + 2u) * 0x1p-29;
+            const double dc = -(da * db);
+            const uint64_t f64 = std::bit_cast<uint64_t>(std::fma(da, db, dc));
+            for (const auto& [at, v] : {std::pair{192u, da}, std::pair{256u, db}, std::pair{320u, dc}})
+            {
+                const uint64_t bits = std::bit_cast<uint64_t>(v);
+                spec.input_dwords[at + 2u * i] = static_cast<uint32_t>(bits);
+                spec.input_dwords[at + 2u * i + 1u] = static_cast<uint32_t>(bits >> 32);
+            }
+
+            // v_fma_f32, v_fmac_f32, v_fma_mix_f32 (f32 sources), v_fma_f16, v_fmac_f16, v_pk_fma_f16,
+            // v_pk_fmac_f16, then v_fma_f64.
+            const uint32_t r[] = {f32, f32, f32, f16_lo, f16_lo, f16_pk, f16_pk};
+            for (uint32_t k = 0; k < std::size(r); ++k)
+            {
+                expected[32u * k + i] = r[k];
+            }
+            expected[224u + 2u * i] = static_cast<uint32_t>(f64);
+            expected[224u + 2u * i + 1u] = static_cast<uint32_t>(f64 >> 32);
+        }
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        // TIR declines f64, so the root-descriptor variant leaves v_fma_f64 and its store out.
+        constexpr std::array<uint32_t, 4> kF64Tail = {0xD54C0014u, 0x043A190Au, 0xDC748380u, 0x00021402u};
+        const auto tail = std::search(spec.gfx10_code.begin(), spec.gfx10_code.end(), kF64Tail.begin(), kF64Tail.end());
+        spec.gfx10_code.erase(tail, tail + kF64Tail.size());
+        spec.output_dword_count = 224u;
+        expected.resize(spec.output_dword_count);
+        ok &= verifyCaseWithRootDescriptors(spec, expected, preferred_vk);
+        return ok;
+    }
+
+    // f32 VALU on NaNs, infinities, signed zeros and out-of-range conversions, as the hardware runs the title's
+    // shaders: IEEE_MODE clear (OMOD in use), DX10_CLAMP set and f32 denormals flushed. min/max return the other
+    // operand of a NaN, signalling ones included, order -0 below +0 and give src1 for two NaNs; med3 of a NaN is
+    // min3; v_cvt_{i32,u32}_f32 saturate and take NaN to 0 while v_cvt_flr/rpi take it to INT_MAX or INT_MIN by its
+    // sign; fract stays below 1 and gives the negative default NaN for infinities; NaNs pass through arithmetic
+    // unquieted; CLAMP takes NaN to +0; and the ordered and unordered compares split on NaN.
+    namespace rdna_f32
+    {
+        bool nan(uint32_t x) { return (x & 0x7FFFFFFFu) > 0x7F800000u; }
+        // An input denormal reads as a zero of its sign.
+        uint32_t flush(uint32_t x) { return (x & 0x7F800000u) == 0u ? x & 0x80000000u : x; }
+        // Total order on non-NaN bits with -0 below +0.
+        int64_t key(uint32_t x) { return (x & 0x80000000u) ? -static_cast<int64_t>(x & 0x7FFFFFFFu) - 1 : x; }
+        uint32_t minmax(uint32_t a, uint32_t b, bool is_max)
+        {
+            a = flush(a);
+            b = flush(b);
+            if (nan(b)) return a;
+            if (nan(a)) return b;
+            const bool a_first = is_max ? key(a) >= key(b) : key(a) <= key(b);
+            return a_first ? a : b;
+        }
+        uint32_t min3(uint32_t a, uint32_t b, uint32_t c) { return minmax(minmax(a, b, false), c, false); }
+        uint32_t max3(uint32_t a, uint32_t b, uint32_t c) { return minmax(minmax(a, b, true), c, true); }
+        uint32_t med3(uint32_t a, uint32_t b, uint32_t c)
+        {
+            if (nan(a) || nan(b) || nan(c)) return min3(a, b, c);
+            const uint32_t hi = max3(a, b, c);
+            if (hi == a) return minmax(b, c, true);
+            if (hi == b) return minmax(a, c, true);
+            return minmax(a, b, true);
+        }
+        uint32_t cvt(double x, bool is_signed)
+        {
+            if (std::isnan(x)) return 0u;
+            const double lo = is_signed ? -2147483648.0 : 0.0;
+            const double hi = is_signed ? 2147483647.0 : 4294967295.0;
+            const double t = std::trunc(std::clamp(x, lo, hi));
+            return is_signed ? static_cast<uint32_t>(static_cast<int32_t>(t)) : static_cast<uint32_t>(t);
+        }
+        uint32_t fract(uint32_t a)
+        {
+            a = flush(a);
+            if (nan(a)) return a;
+            if ((a & 0x7FFFFFFFu) == 0x7F800000u) return 0xFFC00000u;
+            const float x = u32ToF32(a);
+            const float f = std::min(x - std::floor(x), u32ToF32(0x3F7FFFFFu));
+            return f32ToU32(f);
+        }
+        uint32_t clamp01(uint32_t r)
+        {
+            if (nan(r)) return 0u;
+            const float x = u32ToF32(r);
+            if (x <= 0.0f) return 0u;
+            return x >= 1.0f ? 0x3F800000u : r;
+        }
+        uint32_t add(uint32_t a, uint32_t b)
+        {
+            if (nan(a)) return a;
+            if (nan(b)) return b;
+            return f32ToU32(u32ToF32(a) + u32ToF32(b));
+        }
+        uint32_t mul(uint32_t a, uint32_t b)
+        {
+            a = flush(a);
+            b = flush(b);
+            if (nan(a)) return a;
+            if (nan(b)) return b;
+            return f32ToU32(u32ToF32(a) * u32ToF32(b));
+        }
+        // A denormal result flushes to a zero of its sign.
+        uint32_t flushOut(float r) { return flush(f32ToU32(r)); }
+        // v_mul_legacy_f32 / v_fma_legacy_f32 (v_fmac_legacy_f32, fused): a (flushed) zero factor makes the product +0,
+        // even against an infinity or NaN; otherwise NaNs propagate quieted in operand order, as other arithmetic
+        // (which RADV does not match for signalling NaNs, so plain v_add / v_mul are not checked here).
+        uint32_t mulLegacy(uint32_t a, uint32_t b)
+        {
+            a = flush(a);
+            b = flush(b);
+            if ((a & 0x7FFFFFFFu) == 0u || (b & 0x7FFFFFFFu) == 0u) return 0u;
+            if (nan(a)) return a;
+            if (nan(b)) return b;
+            return flushOut(u32ToF32(a) * u32ToF32(b));
+        }
+        uint32_t fmaLegacy(uint32_t a, uint32_t b, uint32_t c)
+        {
+            a = flush(a);
+            b = flush(b);
+            c = flush(c);
+            const bool zero = (a & 0x7FFFFFFFu) == 0u || (b & 0x7FFFFFFFu) == 0u;
+            if (!zero && nan(a)) return a;
+            if (!zero && nan(b)) return b;
+            if (nan(c)) return c;
+            if (zero) return flushOut(0.0f + u32ToF32(c));
+            return flushOut(std::fma(u32ToF32(a), u32ToF32(b), u32ToF32(c)));
+        }
+        uint32_t compares(uint32_t a, uint32_t b)
+        {
+            const bool un = nan(a) || nan(b);
+            const float x = u32ToF32(a);
+            const float y = u32ToF32(b);
+            uint32_t m = 0;
+            m |= (!un && x < y) ? 1u : 0u;     // lt
+            m |= (un || !(x >= y)) ? 2u : 0u;  // nge
+            m |= !un ? 4u : 0u;                // o
+            m |= un ? 8u : 0u;                 // u
+            m |= (un || x != y) ? 16u : 0u;    // neq
+            m |= (!un && x != y) ? 32u : 0u;   // lg
+            m |= (un || !(x < y)) ? 64u : 0u;  // nlt
+            m |= (!un && x >= y) ? 128u : 0u;  // ge
+            return m;
+        }
+    } // namespace rdna_f32
+
+    // f16 min / max / max3 / med3 / pk_max with MODE.IEEE clear: a NaN gives the other operand (signalling ones too),
+    // -0 below +0, med3 of a NaN is min3. Two NaNs give the default NaN (the translation: a NaN of either payload).
+    bool testF16MinMaxIeeeOff(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "f16_minmax_ieee_off";
+        spec.ieee_mode = false;
+        spec.gfx10_code = {
+            0x34040082u,                          // v_lshlrev_b32_e32 v2, 2, v0
+            0xDC308000u, 0x03000002u,             // global_load_dword v3, v2, s[0:1]
+            0xDC308080u, 0x05000002u,             // global_load_dword v5, v2, s[0:1] offset:128
+            0xDC308100u, 0x07000002u,             // global_load_dword v7, v2, s[0:1] offset:256
+            0x7E140280u,                          // v_mov_b32_e32 v10, 0
+            0x7E160280u,                          // v_mov_b32_e32 v11, 0
+            0x7E180280u,                          // v_mov_b32_e32 v12, 0
+            0x7E1C0280u,                          // v_mov_b32_e32 v14, 0
+            0xBF8C3F70u,                          // s_waitcnt vmcnt(0)
+            0x72140B03u,                          // v_max_f16_e32 v10, v3, v5
+            0x74160B03u,                          // v_min_f16_e32 v11, v3, v5
+            0xD757000Cu, 0x041E0B03u,             // v_med3_f16 v12, v3, v5, v7
+            0xCC12400Du, 0x1A020B03u,             // v_pk_max_f16 v13, v3, v5
+            0xD754000Eu, 0x041E0B03u,             // v_max3_f16 v14, v3, v5, v7
+            0xDC708000u, 0x00020A02u,             // global_store_dword v2, v10, s[2:3]
+            0xDC708080u, 0x00020B02u,             // global_store_dword v2, v11, s[2:3] offset:128
+            0xDC708100u, 0x00020C02u,             // global_store_dword v2, v12, s[2:3] offset:256
+            0xDC708180u, 0x00020D02u,             // global_store_dword v2, v13, s[2:3] offset:384
+            0xDC708200u, 0x00020E02u,             // global_store_dword v2, v14, s[2:3] offset:512
+            0xBF810000u,                          // s_endpgm
+        };
+        static constexpr uint16_t kHalves[] = {0x7E00u, 0xFE00u, 0x7C01u, 0x3E00u, 0xC000u, 0x0000u,
+                                               0x8000u, 0x7C00u, 0xFC00u, 0x3C00u, 0xBC00u};
+        constexpr uint32_t kN = std::size(kHalves);
+        auto nan = [](uint16_t h) { return (h & 0x7FFFu) > 0x7C00u; };
+        auto key = [](uint16_t h) { return (h & 0x8000u) ? -static_cast<int32_t>(h & 0x7FFFu) - 1 : static_cast<int32_t>(h); };
+        auto mm = [&](uint16_t a, uint16_t b, bool is_max) -> uint16_t {
+            if (nan(a) && nan(b)) return 0x7E00u; // the default NaN on the Radeon
+            if (nan(a)) return b;
+            if (nan(b)) return a;
+            return (is_max ? key(a) >= key(b) : key(a) <= key(b)) ? a : b;
+        };
+        spec.input_dwords.resize(96);
+        for (uint32_t i = 0; i < 32; ++i)
+        {
+            for (uint32_t k = 0; k < 3u; ++k)
+            {
+                const uint16_t lo = kHalves[(i * (2u * k + 1u) + k) % kN];
+                const uint16_t hi = kHalves[(i * (3u * k + 2u) + 5u) % kN];
+                spec.input_dwords[32u * k + i] = lo | (static_cast<uint32_t>(hi) << 16);
+            }
+        }
+        spec.output_dword_count = 160;
+        std::vector<uint32_t> expected(160);
+        for (uint32_t i = 0; i < 32; ++i)
+        {
+            auto half = [&](uint32_t k, uint32_t h) { return static_cast<uint16_t>(spec.input_dwords[32u * k + i] >> (16u * h)); };
+            const uint16_t a = half(0, 0), b = half(1, 0), c = half(2, 0);
+            const uint16_t min3 = mm(mm(a, b, false), c, false);
+            uint16_t med = min3;
+            if (!nan(a) && !nan(b) && !nan(c))
+            {
+                const uint16_t hi3 = mm(mm(a, b, true), c, true);
+                med = hi3 == a ? mm(b, c, true) : hi3 == b ? mm(a, c, true) : mm(a, b, true);
+            }
+            expected[i] = mm(a, b, true);
+            expected[32 + i] = mm(a, b, false);
+            expected[64 + i] = med;
+            expected[96 + i] = mm(a, b, true) | (static_cast<uint32_t>(mm(half(0, 1), half(1, 1), true)) << 16);
+            expected[128 + i] = mm(mm(a, b, true), c, true);
+        }
+        g_nan_payload_rows = 0x1Fu;
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        ok &= verifyOne(tirVariant(spec, false), expected, preferred_vk, true);
+        g_nan_payload_rows = 0u;
+        return ok;
+    }
+
+    bool testF32NanInfSemantics(std::string_view preferred_vk)
+    {
+        DispatchSpec spec{};
+        spec.name = "f32_nan_inf_semantics";
+        spec.vgpr_count = 16u;
+        spec.ieee_mode = false;
+        spec.gfx10_code = {
+            0x34040082u,               // v_lshlrev_b32_e32 v2, 2, v0
+            0xDC308000u, 0x03000002u,  // global_load_dword v3, v2, s[0:1]
+            0xDC308080u, 0x05000002u,  // global_load_dword v5, v2, s[0:1] offset:128
+            0xDC308100u, 0x07000002u,  // global_load_dword v7, v2, s[0:1] offset:256
+            0xBF8C3F70u,               // s_waitcnt vmcnt(0)
+            0x1E140B03u,               // v_min_f32_e32 v10, v3, v5
+            0xDC708000u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3]
+            0x20140B03u,               // v_max_f32_e32 v10, v3, v5
+            0xDC708080u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:128
+            0xD551000Au, 0x041E0B03u,  // v_min3_f32 v10, v3, v5, v7
+            0xDC708100u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:256
+            0xD554000Au, 0x041E0B03u,  // v_max3_f32 v10, v3, v5, v7
+            0xDC708180u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:384
+            0xD557000Au, 0x041E0B03u,  // v_med3_f32 v10, v3, v5, v7
+            0xDC708200u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:512
+            0x7E141103u,               // v_cvt_i32_f32_e32 v10, v3
+            0xDC708280u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:640
+            0x7E140F03u,               // v_cvt_u32_f32_e32 v10, v3
+            0xDC708300u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:768
+            0x7E141B03u,               // v_cvt_flr_i32_f32_e32 v10, v3
+            0xDC708380u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:896
+            0x7E141903u,               // v_cvt_rpi_i32_f32_e32 v10, v3
+            0xDC708400u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:1024
+            0x7E144103u,               // v_fract_f32_e32 v10, v3
+            0xDC708480u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:1152
+            0xD503800Au, 0x02020B03u,  // v_add_f32_e64 v10, v3, v5 clamp
+            0xDC708500u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:1280
+            0xD507800Au, 0x02020B03u,  // v_mul_legacy_f32_e64 v10, v3, v5 clamp
+            0xDC708580u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:1408
+            0x7C020B03u,               // v_cmp_lt_f32_e32 vcc_lo, v3, v5
+            0xD501000Au, 0x01A90280u,  // v_cndmask_b32_e64 v10, 0, 1, vcc_lo
+            0x7C120B03u,               // v_cmp_nge_f32_e32 vcc_lo, v3, v5
+            0xD501000Bu, 0x01A90480u,  // v_cndmask_b32_e64 v11, 0, 2, vcc_lo
+            0x3814170Au,               // v_or_b32_e32 v10, v10, v11
+            0x7C0E0B03u,               // v_cmp_o_f32_e32 vcc_lo, v3, v5
+            0xD501000Bu, 0x01A90880u,  // v_cndmask_b32_e64 v11, 0, 4, vcc_lo
+            0x3814170Au,               // v_or_b32_e32 v10, v10, v11
+            0x7C100B03u,               // v_cmp_u_f32_e32 vcc_lo, v3, v5
+            0xD501000Bu, 0x01A91080u,  // v_cndmask_b32_e64 v11, 0, 8, vcc_lo
+            0x3814170Au,               // v_or_b32_e32 v10, v10, v11
+            0x7C1A0B03u,               // v_cmp_neq_f32_e32 vcc_lo, v3, v5
+            0xD501000Bu, 0x01A92080u,  // v_cndmask_b32_e64 v11, 0, 16, vcc_lo
+            0x3814170Au,               // v_or_b32_e32 v10, v10, v11
+            0x7C0A0B03u,               // v_cmp_lg_f32_e32 vcc_lo, v3, v5
+            0xD501000Bu, 0x01A94080u,  // v_cndmask_b32_e64 v11, 0, 32, vcc_lo
+            0x3814170Au,               // v_or_b32_e32 v10, v10, v11
+            0x7C1C0B03u,               // v_cmp_nlt_f32_e32 vcc_lo, v3, v5
+            0xD501000Bu, 0x01A98080u,  // v_cndmask_b32_e64 v11, 0, 64, vcc_lo
+            0x3814170Au,               // v_or_b32_e32 v10, v10, v11
+            0x7C0C0B03u,               // v_cmp_ge_f32_e32 vcc_lo, v3, v5
+            0xD501000Bu, 0x01A9FE80u, 0x00000080u, // v_cndmask_b32_e64 v11, 0, 0x80, vcc_lo
+            0x3814170Au,               // v_or_b32_e32 v10, v10, v11
+            0xDC708600u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:1536
+            0xD551000Au, 0x0415FF03u, 0x7F7FFFFFu, // v_min3_f32 v10, v3, 0x7f7fffff, v5
+            0xDC708680u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:1664
+            0xD510800Au, 0x02020B03u,  // v_max_f32_e64 v10, v3, v5 clamp
+            0xDC708700u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:1792
+            0xD557000Au, 0x03C90103u,  // v_med3_f32 v10, v3, 0, 1.0
+            0xDC708780u, 0x00020A02u,  // global_store_dword v2, v10, s[2:3] offset:1920
+            0x4A0804FFu, 0x00000800u,  // v_add_nc_u32_e32 v4, 0x800, v2
+            0xD508800Au, 0x0201E703u,  // v_mul_f32_e64 v10, v3, -1.0 clamp
+            0xDC708000u, 0x00020A04u,  // global_store_dword v4, v10, s[2:3]
+            0xD50F000Au, 0x42020703u,  // v_min_f32_e64 v10, v3, -v3
+            0xDC708080u, 0x00020A04u,  // global_store_dword v4, v10, s[2:3] offset:128
+            0xD510000Au, 0x42020703u,  // v_max_f32_e64 v10, v3, -v3
+            0xDC708100u, 0x00020A04u,  // global_store_dword v4, v10, s[2:3] offset:256
+            0x1E140705u,               // v_min_f32_e32 v10, v5, v3
+            0xDC708180u, 0x00020A04u,  // global_store_dword v4, v10, s[2:3] offset:384
+            0xD557000Au, 0x44160703u,  // v_med3_f32 v10, v3, -v3, v5
+            0xDC708200u, 0x00020A04u,  // global_store_dword v4, v10, s[2:3] offset:512
+            0x0E140B03u,               // v_mul_legacy_f32_e32 v10, v3, v5
+            0xDC708280u, 0x00020A04u,  // global_store_dword v4, v10, s[2:3] offset:640
+            0xD540000Au, 0x041E0B03u,  // v_fma_legacy_f32 v10, v3, v5, v7
+            0xDC708300u, 0x00020A04u,  // global_store_dword v4, v10, s[2:3] offset:768
+            0x7E140307u,               // v_mov_b32_e32 v10, v7
+            0x0C140B03u,               // v_fmac_legacy_f32_e32 v10, v3, v5
+            0xDC708380u, 0x00020A04u,  // global_store_dword v4, v10, s[2:3] offset:896
+            0x0E140705u,               // v_mul_legacy_f32_e32 v10, v5, v3
+            0xDC708400u, 0x00020A04u,  // global_store_dword v4, v10, s[2:3] offset:1024
+            0xD540000Au, 0x04160707u,  // v_fma_legacy_f32 v10, v7, v3, v5
+            0xDC708480u, 0x00020A04u,  // global_store_dword v4, v10, s[2:3] offset:1152
+            0xD540000Au, 0x040E0F05u,  // v_fma_legacy_f32 v10, v5, v7, v3
+            0xDC708500u, 0x00020A04u,  // global_store_dword v4, v10, s[2:3] offset:1280
+            0xBF810000u,               // s_endpgm
+        };
+        constexpr uint32_t kOps = 27;
+        spec.input_dwords.resize(96);
+        spec.output_dword_count = 32u * kOps;
+        static constexpr uint32_t kValues[] = {
+            0x7FC00000u, // qNaN
+            0xFFC00000u, // -qNaN
+            0x7F800001u, // sNaN
+            0x7FC12345u, // qNaN with a payload
+            0x7F800000u, // +inf
+            0xFF800000u, // -inf
+            0x00000000u, // +0
+            0x80000000u, // -0
+            0x3FC00000u, // 1.5
+            0xBFC00000u, // -1.5
+            0x7F7FFFFFu, // FLT_MAX
+            0xFF7FFFFFu, // -FLT_MAX
+            0x4F32D05Eu, // 3e9
+            0xCF32D05Eu, // -3e9
+            0x4F95029Fu, // 5e9
+            0x3F400000u, // 0.75
+            0xAEDBE6FFu, // -1e-10
+            0x40200000u, // 2.5
+            0xC0200000u, // -2.5
+            0x3F000000u, // 0.5
+            0xBF000000u, // -0.5
+            0x00000001u, // denormal
+            0x4EFFFFFFu, // 2147483520
+            0x4F000000u, // 2^31
+            0xCF000001u, // -2147483904
+            0x4F7FFFFFu, // 4294967040
+            0x4F800000u, // 2^32
+            0x3F800000u, // 1
+            0xBF800000u, // -1
+            0x3F7FFFFFu, // 1 - ulp
+            0x4B000001u, // 8388609
+            0xC1100000u, // -9
+        };
+        constexpr uint32_t kCount = std::size(kValues);
+        for (uint32_t i = 0; i < 32; ++i)
+        {
+            spec.input_dwords[i] = kValues[i % kCount];
+            spec.input_dwords[32u + i] = kValues[(i * 7u + 3u) % kCount];
+            spec.input_dwords[64u + i] = kValues[(i * 13u + 5u) % kCount];
+        }
+        std::vector<uint32_t> expected(spec.output_dword_count);
+        using namespace rdna_f32;
+        for (uint32_t i = 0; i < 32; ++i)
+        {
+            const uint32_t a = spec.input_dwords[i];
+            const uint32_t b = spec.input_dwords[32u + i];
+            const uint32_t c = spec.input_dwords[64u + i];
+            const double x = nan(a) ? std::nan("") : static_cast<double>(u32ToF32(a));
+            const uint32_t r[kOps] = {
+                minmax(a, b, false),
+                minmax(a, b, true),
+                min3(a, b, c),
+                max3(a, b, c),
+                med3(a, b, c),
+                cvt(x, true),
+                cvt(x, false),
+                nan(a) ? ((a & 0x80000000u) ? 0x80000000u : 0x7FFFFFFFu) : cvt(std::floor(x), true),
+                nan(a) ? ((a & 0x80000000u) ? 0x80000000u : 0x7FFFFFFFu) : cvt(std::floor(x + 0.5), true),
+                fract(a),
+                clamp01(add(a, b)),
+                clamp01(mulLegacyF32Bits(flush(a), flush(b))),
+                compares(a, b),
+                min3(a, 0x7F7FFFFFu, b),
+                clamp01(minmax(a, b, true)),
+                med3(a, 0u, 0x3F800000u),
+                clamp01(mul(a, 0xBF800000u)),
+                minmax(a, a ^ 0x80000000u, false),
+                minmax(a, a ^ 0x80000000u, true),
+                minmax(b, a, false),
+                med3(a, a ^ 0x80000000u, b),
+                mulLegacy(a, b),
+                fmaLegacy(a, b, c),
+                fmaLegacy(a, b, c),
+                mulLegacy(b, a),
+                fmaLegacy(c, a, b),
+                fmaLegacy(b, c, a),
+            };
+            for (uint32_t k = 0; k < kOps; ++k)
+            {
+                expected[32u * k + i] = r[k];
+            }
+        }
+        // Every NaN here comes from an operand, so its bits are exact on NVIDIA as well, but for v_mul_legacy_f32's
+        // (the driver's multiply NaN) and min / max / min3 / max3 / med3 of two NaNs (NMin / NMax pick either).
+        g_exact_nans = true;
+        g_nan_payload_rows = (uint64_t{1} << 21) | (uint64_t{1} << 24);
+        for (const uint32_t row : {0u, 1u, 2u, 3u, 4u, 13u, 17u, 18u, 19u, 20u}) g_nan_payload_rows |= uint64_t{1} << row;
+        bool ok = verifyCase(spec, expected, preferred_vk);
+        ok &= verifyCaseWithRootDescriptors(spec, expected, preferred_vk);
+        g_exact_nans = false;
+        g_nan_payload_rows = 0u;
+        return ok;
+    }
+
     bool runWave32Suite(std::string_view preferred_vk)
     {
         bool ok = true;
@@ -4563,13 +6272,28 @@ namespace
         ok &= testExecMaskDiverge(preferred_vk);
         ok &= testMultiWorkgroupTgid(preferred_vk);
         ok &= testVMulLegacyF32NanZero(preferred_vk);
+        ok &= testF32NanInfSemantics(preferred_vk);
+        ok &= testF16MinMaxIeeeOff(preferred_vk);
+        ok &= testFusedMultiplyAdd(preferred_vk);
         ok &= testSdwaByteWordOps(preferred_vk);
         ok &= testFp16Vop3pPacked(preferred_vk);
         ok &= testLdsDsReadWriteBarrier(preferred_vk);
+        ok &= testLdsOutOfRange(preferred_vk);
+        ok &= testCndmaskModifiers(preferred_vk);
+        ok &= testVop3pOperands(preferred_vk);
+        ok &= testDppSdwaModifiers(preferred_vk);
+        ok &= testBfeEdges(preferred_vk);
+        ok &= testPermSelectors(preferred_vk);
+        ok &= testLshlAddScc(preferred_vk);
+        ok &= testRuntimeVsharpPerDword(preferred_vk);
+        ok &= testD16FormatHalves(preferred_vk);
+        ok &= testMaskZeroOperands(preferred_vk);
         ok &= testSmemSLoadAndSBufferLoad(preferred_vk);
         ok &= testMubufBufferLoadStore(preferred_vk);
         ok &= testDpp16Dpp8Exec(preferred_vk);
         ok &= testLanePermuteWave32(preferred_vk);
+        ok &= testWave64LoopSweep(preferred_vk, 32u, true);
+        ok &= testWave64LoopSweep(preferred_vk, 24u, true);
         ok &= testMtbufFormats(preferred_vk);
         ok &= testMubufTypedSubdword(preferred_vk);
         ok &= testReadfirstlaneWaterfall(preferred_vk);
@@ -5411,9 +7135,24 @@ namespace
         ok &= testWave64LaneAndMaskOps(preferred_vk);
         ok &= testWave64HalfMaskPrefixSum(preferred_vk);
         ok &= testWave64BfmExec(preferred_vk);
-        ok &= testWave64CrossLaneSweep(preferred_vk);
+        ok &= testWave64CrossLaneSweep(preferred_vk, false);
+        ok &= testWave64CrossLaneSweep(preferred_vk, true);
+        ok &= testWave64LoopSweep(preferred_vk, 64u);
+        ok &= testWave64LoopSweep(preferred_vk, 48u);
+        ok &= testWave64LoopSweep(preferred_vk, 32u);
+        ok &= testWave64ReduceSweep(preferred_vk, 1u);
+        ok &= testWave64ReduceSweep(preferred_vk, 2u);
+        ok &= testWave64PrefixScanSweep(preferred_vk);
+        ok &= testWave64SearchLoopSweep(preferred_vk);
+        ok &= testWave64AtomicSlotsSweep(preferred_vk);
+        ok &= testWave64ElectedAtomicSweep(preferred_vk);
+        ok &= testWave64LdsLockstep(preferred_vk);
         ok &= testWave64WaterfallLoops(preferred_vk);
         ok &= testWave64PartialWorkgroup(preferred_vk);
+        for (const uint32_t limit : {0u, 20u, 48u, 84u, 108u, 150u, 170u, 192u})
+        {
+            ok &= testWave64ExecSkipWaves(preferred_vk, limit);
+        }
         ok &= testWave64LaneLocal(preferred_vk);
         ok &= testSsaLoopPartialExecWave64(preferred_vk);
         ok &= testFssmTableVsharpStride(preferred_vk);

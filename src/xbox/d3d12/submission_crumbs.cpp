@@ -18,7 +18,8 @@ namespace ame::xbox::d3d12
         // complete names the programs that may have faulted. Programs stay alive while their lists are unretired.
         struct SubmissionCrumb
         {
-            uint64_t value{0};
+            uint64_t first_value{0}; // the list's first submission
+            uint64_t value{0};       // its last submission so far
             uint32_t tag{0}; // the low 16 bits of its first submission's value (its GPU markers carry it)
             std::vector<const shader::NativeProgram*> programs{};
             std::vector<GpuMark> marks{};
@@ -59,8 +60,11 @@ namespace ame::xbox::d3d12
         auto& subs = c.queues[&q];
         if (first || subs.empty() || subs.back().tag != tag)
         {
-            subs.push_back({0, tag, {}, {}});
-            if (subs.size() > 16)
+            subs.push_back({value, 0, tag, {}, {}});
+            // Keep the last 16 lists, and every list the queue may not have finished: the oldest unfinished one is
+            // where a lost queue stopped, and a frame can queue more than 16 lists behind it.
+            const uint64_t done = q.completed_seen.load(std::memory_order_relaxed);
+            while (subs.size() > 256 || (subs.size() > 16 && subs.front().value <= done))
             {
                 subs.pop_front();
             }
@@ -100,11 +104,25 @@ namespace ame::xbox::d3d12
                               i + 1, m.piece_index, piece_lo + 1, piece_hi + 1, m.open_queries,
                               static_cast<unsigned>(m.op), m.args[0], m.args[1], m.args[2],
                               programHashes(sub.programs, first, end).c_str());
+                if (m.bvh_roots[0] != 0 || m.bvh_roots[1] != 0)
+                {
+                    AME_LOG_ERROR("d3d12_xs", "      BVH builder roots: 0x%llX 0x%llX 0x%llX 0x%llX",
+                                  static_cast<unsigned long long>(m.bvh_roots[0]),
+                                  static_cast<unsigned long long>(m.bvh_roots[1]),
+                                  static_cast<unsigned long long>(m.bvh_roots[2]),
+                                  static_cast<unsigned long long>(m.bvh_roots[3]));
+                }
                 if (m.indirect_snapshot != 0)
                 {
-                    const auto w = vk.indirectSnapshot(m.indirect_snapshot);
-                    AME_LOG_ERROR("d3d12_xs", "      first argument record as the GPU read it: %08X %08X %08X %08X", w[0],
-                                  w[1], w[2], w[3]);
+                    if (const auto w = vk.indirectSnapshot(m.indirect_snapshot))
+                    {
+                        AME_LOG_ERROR("d3d12_xs", "      first argument record as the GPU read it: %08X %08X %08X %08X",
+                                      (*w)[0], (*w)[1], (*w)[2], (*w)[3]);
+                    }
+                    else
+                    {
+                        AME_LOG_ERROR("d3d12_xs", "      first argument record not read: the GPU did not reach it");
+                    }
                 }
                 if (m.indirect_args != 0)
                 {
@@ -139,17 +157,17 @@ namespace ame::xbox::d3d12
             {
                 done = queue->completed_seen.load(std::memory_order_relaxed);
             }
-            size_t shown = 0;
             for (const auto& sub : subs)
             {
-                if (sub.value <= done || shown++ == 2)
+                if (sub.value <= done)
                 {
                     continue;
                 }
-                AME_LOG_ERROR("d3d12_xs", "  queue family %u: submission %llu not complete (done %llu), %zu programs:%s",
-                              queue->family, static_cast<unsigned long long>(sub.value),
-                              static_cast<unsigned long long>(done), sub.programs.size(),
-                              programHashes(sub.programs, 0, sub.programs.size()).c_str());
+                AME_LOG_ERROR("d3d12_xs",
+                              "  queue family %u slot %u: submissions %llu..%llu not complete (done %llu), %zu programs:%s",
+                              queue->family, queue->index, static_cast<unsigned long long>(sub.first_value),
+                              static_cast<unsigned long long>(sub.value), static_cast<unsigned long long>(done),
+                              sub.programs.size(), programHashes(sub.programs, 0, sub.programs.size()).c_str());
             }
             if (!vk.gpuMarkers() || subs.empty())
             {

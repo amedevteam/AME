@@ -2,13 +2,16 @@
 
 // Vulkan 1.3 device behind d3d12_xs: queues, guest-memory import, descriptor-buffer arenas.
 
+#include "common/config.hpp"
 #include "shader/compiler.hpp"
+#include "xbox/d3d12/descriptor_audit.hpp"
 
 #include <vulkan/vulkan.h>
 
 #include <atomic>
 #include <condition_variable>
 #include <array>
+#include <chrono>
 #include <deque>
 #include <cstddef>
 #include <cstdint>
@@ -34,7 +37,7 @@ namespace ame::xbox::d3d12
         std::vector<std::string> instance_extensions{};
         // AME_VK_DEVICE: a physical device index (as logged at startup) or a case-insensitive substring of its name.
         std::string preferred_device{};
-        bool validation{false}; // VK_LAYER_KHRONOS_validation (AME_VK_VALIDATION=1)
+        VkValidation validation{VkValidation::off}; // VK_LAYER_KHRONOS_validation (AME_VK_VALIDATION)
         // Presentation surface, created right after the instance so device selection can check present support.
         // Unset (headless) means no surface and no VK_KHR_swapchain.
         std::function<VkSurfaceKHR(VkInstance)> create_surface{};
@@ -44,6 +47,9 @@ namespace ame::xbox::d3d12
         // A capture tool is loaded: keep the buffer-device-address and descriptor-buffer capture/replay features,
         // without which RenderDoc cannot replay captures (VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS).
         bool capture_replay{false};
+        // VK_KHR_pipeline_executable_properties where the device has it, for tools that read the driver's
+        // statistics of a compiled program (bench-shaders --stats: registers, spills).
+        bool pipeline_statistics{false};
     };
 
     // Tracks per-D3D-queue enqueued vs GPU-retired work so queueMarks()/marksPassed() cover CPU-parked queues too.
@@ -99,6 +105,9 @@ namespace ame::xbox::d3d12
         // Command buffers begun since the last submit (under submit_mutex): their work lands in the next submission,
         // so objects retired meanwhile must outlive it too (VkBackend::queueMarks).
         std::atomic<uint32_t> recording{0};
+        // The progress value of the submission in vkQueueSubmit2 now (0: none), until last_submitted holds it
+        // (VkBackend::submittedMarks).
+        std::atomic<uint64_t> submitting{0};
         // The progress value last read back; after a device loss the semaphore can no longer be queried.
         std::atomic<uint64_t> completed_seen{0};
         std::vector<std::pair<uint64_t, std::function<void()>>> retire{};
@@ -152,6 +161,11 @@ namespace ame::xbox::d3d12
         VkDeviceSize size{0};
         VkDeviceSize used{0};
         bool data{false}; // a storage buffer for per-draw shader data instead of a descriptor buffer
+        // Device-local, unmapped preprocess memory of VK_EXT_device_generated_commands (acquirePreprocessArena).
+        bool preprocess{false};
+        // AME_DESCRIPTOR_AUDIT: the last submission that reads it (noteArenasSubmitted), null until one.
+        const VkQueueState* queue{nullptr};
+        uint64_t submitted{0};
     };
 
     // A physical page behind guest memory: its address in a single host mapping, and the host section (with the
@@ -208,6 +222,9 @@ namespace ame::xbox::d3d12
         VkDeviceSize host_size{0};
         VkDeviceSize host_budget{0};
         VkDeviceSize host_usage{0};
+        // What allocations may still take from system memory before the system or the process's memory limit
+        // refuses it (VkBackend::guard_host_memory_ only; UINT64_MAX otherwise).
+        VkDeviceSize host_headroom{~VkDeviceSize{0}};
     };
 
     struct VkMemoryAllocRequest
@@ -222,6 +239,7 @@ namespace ame::xbox::d3d12
         // (for non-target priorities) or on VK_ERROR_OUT_OF_DEVICE_MEMORY.
         bool allow_host_overflow{true};
         const void* next{nullptr};
+        const char* what{"memory"}; // what it is for, in refusal logs
     };
 
     struct VkMemoryAllocation
@@ -241,7 +259,6 @@ namespace ame::xbox::d3d12
         workstation, // >= 80 GiB and >= 16 threads (e.g. 16c / 96 GB)
     };
     const char* machineTierName(MachineTier tier) noexcept;
-    std::optional<MachineTier> parseMachineTier(std::string_view name) noexcept;
     MachineTier classifyMachineTier(uint64_t memory_bytes, uint32_t hardware_threads) noexcept;
 
     // Driver compile admission parameters (createShader), chosen from driver + host tier and env overrides.
@@ -273,6 +290,10 @@ namespace ame::xbox::d3d12
         // For destruction: the shader if it exists or is being compiled; a compile that has not started is dropped
         // (`*dropped`), its job never runs.
         VkShaderEXT take(bool* dropped = nullptr);
+        // Whether get() returns without waiting.
+        bool ready() const noexcept { return ready_.load(std::memory_order_acquire); }
+        // get() without its guest time pause and log: for threads that do not hold up the title.
+        VkShaderEXT wait(bool urgent);
 
     private:
         friend class VkBackend;
@@ -290,7 +311,6 @@ namespace ame::xbox::d3d12
         // Needed by recorded or executing work (get(), VkBackend::prioritizeCompile): the admission gate lets urgent
         // compiles in before any backlog compile, and re-reads this while the compile waits there.
         std::atomic<bool> urgent_{false};
-        VkShaderEXT wait(bool urgent);
         VkShaderEXT shader_{VK_NULL_HANDLE};
         std::function<VkShaderEXT()> job_{};
     };
@@ -302,14 +322,22 @@ namespace ame::xbox::d3d12
         bool gather_bias_lod_amd{false};
         bool atomic_float32_min_max{false};
         bool atomic_float64_min_max{false};
+        bool image_int64_atomics{false};
         bool subgroup64{false};
         bool texel_buffers{false};
         bool maximal_reconvergence{false};
+        bool ray_query{false};
+        bool narrow_stores{false};
+        bool ssbo_offset_entries{false}; // minStorageBufferOffsetAlignment above 4
+        bool keep_address_selects{false}; // RADV (shader::TargetFeatures::keep_address_selects)
 
         static constexpr ShaderTargetFacts nvidia() noexcept
         {
             ShaderTargetFacts t{};
             t.maximal_reconvergence = true;
+            t.narrow_stores = true;
+            t.ssbo_offset_entries = true;
+            t.image_int64_atomics = true;
             return t;
         }
 
@@ -319,9 +347,12 @@ namespace ame::xbox::d3d12
             t.gather_bias_lod_amd = true;
             t.atomic_float32_min_max = true;
             t.atomic_float64_min_max = true;
+            t.image_int64_atomics = true;
             t.subgroup64 = true;
             t.texel_buffers = true;
             t.maximal_reconvergence = true;
+            t.narrow_stores = true;
+            t.keep_address_selects = true;
             return t;
         }
     };
@@ -332,10 +363,15 @@ namespace ame::xbox::d3d12
         f.gather_bias_lod_amd = t.gather_bias_lod_amd;
         f.atomic_float32_min_max = t.atomic_float32_min_max;
         f.atomic_float64_min_max = t.atomic_float64_min_max;
+        f.image_int64_atomics = t.image_int64_atomics;
         f.subgroup64 = t.subgroup64;
         f.texel_buffers = t.texel_buffers;
         f.per_thread_wave_ops = true;
         f.maximal_reconvergence = t.maximal_reconvergence;
+        f.rt_native = t.ray_query;
+        f.narrow_stores = t.narrow_stores;
+        f.ssbo_offset_entries = t.ssbo_offset_entries;
+        f.keep_address_selects = t.keep_address_selects;
         return f;
     }
 
@@ -387,10 +423,75 @@ namespace ame::xbox::d3d12
         // AME_GPU_MARKERS=1 (VK_AMD_buffer_marker): command translation writes a marker after each command, so a
         // submission that never completes names the last command the GPU finished.
         bool gpuMarkers() const noexcept { return marker_memory_ != VK_NULL_HANDLE; }
+        // VK_AMD_buffer_marker: writes `value` at `buffer`+`offset` once all preceding commands have completed
+        // `stage` (TOP_OF_PIPE: when the command is reached), inside or outside a rendering scope. False without the
+        // extension.
+        bool writeBufferMarker2(VkCommandBuffer cb, VkPipelineStageFlags2 stage, VkBuffer buffer, VkDeviceSize offset,
+                                uint32_t value) const;
         // AME_VK_ADDRESS_REPORT: the driver does not report image bindings, so image memory is allocated with a
         // capture-replay address and recorded here (bind = false on free) for the fault report.
         bool recordsImageAddresses() const noexcept { return image_addresses_; }
-        void noteBinding(uint64_t base, uint64_t size, VkObjectType type, uint64_t handle, bool bind);
+        // Warnings and errors the validation layer reported (AME_VK_VALIDATION=threads only).
+        uint64_t validationMessages() const noexcept { return validation_messages_.load(std::memory_order_relaxed); }
+        // Why the image cache let go of an image (VkGuestImage::retired_by), for the fault report.
+        enum class ImageRetireCause : uint8_t
+        {
+            none,           // destroyed with the cache, or never published
+            replaced,       // an acquire at its VA needed another image
+            overwritten,    // its guest memory was written (retireOverwrittenLocked)
+            evicted,        // idle over the VRAM budget (balanceResidencyLocked)
+            for_allocation, // idle, for a new image's memory (evictForAllocationLocked)
+            promoted,       // in host memory, recreated device-local
+            compacted,      // in a mostly free host block, recreated elsewhere so the block can go
+            forgotten,      // its guest memory was freed or decommitted (VkImageCache::forget)
+            remapped,       // a zero-copy image whose guest pages were remapped
+        };
+        static const char* retireCauseName(ImageRetireCause cause) noexcept;
+        // The guest texture behind an image binding, for the fault report.
+        struct ImageBindingNote
+        {
+            uint64_t guest_va{0};
+            uint64_t image_id{0}; // VkGuestImage::id
+            uint32_t width{0};
+            uint32_t height{0};
+            uint32_t mips{0};
+            VkFormat format{VK_FORMAT_UNDEFINED};
+            ImageRetireCause retired_by{ImageRetireCause::none}; // on unbinding
+            bool destroyed_at_once{false}; // destroyed when retired, not after queue marks passed
+            // A depth/stencil plane of the image (VkGuestImage::plane_index), whose own binding this is; 0xFF for
+            // the image's.
+            uint8_t plane{0xFF};
+        };
+        void noteBinding(uint64_t base, uint64_t size, VkObjectType type, uint64_t handle, bool bind,
+                         const ImageBindingNote* image = nullptr);
+        // AME_VK_ADDRESS_REPORT: the descriptor bytes of a view of guest image `image_id`, noted as the view is
+        // destroyed. The fault report looks for them in the descriptor arenas and (through the fault image source)
+        // the bindless pools: descriptor memory that still names a destroyed view (on NVIDIA a texture header
+        // index whose header still points at the freed image) is what a shader read the freed image through.
+        void noteDestroyedView(uint64_t image_id, VkDescriptorType type, std::span<const uint8_t> descriptor);
+        // AME_DESCRIPTOR_AUDIT (null when off).
+        DescriptorAudit* descriptorAudit() const noexcept { return descriptor_audit_.get(); }
+        // AME_DESCRIPTOR_AUDIT: the descriptor arenas in use, searched for descriptors of destroyed views (by the
+        // fault report; too slow to run while frames record). Returns the stale descriptors found.
+        size_t auditArenas();
+        // AME_DESCRIPTOR_AUDIT: `arenas` are read by submission `value` on `q` (destroy-time reports name it).
+        void noteArenasSubmitted(std::span<VkDescriptorArena* const> arenas, const VkQueueState& q, uint64_t value);
+        std::string describeArena(const uint8_t* base);
+        struct DestroyedView
+        {
+            uint64_t image_id{0};
+            VkDescriptorType type{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE};
+            uint8_t size{0};
+            std::array<uint8_t, 64> bytes{};
+        };
+        std::vector<DestroyedView> destroyedViews(uint64_t image_id);
+        // Called by the fault report for each guest image whose binding (live, unbound, or the one an address runs
+        // past) holds a faulting address, with neither the binding nor the import lock held: names the descriptors
+        // that may still view it.
+        void setFaultImageSource(std::function<void(uint64_t image_id, uint64_t guest_va)> source)
+        {
+            fault_image_source_ = std::move(source);
+        }
         // Draws and dispatches per submission before a translated ExecuteCommandLists is cut into another
         // submission (0 = never). The kernel resets a GPU job that runs past its timeout (amdgpu: 10 s), and an
         // integrated GPU can take seconds for one of the title's frames at 4K. AME_SUBMIT_SPLIT=<n> overrides
@@ -401,14 +502,35 @@ namespace ame::xbox::d3d12
         // With GPU markers: copies the first 16 bytes at `src`+`offset` (an ExecuteIndirect argument record) into a
         // ring slot of the marker buffer. Outside a rendering scope. Returns the slot + 1, or 0 when markers are off.
         uint32_t snapshotIndirect(VkCommandBuffer cb, VkBuffer src, VkDeviceSize offset);
-        std::array<uint32_t, 4> indirectSnapshot(uint32_t slot) const noexcept;
+        // The record in a snapshot slot, or nullopt while it still holds kIndirectSnapshotUnread (the copy has not
+        // run: the slot is reused around the ring, so without the fill it would show an older command's record).
+        std::optional<std::array<uint32_t, 4>> indirectSnapshot(uint32_t slot) const noexcept;
+        static constexpr uint32_t kIndirectSnapshotUnread = 0xDEADF00Du;
         // The universal (graphics + compute) queue; presentation blits and presents run there.
         VkQueueState& universalQueue() noexcept { return *queues_[0]; }
+        // The device's minStorageBufferOffsetAlignment, at least 4, raised by AME_VK_MIN_SSBO_ALIGN.
         VkDeviceSize minStorageBufferAlignment() const noexcept { return min_ssbo_alignment_; }
         VkDeviceSize maxStorageBufferRange() const noexcept { return max_ssbo_range_; }
         bool meshShaders() const noexcept { return mesh_shaders_; }
+        // VkPhysicalDeviceMeshShaderPropertiesEXT::maxMeshWorkGroupCount and maxMeshWorkGroupTotalCount.
+        const std::array<uint32_t, 3>& maxMeshWorkGroupCount() const noexcept { return max_mesh_groups_; }
+        uint32_t maxMeshWorkGroupTotalCount() const noexcept { return max_mesh_group_total_; }
+        const std::array<uint32_t, 3>& maxComputeWorkGroupCount() const noexcept { return max_compute_groups_; }
+        // VK_EXT_device_generated_commands with every stage the translation binds as shader objects: ExecuteIndirect
+        // signatures that change state per command run as generated commands.
+        bool generatedCommands() const noexcept { return generated_commands_; }
+        const VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT& generatedCommandsProperties() const noexcept
+        {
+            return dgc_props_;
+        }
         bool geometryShaders() const noexcept { return geometry_shaders_; }
+        bool occlusionQueryPrecise() const noexcept { return occlusion_query_precise_; }
+        bool pipelineStatisticsQuery() const noexcept { return pipeline_statistics_query_; }
+        bool conditionalRendering() const noexcept { return conditional_rendering_; }
         bool storageImageWriteWithoutFormat() const noexcept { return storage_image_write_without_format_; }
+        // Native acceleration structures and ray queries (AME_RT_NATIVE=1 on a device that has them).
+        bool rayQuery() const noexcept { return ray_query_; }
+        VkDeviceSize accelerationStructureScratchAlignment() const noexcept { return as_scratch_alignment_; }
         // Optional SPIR-V features the shader translator may use on this device.
         shader::TargetFeatures shaderFeatures() const noexcept
         {
@@ -416,10 +538,15 @@ namespace ame::xbox::d3d12
             t.gather_bias_lod_amd = gather_bias_lod_amd_;
             t.atomic_float32_min_max = atomic_float32_min_max_;
             t.atomic_float64_min_max = atomic_float64_min_max_;
+            t.image_int64_atomics = image_int64_atomics_;
             t.subgroup64 = !force_subgroup32_ && supportsSubgroupSize(64) &&
                            (subgroup_size_stages_ & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
             t.texel_buffers = texel_buffers_;
             t.maximal_reconvergence = maximal_reconvergence_;
+            t.ray_query = ray_query_;
+            t.narrow_stores = narrow_stores_;
+            t.ssbo_offset_entries = min_ssbo_alignment_ > 4u;
+            t.keep_address_selects = radv_;
             return shaderFeaturesFor(t);
         }
         // RADV: fragment shaders must not read gl_HelperInvocation up front (GraphicsPipeline.cpp).
@@ -447,6 +574,10 @@ namespace ame::xbox::d3d12
         // Caps the reported device-local budget (nullopt restores the driver's budget); used by AME_VRAM_BUDGET_MIB
         // and tests to exercise host-memory overflow without exhausting physical VRAM.
         void setDeviceBudgetCap(std::optional<VkDeviceSize> bytes) noexcept;
+        // Device-local memory handed to a thread that frees it later: queryMemoryBudget() counts it as free from
+        // noteFreeing() on, so allocations meanwhile do not go to host memory for want of it.
+        void noteFreeing(VkDeviceSize bytes) noexcept;
+        void noteFreed(VkDeviceSize bytes) noexcept;
         uint64_t overflowAllocations() const noexcept { return overflow_allocs_.load(std::memory_order_relaxed); }
         uint64_t overflowBytes() const noexcept { return overflow_bytes_.load(std::memory_order_relaxed); }
 
@@ -456,10 +587,17 @@ namespace ame::xbox::d3d12
 
         // Makes [va, va + size) GPU-visible (importing the page-aligned span on first use) and returns where it is.
         std::optional<VkGpuRange> resolve(uint64_t va, uint64_t size);
+        // Makes the mapped parts of [va, va + size) reachable through the address table, without page lists:
+        // physical pages become entries straight into the backing slabs (rewritten, never retired, when their
+        // mapping changes; unmapped ones lose theirs), and committed memory gets the kHostWindow windows descriptor
+        // resolves use, so the two share imports. Returns the ranges that could not be covered.
+        std::vector<std::pair<uint64_t, uint64_t>> cover(uint64_t va, uint64_t size);
         // The guest VA -> device address table over the current imports (shader::address_table_layout), which
         // programs with raw global addresses read. It is rebuilt when the imports change; a replaced table stays
         // valid for the work submitted before, like a forgotten import.
         std::optional<VkGpuRange> addressTable(VkDeviceSize* size = nullptr);
+        // AME_BVH_CHECK: whether the newest address table has one entry covering [va, va + bytes).
+        bool addressTableCovers(uint64_t va, uint64_t bytes);
         // Bumped whenever the set of imports changes (and with it the address table).
         uint64_t importGeneration();
         // Bumped only when an existing import is retired or replaced (never on a brand-new insertion).
@@ -512,10 +650,16 @@ namespace ame::xbox::d3d12
         // over [va, va + size), so uffd_wp watchers can detach before hmm_range_fault ping-pongs with write-protect.
         using HostImportHook = std::function<void(uint64_t va, uint64_t size)>;
         void setHostImportHook(HostImportHook hook) { host_import_hook_ = std::move(hook); }
+        // Called under the import lock (so it may only take leaf locks) for every retired host-pointer import of
+        // committed, non-physical memory: an address-table coverage hole until something covers the range again.
+        using RetireHook = std::function<void(uint64_t va, uint64_t size)>;
+        void setRetireHook(RetireHook hook) { retire_hook_ = std::move(hook); }
         // The physical page at `host` was freed: its import goes once the work submitted so far completes.
         void releaseHostPage(uint64_t host);
 
         VkDescriptorArena* acquireArena(VkDeviceSize min_size, bool data = false);
+        // Generated-commands preprocess memory of at least `min_size` bytes in a type of `memory_type_bits`.
+        VkDescriptorArena* acquirePreprocessArena(VkDeviceSize min_size, uint32_t memory_type_bits);
         void releaseArena(VkDescriptorArena* arena);
 
         // Submits `cmds` waiting on/signalling the given timeline values and returns the queue progress value.
@@ -541,6 +685,10 @@ namespace ame::xbox::d3d12
         // already reference the object), plus per-D3D-queue virtual-queue marks covering CPU-parked work: objects
         // retired while work is parked, recording, or in flight are destroyed once marksPassed() holds.
         std::vector<uint64_t> queueMarks() const;
+        // Per-queue submission counters now, nothing else: for what only work already submitted can reach, such as a
+        // bindless pool slot, which work reads through the heaps' host-visible indirection when it runs (work recorded
+        // or parked later reads what the indirection leads to then). marksPassed() takes them.
+        void submittedMarks(std::vector<uint64_t>& marks) const;
         std::shared_ptr<VkVirtualQueueMark> registerVirtualQueue();
         // Resources every queue family uses: concurrent sharing over the queues' families, since nothing transfers
         // queue family ownership (the pointer stays valid for the device's lifetime).
@@ -565,6 +713,11 @@ namespace ame::xbox::d3d12
         // Allocates device memory with VK_EXT_memory_priority tagging, budget-aware placement, and automatic
         // fallback to non-DEVICE_LOCAL host memory when VRAM is full.
         VkMemoryAllocation allocateMemory(const VkMemoryAllocRequest& req);
+        // vkAllocateMemory and vkFreeMemory on this device. Every allocation and free of its memory goes through
+        // them: on NVIDIA they take one lock (see serialize_memory_ops_).
+        VkResult allocateDeviceMemory(const VkMemoryAllocateInfo& info, VkDeviceMemory* out,
+                                      const char* what = nullptr);
+        void freeMemory(VkDeviceMemory memory) noexcept;
         // Updates a live allocation's residency priority when VK_EXT_pageable_device_local_memory is enabled.
         void setMemoryPriority(VkDeviceMemory memory, float priority) const noexcept;
 
@@ -607,9 +760,22 @@ namespace ame::xbox::d3d12
         PFN_vkCmdSetDepthClipEnableEXT vkCmdSetDepthClipEnableEXT{nullptr};
         PFN_vkCmdSetTessellationDomainOriginEXT vkCmdSetTessellationDomainOriginEXT{nullptr};
         PFN_vkCmdDrawMeshTasksEXT vkCmdDrawMeshTasksEXT{nullptr};
+        PFN_vkCmdBeginConditionalRenderingEXT vkCmdBeginConditionalRenderingEXT{nullptr};
+        PFN_vkCmdEndConditionalRenderingEXT vkCmdEndConditionalRenderingEXT{nullptr};
         PFN_vkCmdDrawMeshTasksIndirectEXT vkCmdDrawMeshTasksIndirectEXT{nullptr};
         PFN_vkCmdDrawMeshTasksIndirectCountEXT vkCmdDrawMeshTasksIndirectCountEXT{nullptr};
         PFN_vkSetDeviceMemoryPriorityEXT vkSetDeviceMemoryPriorityEXT{nullptr};
+        PFN_vkGetGeneratedCommandsMemoryRequirementsEXT vkGetGeneratedCommandsMemoryRequirementsEXT{nullptr};
+        PFN_vkCmdExecuteGeneratedCommandsEXT vkCmdExecuteGeneratedCommandsEXT{nullptr};
+        PFN_vkCreateIndirectCommandsLayoutEXT vkCreateIndirectCommandsLayoutEXT{nullptr};
+        PFN_vkDestroyIndirectCommandsLayoutEXT vkDestroyIndirectCommandsLayoutEXT{nullptr};
+        // VK_KHR_acceleration_structure, loaded when rayQuery() holds (AME_RT_NATIVE=1).
+        PFN_vkCreateAccelerationStructureKHR vkCreateAccelerationStructureKHR{nullptr};
+        PFN_vkDestroyAccelerationStructureKHR vkDestroyAccelerationStructureKHR{nullptr};
+        PFN_vkGetAccelerationStructureBuildSizesKHR vkGetAccelerationStructureBuildSizesKHR{nullptr};
+        PFN_vkGetAccelerationStructureDeviceAddressKHR vkGetAccelerationStructureDeviceAddressKHR{nullptr};
+        PFN_vkCmdBuildAccelerationStructuresKHR vkCmdBuildAccelerationStructuresKHR{nullptr};
+        PFN_vkCmdCopyAccelerationStructureKHR vkCmdCopyAccelerationStructureKHR{nullptr};
 
       private:
         VkBackend() = default;
@@ -740,9 +906,13 @@ namespace ame::xbox::d3d12
         void noteDeviceLost(VkResult result, const char* where, bool imports_locked = false);
         void reportDeviceFault(bool imports_locked);
         void reportBinding(uint64_t addr);
+        void reportBindingRecords(uint64_t addr, std::vector<std::pair<uint64_t, uint64_t>>& images);
         static VkBool32 VKAPI_PTR addressBindingCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                                                            VkDebugUtilsMessageTypeFlagsEXT types,
                                                            const VkDebugUtilsMessengerCallbackDataEXT* data, void* user);
+        static VkBool32 VKAPI_PTR validationCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                                                       VkDebugUtilsMessageTypeFlagsEXT types,
+                                                       const VkDebugUtilsMessengerCallbackDataEXT* data, void* user);
 
         VkInstance instance_{VK_NULL_HANDLE};
         VkSurfaceKHR surface_{VK_NULL_HANDLE};
@@ -753,6 +923,20 @@ namespace ame::xbox::d3d12
         VkDevice device_{VK_NULL_HANDLE};
         std::string device_name_{};
         uint32_t vendor_id_{0};
+        // NVIDIA 620.73.04 faults inside its memory manager (libnvidia-glcore.so+0xA92A7F SIGFPE, +0xA93D87 read
+        // of 0x43) in vkAllocateMemory or vkFreeMemory when other threads allocate and free memory at once while
+        // VRAM is full and allocations spill to host memory types (test_vk_overflow_alloc_stress, heavy
+        // config; the title's load). Calls on distinct objects need no external synchronization by the spec.
+        bool serialize_memory_ops_{false};
+        std::mutex memory_op_mutex_{};
+        // AME_VK_MEMORY_LOG: each allocation, free and priority change of the device's memory is logged before the
+        // driver sees it, so the last lines before a driver fault name the call and what ran beside it.
+        uint64_t logMemoryOp(const char* op, const VkMemoryAllocateInfo* info, VkDeviceMemory memory, float priority,
+                             const char* what) const noexcept;
+        bool memory_log_{false};
+        mutable std::atomic<uint64_t> memory_log_seq_{0};
+        mutable std::atomic<uint32_t> priority_calls_{0};  // vkSetDeviceMemoryPriorityEXT calls in flight
+        mutable std::atomic<uint64_t> priority_memory_{0}; // the memory the latest of them started on
         uint32_t submit_split_draws_{0};
         uint32_t min_subgroup_{0};
         uint32_t max_subgroup_{0};
@@ -761,14 +945,26 @@ namespace ame::xbox::d3d12
         bool null_descriptor_{false};
         bool robust_buffers_{false}; // robustBufferAccess is on (AME_VK_ROBUST_BUFFERS)
         bool mesh_shaders_{false};
+        std::array<uint32_t, 3> max_mesh_groups_{};
+        uint32_t max_mesh_group_total_{0};
+        std::array<uint32_t, 3> max_compute_groups_{};
+        bool generated_commands_{false};
+        VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT dgc_props_{};
         bool geometry_shaders_{false};
+        bool occlusion_query_precise_{false};
+        bool pipeline_statistics_query_{false};
+        bool conditional_rendering_{false};
         bool gather_bias_lod_amd_{false};
         bool force_subgroup32_{false};
         bool texel_buffers_{true};
         std::array<uint8_t, VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1> texel_formats_{}; // bit 0 uniform, bit 1 storage
         bool atomic_float32_min_max_{false};
+        bool image_int64_atomics_{false}; // VK_EXT_shader_image_atomic_int64 shaderImageInt64Atomics
         bool atomic_float64_min_max_{false};
         bool maximal_reconvergence_{false};
+        bool ray_query_{false};
+        bool narrow_stores_{false}; // storageBuffer8BitAccess and storageBuffer16BitAccess (AME_SHADER_NARROW_STORES)
+        VkDeviceSize as_scratch_alignment_{256};
         bool radv_{false};
         bool depth_clip_{false};
         float timestamp_period_ns_{1.0f};
@@ -784,9 +980,21 @@ namespace ame::xbox::d3d12
         mutable VkMemoryBudget cached_budget_{};
         mutable uint64_t budget_time_ns_{0};
         mutable VkDeviceSize budget_delta_{0};
+        mutable VkDeviceSize host_delta_{0}; // host-heap bytes allocated since cached_budget_ (budget_mutex_)
+        VkDeviceSize budget_freeing_{0}; // noteFreeing() bytes not freed yet (budget_mutex_)
         std::atomic<uint64_t> device_budget_cap_{~uint64_t{0}};
         std::atomic<uint64_t> overflow_allocs_{0};
         std::atomic<uint64_t> overflow_bytes_{0};
+        // NVIDIA 620.73.04 segfaults (libnvidia-glcore.so+0xA93D87, read of 0x43) inside vkAllocateMemory instead of
+        // returning VK_ERROR_OUT_OF_HOST_MEMORY when the kernel refuses it system memory (its NV_ESC_RM_ALLOC ioctl
+        // fails five times, then the driver dereferences the failed result). It takes that memory for the pinned
+        // pages of host-heap memory types and, as VRAM fills, for device-local memory it pages out (charged as kernel
+        // memory; the driver's heap usage then stays under its budget, so the budget cannot tell). Not a race: one
+        // thread reproduces it at a cgroup MemoryMax (test_vk_overflow_alloc_stress under a low scope limit). So
+        // allocations are refused before the driver sees them once the memory left to the process
+        // (platform::vmMemoryHeadroom) would fall below kHostReserve.
+        bool guard_host_memory_{false};
+        std::atomic<uint64_t> host_refused_{0};
 
         std::vector<std::unique_ptr<VkQueueState>> queues_{};
         // AME_HANG_FILE=<path>: a line is appended when a queue's progress has not moved for AME_HANG_FILE_MS
@@ -807,6 +1015,14 @@ namespace ame::xbox::d3d12
 
         std::mutex import_mutex_{};
         std::map<uint64_t, VkImport> imports_{}; // keyed by page-aligned base
+        // Physical pages cover() made reachable, by guest base: address-table entries straight into the backing
+        // slabs, disjoint, never imports of their own.
+        struct PhysicalRun
+        {
+            uint64_t size{0};
+            VkDeviceAddress address{0};
+        };
+        std::map<uint64_t, PhysicalRun> physical_runs_{};
         std::vector<RetiredImports> retired_{};
         struct DeferredDestroy
         {
@@ -835,6 +1051,8 @@ namespace ame::xbox::d3d12
         static constexpr uint64_t kFillerBytes = 16ull << 20;
         // Reservations are viewed in windows of this size (a range across a window boundary gets its own view).
         static constexpr uint64_t kViewWindow = 1ull << 30;
+        // Committed (non-physical) memory is imported in aligned windows of this size, clipped to its committed run.
+        static constexpr uint64_t kHostWindow = 8ull << 20;
         std::unordered_multimap<uint64_t, std::shared_ptr<VkPageList>> page_lists_{}; // by hash of the pages
         std::unordered_map<uint64_t, std::vector<const VkPageList*>> page_list_users_{}; // host page -> lists
         uint64_t page_list_bytes_{0};
@@ -872,25 +1090,36 @@ namespace ame::xbox::d3d12
             VkObjectType type{VK_OBJECT_TYPE_UNKNOWN};
             uint64_t handle{0};
             uint64_t time_ns{0}; // steady clock, of the bind or unbind
+            ImageBindingNote image{};
         };
         bool address_report_{false};
+        std::unique_ptr<DescriptorAudit> descriptor_audit_{};
         bool image_addresses_{false};
         VkDebugUtilsMessengerEXT messenger_{VK_NULL_HANDLE};
+        // AME_VK_VALIDATION=threads: the layer's messages, logged with the reporting thread's host stack.
+        VkDebugUtilsMessengerEXT validation_messenger_{VK_NULL_HANDLE};
+        std::atomic<uint64_t> validation_messages_{0};
         std::mutex binding_mutex_{};
         std::map<std::pair<uint64_t, uint64_t>, AddressBinding> bindings_{};
         std::deque<AddressBinding> unbound_{};
+        std::deque<DestroyedView> destroyed_views_{}; // binding_mutex_
+        static constexpr size_t kDestroyedViewHistory = 1u << 18;
+        // The descriptor arenas holding the destroyed views of `images` ({image id, guest VA}), for the report.
+        void reportDestroyedViewsInArenas(const std::vector<std::pair<uint64_t, uint64_t>>& images);
         PFN_vkGetDeviceFaultInfoEXT vkGetDeviceFaultInfoEXT{nullptr};
         PFN_vkCmdWriteBufferMarkerAMD vkCmdWriteBufferMarkerAMD{nullptr};
+        PFN_vkCmdWriteBufferMarker2AMD vkCmdWriteBufferMarker2AMD{nullptr};
         void createMarkerBuffer();
         VkBuffer marker_buffer_{VK_NULL_HANDLE};
         VkDeviceMemory marker_memory_{VK_NULL_HANDLE};
         static constexpr uint32_t kIndirectSnapshots = 4096;
         VkDeviceSize snapshot_base_{0}; // byte offset of the snapshot ring in the marker buffer
         std::atomic<uint32_t> next_snapshot_{0};
-        const volatile uint32_t* markers_{nullptr}; // mapped, one per queue
+        volatile uint32_t* markers_{nullptr}; // mapped, one per queue, then the snapshot ring
         std::atomic<bool> lost_{false};
         std::function<void()> lost_hook_{};
         HostImportHook host_import_hook_{};
+        RetireHook retire_hook_{};
         uint32_t resolves_since_reap_{0};
         std::map<uint64_t, FailedImport> failed_{}; // keyed by base
         ImportFailure last_failure_{ImportFailure::none};
@@ -906,14 +1135,40 @@ namespace ame::xbox::d3d12
         static constexpr size_t kRetiredRangeHistory = 1024;
         std::deque<RetiredImportRange> retired_ranges_{};
         uint64_t table_generation_{~uint64_t{0}};
-        VkImport table_{};                // the current address table (memory + buffer)
-        VkDeviceSize table_size_{0};
+        VkImport table_{};                // the current address table (memory + buffer; size is its capacity)
+        uint32_t* table_words_{nullptr};  // table_, kept mapped
+        VkDeviceSize table_size_{0};      // of the table in it
+        // Replaced address tables, reused once every queue is past the marks of their replacement (a rebuild per
+        // mapping change inside noted cells would otherwise allocate a buffer each time).
+        struct SpareTable
+        {
+            VkImport table{};
+            uint32_t* words{nullptr};
+            std::vector<uint64_t> marks{};
+        };
+        static constexpr size_t kSpareTables = 8;
+        std::vector<SpareTable> spare_tables_{};
+        // AME_ADDRESS_MISSES: the miss log every address table points at (address_table_layout), kept mapped, and
+        // when it was last reported.
+        VkImport miss_log_{};
+        volatile uint32_t* miss_log_words_{nullptr};
+        std::chrono::steady_clock::time_point miss_log_reported_{};
+        void reportAddressMissesLocked(bool force);
+
+      public:
+        // AME_ADDRESS_MISSES: names the kind of guest memory a missed address is (xmemDescribe).
+        void setGuestDescriber(std::function<std::string(uint64_t)> f) { describe_guest_ = std::move(f); }
+
+      private:
+        std::function<std::string(uint64_t)> describe_guest_{};
         std::function<void(const FaultScanVisitor&)> fault_scan_source_{};
+        std::function<void(uint64_t, uint64_t)> fault_image_source_{};
         // {start, end, device - guest} triples of the last address tables built, newest last, for fault reports.
         std::deque<std::vector<uint64_t>> table_history_{};
         // Every distinct {start, end, device - guest} entry any address table held, with the generation that
         // first built it.
         std::map<std::array<uint64_t, 3>, uint64_t> table_entries_ever_{};
+        static constexpr size_t kTableEntriesEver = 1u << 20;
 
         // Compile pool (compileAsync): started on first use, AME_COMPILE_THREADS workers (default: the admitted
         // compile jobs, at most all hardware threads but four, at least two; 0 compiles on the creating thread).

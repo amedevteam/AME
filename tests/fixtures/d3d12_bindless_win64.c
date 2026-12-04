@@ -1,7 +1,8 @@
 // Win64 title-side driver of the d3d12_xs whole-heap bindless test (tests/test_d3d12_bindless.cpp).
 // Exercises bindless indexing well past slot 256 (slots 300, 1025, 3333, 5000, 7777, 8000) in an 8,192-slot
 // CBV_SRV_UAV heap and 512-slot SAMPLER heap, including OOB null reads, live overwrites, CopyDescriptorsSimple
-// from a CPU staging heap, and direct guest writes to heap memory without D3D12 API calls.
+// from a CPU staging heap, direct guest writes to heap memory without D3D12 API calls, and the UAV and SRV of a
+// depth/stencil resource.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -29,11 +30,11 @@ typedef struct
     uint32_t unknown_release;
     uint32_t dev_create_queue, dev_create_allocator, dev_create_list_x, dev_create_heap, dev_increment;
     uint32_t dev_create_root_signature, dev_create_pso, dev_create_committed, dev_create_srv, dev_create_uav;
-    uint32_t dev_create_sampler, dev_copy_simple, dev_create_fence;
+    uint32_t dev_create_sampler, dev_copy_simple, dev_create_fence, dev_create_dsv;
     uint32_t heap_cpu_start, heap_gpu_start;
     uint32_t res_map;
     uint32_t list_close, list_reset, list_dispatch, list_barrier, list_set_pso, list_set_heaps;
-    uint32_t list_set_root_sig, list_set_root_constants;
+    uint32_t list_set_root_sig, list_set_root_constants, list_clear_dsv;
     uint32_t allocator_reset;
     uint32_t queue_execute, queue_signal;
     uint32_t fence_set_event;
@@ -202,6 +203,8 @@ typedef HRESULT (*create_committed_fn)(void*, const heap_props*, uint32_t, const
 typedef void (*create_srv_fn)(void*, void*, const void*, handle);
 typedef void (*create_uav_fn)(void*, void*, void*, const void*, handle);
 typedef void (*create_sampler_fn)(void*, const sampler_desc*, handle);
+typedef void (*create_dsv_fn)(void*, void*, const void*, handle);
+typedef void (*clear_dsv_fn)(void*, handle, uint32_t, float, uint8_t, uint32_t, const void*);
 typedef void (*copy_simple_fn)(void*, uint32_t, handle, handle, uint32_t);
 typedef HRESULT (*create_fence_fn)(void*, uint64_t, uint32_t, const GUID*, void**);
 typedef handle (*heap_start_fn)(void*);
@@ -653,6 +656,99 @@ uint64_t main_entry(fixture_context* ctx)
             ctx->observed[3] = p_out[3];
             return 0xBAD00109u;
         }
+    }
+
+    // Check 10: a depth/stencil resource with UAV access (D16_UNORM_S8_UINT, as the material classification's):
+    // heap UAV stores to its depth (R16_UNORM) are read by its heap SRV (R16_UNORM_X8_TYPELESS), survive a stencil
+    // clear, which copies them into the depth/stencil image first, and a depth clear replaces them.
+    {
+        resource_desc ddesc = tdesc;
+        ddesc.format = 118; // DXGI_FORMAT_D16_UNORM_S8_UINT
+        ddesc.flags = 6;    // ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS
+        void* ds = NULL;
+        if (((create_committed_fn)FN(dev, ctx->dev_create_committed))(dev, &hp, 0, &ddesc, 0x10, NULL,
+                                                                     &ctx->iid_resource, &ds) != 0)
+            return 0xBAD00031u;
+        heap_desc dsv_hd = {3, 1, 0, 0};
+        void* dsv_heap = NULL;
+        if (((create3_fn)FN(dev, ctx->dev_create_heap))(dev, &dsv_hd, &ctx->iid_heap, &dsv_heap) != 0)
+            return 0xBAD00032u;
+        const handle dsv = ((heap_start_fn)FN(dsv_heap, ctx->heap_cpu_start))(dsv_heap);
+        ((create_dsv_fn)FN(dev, ctx->dev_create_dsv))(dev, ds, NULL, dsv);
+
+        uav_tex2d_desc uav_ds;
+        memset(&uav_ds, 0, sizeof(uav_ds));
+        uav_ds.format = 56; // DXGI_FORMAT_R16_UNORM
+        uav_ds.dimension = 4;
+        srv_tex2d_desc srv_ds = {119, 4, 0x1688, 0, 1, 0.0f, 0}; // DXGI_FORMAT_R16_UNORM_X8_TYPELESS
+        ((create_uav_fn)FN(dev, ctx->dev_create_uav))(dev, ds, NULL, &uav_ds, (handle){stg_cpu.ptr + 2ull * res_inc});
+        ((create_srv_fn)FN(dev, ctx->dev_create_srv))(dev, ds, &srv_ds, (handle){stg_cpu.ptr + 3ull * res_inc});
+        ((copy_simple_fn)FN(dev, ctx->dev_copy_simple))(dev, 1, (handle){res_cpu.ptr + 5001ull * res_inc},
+                                                        (handle){stg_cpu.ptr + 2ull * res_inc}, 0);
+        ((copy_simple_fn)FN(dev, ctx->dev_copy_simple))(dev, 1, (handle){res_cpu.ptr + 3334ull * res_inc},
+                                                        (handle){stg_cpu.ptr + 3ull * res_inc}, 0);
+
+        // Transition barriers: {resource, subresource (all), before, after} after the type and flags.
+        barrier to_uav = {0, 0, ds, {0, 0}};
+        barrier to_srv = {0, 0, ds, {0, 0}};
+        barrier to_dsv = {0, 0, ds, {0, 0}};
+        const uint32_t dsv_to_uav[3] = {0xFFFFFFFFu, 0x10, 0x08};
+        const uint32_t uav_to_srv[3] = {0xFFFFFFFFu, 0x08, 0x40};
+        const uint32_t srv_to_dsv[3] = {0xFFFFFFFFu, 0x40, 0x10};
+        memcpy(to_uav.pad, dsv_to_uav, sizeof(dsv_to_uav));
+        memcpy(to_srv.pad, uav_to_srv, sizeof(uav_to_srv));
+        memcpy(to_dsv.pad, srv_to_dsv, sizeof(srv_to_dsv));
+        barrier dsv_to_srv = to_srv;
+        const uint32_t depth_to_srv[3] = {0xFFFFFFFFu, 0x10, 0x40};
+        memcpy(dsv_to_srv.pad, depth_to_srv, sizeof(depth_to_srv));
+
+        // The material classification's store: index 5 times 0x37800080 (1/65535 as a float).
+        const float stored = 5.0f * bits_float(0x37800080u);
+        uint32_t c_store[4] = {5001, float_bits(0.25f), float_bits(stored), 0};
+        uint32_t c_texel0[4] = {3334, 300, 8000, float_bits(0.25f)};
+        uint32_t c_texel1[4] = {3334, 300, 8000, float_bits(0.75f)};
+        float seen[4];
+        for (int step = 0; step < 4; ++step)
+        {
+            if (reset_list(ctx, alloc, list) != 0) return 0xBAD00033u;
+            ((set_heaps_fn)FN(list, ctx->list_set_heaps))(list, 2, heaps);
+            ((set_obj_fn)FN(list, ctx->list_set_root_sig))(list, rs);
+            if (step == 0)
+            {
+                ((barrier_fn)FN(list, ctx->list_barrier))(list, 1, &to_uav);
+                ((set_obj_fn)FN(list, ctx->list_set_pso))(list, pso_img_store);
+                ((set_consts_fn)FN(list, ctx->list_set_root_constants))(list, 0, 4, c_store, 0);
+                ((dispatch_fn)FN(list, ctx->list_dispatch))(list, 1, 1, 1);
+                ((barrier_fn)FN(list, ctx->list_barrier))(list, 1, &to_srv);
+            }
+            else if (step == 2 || step == 3)
+            {
+                ((barrier_fn)FN(list, ctx->list_barrier))(list, 1, &to_dsv);
+                if (step == 2)
+                    ((clear_dsv_fn)FN(list, ctx->list_clear_dsv))(list, dsv, 2 /*STENCIL*/, 1.0f, 3, 0, NULL);
+                else
+                    ((clear_dsv_fn)FN(list, ctx->list_clear_dsv))(list, dsv, 1 /*DEPTH*/, 0.5f, 0, 0, NULL);
+                ((barrier_fn)FN(list, ctx->list_barrier))(list, 1, &dsv_to_srv);
+            }
+            ((set_obj_fn)FN(list, ctx->list_set_pso))(list, pso_img_sample);
+            ((set_consts_fn)FN(list, ctx->list_set_root_constants))(list, 0, 4, step == 1 ? c_texel0 : c_texel1, 0);
+            ((dispatch_fn)FN(list, ctx->list_dispatch))(list, 1, 1, 1);
+            if (submit_and_wait(ctx, queue, list, fence, &fv) != 0) return 0xBAD00034u;
+            seen[step] = bits_float(p_out[0]);
+        }
+        // Texel 1 holds unorm 5 (the D16 bits the console stores) through each step but the depth clear.
+        if (!near_f(seen[0] * 65535.0f, 5.0f, 0.01f) || !near_f(seen[1], 0.25f, 0.0001f) ||
+            !near_f(seen[2] * 65535.0f, 5.0f, 0.01f) || !near_f(seen[3], 0.5f, 0.0001f))
+        {
+            ctx->failed_check = 10;
+            ctx->observed[0] = float_bits(seen[0]);
+            ctx->observed[1] = float_bits(seen[1]);
+            ctx->observed[2] = float_bits(seen[2]);
+            ctx->observed[3] = float_bits(seen[3]);
+            return 0xBAD0010Au;
+        }
+        ((release_fn)FN(dsv_heap, ctx->unknown_release))(dsv_heap);
+        ((release_fn)FN(ds, ctx->unknown_release))(ds);
     }
 
     ((release_fn)FN(tex, ctx->unknown_release))(tex);

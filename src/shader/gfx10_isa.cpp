@@ -348,6 +348,7 @@ namespace ame::shader::gfx10
             case Encoding::mimg:
                 set(op_flag::store, name.starts_with("image_store"));
                 set(op_flag::atomic, name.starts_with("image_atomic"));
+                set(op_flag::cmpswap, contains(name, "cmpswap"));
                 set(op_flag::image_gather4, name.starts_with("image_gather4"));
                 set(op_flag::image_sampler, name.starts_with("image_sample") || name.starts_with("image_gather4") ||
                                                 name.starts_with("image_get_lod"));
@@ -720,6 +721,705 @@ namespace ame::shader::gfx10
             return "attr" + std::to_string(idx) + "." + kChans[chan & 3u];
         }
 
+        void decodeSop2(Instruction& inst, uint32_t w0, uint32_t w1)
+        {
+            const OpcodeInfo& info = inst.info();
+            const uint8_t len = inst.word_count;
+            const uint8_t ssrc0 = static_cast<uint8_t>(w0 & 0xFFu);
+            const uint8_t ssrc1 = static_cast<uint8_t>((w0 >> 8) & 0xFFu);
+            const uint8_t sdst_code = static_cast<uint8_t>((w0 >> 16) & 0x7Fu);
+            if (len == 2)
+            {
+                inst.has_literal = true;
+                inst.literal = w1;
+            }
+            const auto lit_opt = inst.has_literal ? std::optional<uint32_t>(w1) : std::nullopt;
+            inst.dst = Operand::decodeSdst(sdst_code, info.dst_dwords);
+            inst.sdst = inst.dst;
+            inst.src[0] = Operand::decodeSrc(ssrc0, lit_opt, info.src_dwords[0]);
+            inst.src[1] = Operand::decodeSrc(ssrc1, lit_opt, info.src_dwords[1]);
+            inst.src_count = 2;
+        }
+
+        void decodeSopk(Instruction& inst, uint32_t w0, uint32_t w1)
+        {
+            const OpcodeInfo& info = inst.info();
+            const uint8_t sdst_code = static_cast<uint8_t>((w0 >> 16) & 0x7Fu);
+            inst.simm = static_cast<int32_t>(static_cast<int16_t>(w0 & 0xFFFFu));
+            if (inst.id == OpId::s_setreg_imm32_b32)
+            {
+                inst.has_literal = true;
+                inst.literal = w1;
+                inst.src[0] = Operand::decodeSrc(255, w1, 1);
+                inst.src_count = 1;
+            }
+            else if (inst.id == OpId::s_version)
+            {
+                // No register operands.
+            }
+            else if (info.has(op_flag::sopk_src))
+            {
+                inst.src[0] = Operand::decodeSdst(sdst_code, 1);
+                inst.src_count = 1;
+            }
+            else
+            {
+                inst.dst = Operand::decodeSdst(sdst_code, info.dst_dwords);
+                inst.sdst = inst.dst;
+            }
+        }
+
+        void decodeSop1(Instruction& inst, uint32_t w0, uint32_t w1)
+        {
+            const OpcodeInfo& info = inst.info();
+            const uint8_t len = inst.word_count;
+            const uint8_t dst_dw = info.dst_dwords;
+            const uint8_t s0_dw = info.src_dwords[0];
+            const uint8_t ssrc0 = static_cast<uint8_t>(w0 & 0xFFu);
+            const uint8_t sdst_code = static_cast<uint8_t>((w0 >> 16) & 0x7Fu);
+            if (len == 2)
+            {
+                inst.has_literal = true;
+                inst.literal = w1;
+            }
+            const auto lit_opt = inst.has_literal ? std::optional<uint32_t>(w1) : std::nullopt;
+            if (inst.id == OpId::s_getpc_b64)
+            {
+                inst.dst = Operand::decodeSdst(sdst_code, dst_dw);
+                inst.sdst = inst.dst;
+            }
+            else if (inst.id == OpId::s_setpc_b64 || inst.id == OpId::s_rfe_b64)
+            {
+                inst.src[0] = Operand::decodeSrc(ssrc0, lit_opt, s0_dw);
+                inst.src_count = 1;
+            }
+            else
+            {
+                inst.dst = Operand::decodeSdst(sdst_code, dst_dw);
+                inst.sdst = inst.dst;
+                inst.src[0] = Operand::decodeSrc(ssrc0, lit_opt, s0_dw);
+                inst.src_count = 1;
+            }
+        }
+
+        void decodeSopc(Instruction& inst, uint32_t w0, uint32_t w1)
+        {
+            const OpcodeInfo& info = inst.info();
+            const uint8_t len = inst.word_count;
+            const uint8_t ssrc0 = static_cast<uint8_t>(w0 & 0xFFu);
+            const uint8_t ssrc1 = static_cast<uint8_t>((w0 >> 8) & 0xFFu);
+            if (len == 2)
+            {
+                inst.has_literal = true;
+                inst.literal = w1;
+            }
+            const auto lit_opt = inst.has_literal ? std::optional<uint32_t>(w1) : std::nullopt;
+            inst.src[0] = Operand::decodeSrc(ssrc0, lit_opt, info.src_dwords[0]);
+            inst.src[1] = Operand::decodeSrc(ssrc1, lit_opt, info.src_dwords[1]);
+            inst.src_count = 2;
+        }
+
+        void decodeSopp(Instruction& inst, uint32_t w0)
+        {
+            inst.simm = static_cast<int32_t>(static_cast<int16_t>(w0 & 0xFFFFu));
+        }
+
+        void decodeSmem(Instruction& inst, uint32_t w0, uint32_t w1)
+        {
+            const OpcodeInfo& info = inst.info();
+            const uint8_t sbase_reg = static_cast<uint8_t>((w0 & 0x3Fu) << 1);
+            const uint8_t sdata_code = static_cast<uint8_t>((w0 >> 6) & 0x7Fu);
+            const uint8_t soffset_code = static_cast<uint8_t>((w1 >> 25) & 0x7Fu);
+            int32_t off21 = static_cast<int32_t>(w1 & 0x1FFFFFu);
+            if ((off21 & 0x100000) != 0)
+            {
+                off21 |= ~0x1FFFFF;
+            }
+            inst.simm = off21;
+            inst.saddr = sbase_reg;
+            inst.sbase = sbase_reg;
+            inst.sdata = sdata_code;
+            inst.soffset = soffset_code;
+            inst.glc = bit(w0, 16);
+            inst.is_load = info.has(op_flag::load);
+            inst.is_store = info.has(op_flag::store);
+            inst.is_atomic = info.has(op_flag::atomic);
+
+            const bool probe = info.has(op_flag::smem_probe);
+            const bool no_data = info.has(op_flag::smem_no_data);
+            const bool counter = info.has(op_flag::smem_counter);
+
+            if (probe)
+            {
+                inst.data_dwords = 1;
+                inst.dst = Operand::decodeSrc(255, sdata_code, 1);
+            }
+            else if (no_data)
+            {
+                inst.data_dwords = 0;
+            }
+            else if (inst.id == OpId::s_memtime || inst.id == OpId::s_memrealtime)
+            {
+                inst.data_dwords = 2;
+                inst.dst = Operand::decodeSdst(sdata_code, 2);
+                inst.sdst = inst.dst;
+            }
+            else
+            {
+                inst.data_dwords = info.data_dwords;
+                inst.dst = Operand::decodeSdst(sdata_code, inst.data_dwords);
+                inst.sdst = inst.dst;
+            }
+
+            if (!counter && !no_data)
+            {
+                const uint8_t base_dw = info.has(op_flag::smem_buffer) ? 4 : 2;
+                inst.src[0] = Operand::decodeSdst(sbase_reg, base_dw);
+                inst.src[1] = Operand::decodeSdst(soffset_code, 1);
+                inst.src_count = 2;
+            }
+        }
+
+        void decodeVop(Instruction& inst, uint32_t w0, uint32_t w1)
+        {
+            const OpcodeInfo& info = inst.info();
+            const Encoding enc = inst.enc;
+            const uint8_t len = inst.word_count;
+            if (info.has(op_flag::valu_nop))
+            {
+                return;
+            }
+            const uint8_t dst_n = info.dst_dwords;
+            const auto& src_n = info.src_dwords;
+            const bool compare = (enc == Encoding::vopc);
+            const bool carry_in = info.has(op_flag::carry_in);
+
+            uint16_t src0_code = static_cast<uint16_t>(w0 & 0x1FFu);
+            const uint16_t vsrc1_code = static_cast<uint16_t>(256u + ((w0 >> 9) & 0xFFu));
+            uint16_t src1_code = vsrc1_code;
+            uint8_t abs_mask = 0;
+            uint8_t neg_mask = 0;
+            bool has_sdwa_cmp_dst = false;
+            Operand sdwa_cmp_dst{};
+
+            if (src0_code == 0xF9u)
+            {
+                // SDWA
+                inst.has_sdwa = true;
+                inst.sdwa_src0_sel = static_cast<uint8_t>((w1 >> 16) & 7u);
+                inst.sdwa_src1_sel = static_cast<uint8_t>((w1 >> 24) & 7u);
+                inst.sdwa_src0_sext = bit(w1, 19);
+                inst.sdwa_src1_sext = bit(w1, 27);
+                inst.sdwa_src0_neg = bit(w1, 20);
+                inst.sdwa_src0_abs = bit(w1, 21);
+                inst.sdwa_src1_neg = bit(w1, 28);
+                inst.sdwa_src1_abs = bit(w1, 29);
+
+                src0_code = static_cast<uint16_t>((w1 & 0xFFu) | (bit(w1, 23) ? 0u : 256u));
+                if (bit(w1, 31))
+                {
+                    src1_code = static_cast<uint16_t>(vsrc1_code - 256u);
+                }
+                neg_mask = static_cast<uint8_t>((inst.sdwa_src0_neg ? 1u : 0u) | (inst.sdwa_src1_neg ? 2u : 0u));
+                abs_mask = static_cast<uint8_t>((inst.sdwa_src0_abs ? 1u : 0u) | (inst.sdwa_src1_abs ? 2u : 0u));
+                if (compare)
+                {
+                    inst.sdwa_dst_sel = 6u;
+                    inst.sdwa_dst_unused = 0u;
+                    inst.sdwa_clamp = false;
+                    inst.sdwa_omod = 0u;
+                    if (bit(w1, 15))
+                    {
+                        has_sdwa_cmp_dst = true;
+                        sdwa_cmp_dst = Operand::decodeSdst(static_cast<uint8_t>((w1 >> 8) & 0x7Fu), 1);
+                    }
+                }
+                else
+                {
+                    inst.sdwa_dst_sel = static_cast<uint8_t>((w1 >> 8) & 7u);
+                    inst.sdwa_dst_unused = static_cast<uint8_t>((w1 >> 11) & 3u);
+                    inst.sdwa_clamp = bit(w1, 13);
+                    inst.sdwa_omod = static_cast<uint8_t>((w1 >> 14) & 3u);
+                    inst.clamp = inst.sdwa_clamp;
+                    inst.omod = inst.sdwa_omod;
+                }
+            }
+            else if (src0_code == 0xFAu)
+            {
+                // DPP16
+                inst.has_dpp16 = true;
+                inst.dpp_ctrl = static_cast<uint16_t>((w1 >> 8) & 0x1FFu);
+                inst.dpp_fi = bit(w1, 18);
+                inst.dpp_bound_ctrl = bit(w1, 19);
+                inst.dpp_bank_mask = static_cast<uint8_t>((w1 >> 24) & 0xFu);
+                inst.dpp_row_mask = static_cast<uint8_t>((w1 >> 28) & 0xFu);
+                src0_code = static_cast<uint16_t>(256u + (w1 & 0xFFu));
+                neg_mask = static_cast<uint8_t>(((w1 >> 20) & 1u) | ((w1 >> 21) & 2u));
+                abs_mask = static_cast<uint8_t>(((w1 >> 21) & 1u) | ((w1 >> 22) & 2u));
+            }
+            else if (src0_code == 0xE9u || src0_code == 0xEAu)
+            {
+                // DPP8
+                inst.has_dpp8 = true;
+                inst.dpp_fi = (src0_code == 0xEAu);
+                inst.dpp8_sel = w1 >> 8;
+                src0_code = static_cast<uint16_t>(256u + (w1 & 0xFFu));
+            }
+            else if (len == 2)
+            {
+                inst.has_literal = true;
+                inst.literal = w1;
+            }
+
+            const auto lit_opt = inst.has_literal ? std::optional<uint32_t>(w1) : std::nullopt;
+            Operand op0 = Operand::decodeSrc(src0_code, lit_opt, src_n[0]);
+            Operand op1 = Operand::decodeSrc(src1_code, lit_opt, src_n[1]);
+            op0.abs = (abs_mask & 1u) != 0;
+            op0.neg = (neg_mask & 1u) != 0;
+            op1.abs = (abs_mask & 2u) != 0;
+            op1.neg = (neg_mask & 2u) != 0;
+
+            if (enc == Encoding::vopc)
+            {
+                if (has_sdwa_cmp_dst)
+                {
+                    inst.sdst = sdwa_cmp_dst;
+                }
+                else
+                {
+                    const uint8_t mask = info.has(op_flag::cmpx) ? kExecLo : kVccLo;
+                    inst.sdst = Operand::decodeSdst(mask, 1);
+                }
+                inst.dst = inst.sdst;
+                inst.src[0] = op0;
+                inst.src[1] = op1;
+                inst.src_count = 2;
+            }
+            else if (enc == Encoding::vop1)
+            {
+                const uint8_t vdst = static_cast<uint8_t>((w0 >> 17) & 0xFFu);
+                if (inst.id == OpId::v_readfirstlane_b32)
+                {
+                    inst.dst = Operand::decodeSdst(static_cast<uint8_t>(vdst & 0x7Fu), 1);
+                    inst.sdst = inst.dst;
+                }
+                else
+                {
+                    inst.dst = Operand::makeVgpr(vdst, dst_n);
+                }
+                inst.src[0] = op0;
+                inst.src_count = 1;
+            }
+            else
+            {
+                // VOP2
+                const uint8_t vdst = static_cast<uint8_t>((w0 >> 17) & 0xFFu);
+                inst.dst = Operand::makeVgpr(vdst, dst_n);
+                if (info.has(op_flag::literal_k_src1))
+                {
+                    inst.src[0] = op0;
+                    inst.src[1] = Operand::decodeSrc(255, w1, 1);
+                    inst.src[2] = op1;
+                    inst.src_count = 3;
+                }
+                else if (info.has(op_flag::literal_k_src2))
+                {
+                    inst.src[0] = op0;
+                    inst.src[1] = op1;
+                    inst.src[2] = Operand::decodeSrc(255, w1, 1);
+                    inst.src_count = 3;
+                }
+                else
+                {
+                    inst.src[0] = op0;
+                    inst.src[1] = op1;
+                    inst.src_count = 2;
+                    if (carry_in)
+                    {
+                        inst.src[2] = Operand::decodeSdst(kVccLo, 1);
+                        inst.src_count = 3;
+                    }
+                    if (info.has(op_flag::carry_out))
+                    {
+                        inst.sdst = Operand::decodeSdst(kVccLo, 1);
+                    }
+                }
+            }
+        }
+
+        void decodeVop3(Instruction& inst, uint32_t w0, uint32_t w1, uint32_t w2)
+        {
+            const OpcodeInfo& info = inst.info();
+            const Encoding enc = inst.enc;
+            const uint8_t len = inst.word_count;
+            if (info.has(op_flag::valu_nop))
+            {
+                return;
+            }
+            const uint8_t dst_n = info.dst_dwords;
+            const auto& src_n = info.src_dwords;
+            const bool compare = (enc == Encoding::vop3 && inst.opcode < 0x100);
+            const bool vop3b = (enc == Encoding::vop3) && info.has(op_flag::vop3b);
+            const bool carry_in = info.has(op_flag::carry_in);
+
+            if (len == 3)
+            {
+                inst.has_literal = true;
+                inst.literal = w2;
+            }
+            const auto lit_opt = inst.has_literal ? std::optional<uint32_t>(w2) : std::nullopt;
+
+            uint8_t count = 3;
+            if (enc == Encoding::vop3p)
+            {
+                count = info.has(op_flag::pk_two_src) ? 2 : 3;
+            }
+            else if (inst.opcode < 0x100)
+            {
+                count = 2;
+            }
+            else if (inst.opcode < 0x140)
+            {
+                count = static_cast<uint8_t>(2 + (carry_in ? 1 : 0));
+            }
+            else if (inst.opcode >= 0x180 && inst.opcode < 0x200)
+            {
+                count = 1;
+            }
+            else if (info.has(op_flag::two_src))
+            {
+                count = 2;
+            }
+
+            inst.clamp = bit(w0, 15);
+            const uint8_t neg_mask = static_cast<uint8_t>((w1 >> 29) & 7u);
+            uint8_t abs_mask = 0;
+
+            if (enc == Encoding::vop3p)
+            {
+                inst.vop3p_neg_hi = static_cast<uint8_t>((w0 >> 8) & 7u);
+                inst.vop3p_opsel = static_cast<uint8_t>((w0 >> 11) & 7u);
+                inst.vop3p_opsel_hi = static_cast<uint8_t>(((w1 >> 27) & 3u) | ((w0 >> 12) & 4u));
+                inst.vop3p_neg_lo = neg_mask;
+                if (info.has(op_flag::fma_mix))
+                {
+                    abs_mask = static_cast<uint8_t>((w0 >> 8) & 7u);
+                }
+            }
+            else
+            {
+                inst.omod = static_cast<uint8_t>((w1 >> 27) & 3u);
+                if (vop3b)
+                {
+                    inst.sdst = Operand::decodeSdst(static_cast<uint8_t>((w0 >> 8) & 0x7Fu), 1);
+                }
+                else
+                {
+                    abs_mask = static_cast<uint8_t>((w0 >> 8) & 7u);
+                    inst.vop3_opsel = static_cast<uint8_t>((w0 >> 11) & 0xFu);
+                }
+            }
+
+            inst.src_count = count;
+            for (uint8_t i = 0; i < count; ++i)
+            {
+                const uint16_t code_i = static_cast<uint16_t>((w1 >> (9u * i)) & 0x1FFu);
+                if (i == 0 && info.has(op_flag::interp_attr))
+                {
+                    inst.simm = static_cast<int32_t>(code_i);
+                    Operand attr_op{};
+                    attr_op.type = Operand::Kind::inline_int;
+                    attr_op.imm_u32 = code_i;
+                    attr_op.dwords = 1;
+                    inst.src[i] = attr_op;
+                }
+                else
+                {
+                    const uint8_t dw = (i == 2 && carry_in) ? 1 : src_n[i];
+                    Operand op = Operand::decodeSrc(code_i, lit_opt, dw);
+                    op.abs = ((abs_mask >> i) & 1u) != 0;
+                    op.neg = ((neg_mask >> i) & 1u) != 0;
+                    inst.src[i] = op;
+                }
+            }
+
+            const uint8_t vdst = static_cast<uint8_t>(w0 & 0xFFu);
+            if (compare)
+            {
+                const uint8_t cmp_code = info.has(op_flag::cmpx) ? kExecLo : static_cast<uint8_t>(vdst & 0x7Fu);
+                inst.dst = Operand::decodeSdst(cmp_code, 1);
+                inst.sdst = inst.dst;
+            }
+            else if (inst.id == OpId::v_readlane_b32 || inst.id == OpId::v_readfirstlane_b32)
+            {
+                inst.dst = Operand::decodeSdst(static_cast<uint8_t>(vdst & 0x7Fu), 1);
+                inst.sdst = inst.dst;
+            }
+            else
+            {
+                inst.dst = Operand::makeVgpr(vdst, dst_n);
+            }
+        }
+
+        void decodeVintrp(Instruction& inst, uint32_t w0)
+        {
+            const uint8_t vsrc = static_cast<uint8_t>(w0 & 0xFFu);
+            const uint8_t vdst = static_cast<uint8_t>((w0 >> 18) & 0xFFu);
+            const uint8_t attr_chan = static_cast<uint8_t>((w0 >> 8) & 3u);
+            const uint8_t attr_idx = static_cast<uint8_t>((w0 >> 10) & 0x3Fu);
+            inst.dst = Operand::makeVgpr(vdst, 1);
+            if (inst.id == OpId::v_interp_mov_f32)
+            {
+                Operand p{};
+                p.type = Operand::Kind::inline_int;
+                p.imm_u32 = vsrc;
+                p.dwords = 1;
+                inst.src[0] = p;
+            }
+            else
+            {
+                inst.src[0] = Operand::makeVgpr(vsrc, 1);
+            }
+            inst.src_count = 1;
+            inst.simm = static_cast<int32_t>((static_cast<uint32_t>(attr_idx) << 2) | attr_chan);
+        }
+
+        void decodeDs(Instruction& inst, uint32_t w0, uint32_t w1)
+        {
+            const OpcodeInfo& info = inst.info();
+            const uint8_t ty = info.data_dwords;
+            const bool pair = info.has(op_flag::ds_pair);
+            const bool returns = info.has(op_flag::ds_returns);
+            const bool no_addr = info.has(op_flag::ds_no_addr);
+            const uint8_t data_cnt = info.ds_data_count;
+
+            inst.vaddr = static_cast<uint8_t>(w1 & 0xFFu);
+            inst.vdata = static_cast<uint8_t>((w1 >> 8) & 0xFFu);
+            inst.vdata1 = static_cast<uint8_t>((w1 >> 16) & 0xFFu);
+            inst.vdst = static_cast<uint8_t>((w1 >> 24) & 0xFFu);
+            inst.ds_offset0 = static_cast<uint8_t>(w0 & 0xFFu);
+            inst.ds_offset1 = static_cast<uint8_t>((w0 >> 8) & 0xFFu);
+            inst.ds_gds = bit(w0, 17);
+            inst.data_dwords = static_cast<uint8_t>(ty * (pair ? 2 : 1));
+            inst.is_load = info.has(op_flag::load);
+            inst.is_store = info.has(op_flag::store);
+
+            inst.simm = pair ? static_cast<int32_t>(inst.ds_offset0)
+                             : static_cast<int32_t>((static_cast<uint32_t>(inst.ds_offset1) << 8) | inst.ds_offset0);
+
+            if (returns)
+            {
+                inst.dst = Operand::makeVgpr(inst.vdst, inst.data_dwords);
+            }
+            uint8_t si = 0;
+            if (!no_addr)
+            {
+                inst.src[si++] = Operand::makeVgpr(inst.vaddr, 1);
+            }
+            for (uint8_t i = 0; i < data_cnt && si < 3; ++i)
+            {
+                inst.src[si++] = Operand::makeVgpr(static_cast<uint8_t>((w1 >> (8 + 8 * i)) & 0xFFu), ty);
+            }
+            inst.src_count = si;
+        }
+
+        void decodeMubuf(Instruction& inst, uint32_t w0, uint32_t w1)
+        {
+            const OpcodeInfo& info = inst.info();
+            const Encoding enc = inst.enc;
+            const bool offen = bit(w0, 12);
+            const bool idxen = bit(w0, 13);
+            const bool glc = bit(w0, 14);
+            const bool lds = (enc == Encoding::mubuf) && bit(w0, 16);
+            const bool tfe = bit(w1, 23);
+            const bool is_inv = info.has(op_flag::cache_inv);
+
+            inst.mubuf_offset = static_cast<uint16_t>(w0 & 0xFFFu);
+            inst.mubuf_offen = offen;
+            inst.mubuf_idxen = idxen;
+            inst.mubuf_lds = lds;
+            inst.glc = glc;
+            if (enc == Encoding::mtbuf)
+            {
+                inst.mtbuf_format = static_cast<uint8_t>((w0 >> 19) & 0x7Fu);
+            }
+            inst.simm = static_cast<int32_t>(inst.mubuf_offset);
+            inst.vaddr = static_cast<uint8_t>(w1 & 0xFFu);
+            inst.vdata = static_cast<uint8_t>((w1 >> 8) & 0xFFu);
+            const uint8_t srsrc = static_cast<uint8_t>(((w1 >> 16) & 0x1Fu) << 2);
+            const uint8_t soffset = static_cast<uint8_t>((w1 >> 24) & 0xFFu);
+            inst.saddr = srsrc;
+            inst.srsrc = srsrc;
+            inst.soffset = soffset;
+            inst.is_load = info.has(op_flag::load);
+            inst.is_store = info.has(op_flag::store);
+            const bool is_atomic = info.has(op_flag::atomic);
+            inst.is_atomic = is_atomic;
+
+            if (is_inv)
+            {
+                inst.data_dwords = 0;
+            }
+            else
+            {
+                inst.data_dwords = static_cast<uint8_t>(info.data_dwords + (tfe ? 1 : 0));
+                if (inst.is_load || (is_atomic && glc))
+                {
+                    inst.dst = Operand::makeVgpr(inst.vdata, inst.data_dwords);
+                }
+                inst.src[0] = Operand::makeVgpr(inst.vaddr, (offen && idxen) ? 2 : 1);
+                inst.src[1] = Operand::decodeSdst(srsrc, 4);
+                inst.src[2] = Operand::decodeSrc(soffset, std::nullopt, 1);
+                inst.src_count = 3;
+            }
+        }
+
+        void decodeMimg(Instruction& inst, uint32_t w0, uint32_t w1)
+        {
+            const OpcodeInfo& info = inst.info();
+            const uint8_t dim = static_cast<uint8_t>((w0 >> 3) & 7u);
+            const uint8_t dmask = static_cast<uint8_t>((w0 >> 8) & 0xFu);
+            const bool unorm = bit(w0, 12);
+            const bool glc = bit(w0, 13);
+            const bool r128 = bit(w0, 15);
+            const bool tfe = bit(w0, 16);
+            const bool lwe = bit(w0, 17);
+            const bool a16 = bit(w1, 30);
+            const bool d16 = bit(w1, 31);
+
+            uint8_t data_n = info.has(op_flag::image_gather4)
+                                 ? 4
+                                 : static_cast<uint8_t>(std::max<int>(1, std::popcount(dmask)));
+            if (d16)
+            {
+                data_n = static_cast<uint8_t>((data_n + 1) / 2);
+            }
+            data_n = static_cast<uint8_t>(data_n + ((tfe || lwe) ? 1 : 0));
+
+            const uint8_t addr_cnt = imageAddrDwords(info, dim, a16);
+            const uint8_t nsa_words = static_cast<uint8_t>((w0 >> 1) & 3u);
+            const bool nsa = nsa_words != 0u;
+            const uint8_t srsrc = static_cast<uint8_t>(((w1 >> 16) & 0x1Fu) << 2);
+            const uint8_t ssamp = static_cast<uint8_t>(((w1 >> 21) & 0x1Fu) << 2);
+
+            inst.vaddr = static_cast<uint8_t>(w1 & 0xFFu);
+            inst.vdata = static_cast<uint8_t>((w1 >> 8) & 0xFFu);
+            inst.saddr = srsrc;
+            inst.srsrc = srsrc;
+            inst.mimg_dmask = dmask;
+            inst.mimg_dim = dim;
+            inst.mimg_unrm = unorm;
+            inst.mimg_r128 = r128;
+            inst.mimg_a16 = a16;
+            inst.mimg_d16 = d16;
+            inst.mimg_nsa = nsa_words;
+            inst.mimg_ssamp = ssamp;
+            inst.mimg_addr_dwords = addr_cnt;
+            inst.glc = glc;
+            inst.data_dwords = data_n;
+            inst.is_store = info.has(op_flag::store);
+            const bool is_atomic = info.has(op_flag::atomic);
+            inst.is_atomic = is_atomic;
+            inst.is_load = !inst.is_store && !is_atomic;
+
+            if (inst.is_load || (is_atomic && glc))
+            {
+                const bool half = is_atomic && info.has(op_flag::cmpswap);
+                inst.dst = Operand::makeVgpr(inst.vdata, half ? std::max<uint8_t>(1u, data_n / 2u) : data_n);
+            }
+            inst.src[0] = Operand::makeVgpr(inst.vaddr, nsa ? 1 : addr_cnt);
+            inst.src[1] = Operand::decodeSdst(srsrc, r128 ? 4 : 8);
+            inst.src_count = 2;
+            if (info.has(op_flag::image_sampler))
+            {
+                inst.src[2] = Operand::decodeSdst(ssamp, 4);
+                inst.src_count = 3;
+            }
+        }
+
+        void decodeFlat(Instruction& inst, uint32_t w0, uint32_t w1)
+        {
+            const OpcodeInfo& info = inst.info();
+            const Encoding enc = inst.enc;
+            const uint8_t saddr_raw = static_cast<uint8_t>((w1 >> 16) & 0x7Fu);
+            const bool saddr_none = (enc == Encoding::flat) || isSaddrOff(saddr_raw);
+            const bool glc = bit(w0, 16);
+            const uint8_t n = info.data_dwords;
+
+            inst.vaddr = static_cast<uint8_t>(w1 & 0xFFu);
+            inst.vdata = static_cast<uint8_t>((w1 >> 8) & 0xFFu);
+            inst.saddr = (enc == Encoding::flat) ? kNull : saddr_raw;
+            inst.data_dwords = n;
+            inst.is_load = info.has(op_flag::load);
+            inst.is_store = info.has(op_flag::store);
+            const bool is_atomic = info.has(op_flag::atomic);
+            inst.is_atomic = is_atomic;
+            inst.glc = glc;
+
+            if (enc == Encoding::flat)
+            {
+                // GFX10 FLAT offsets are 11-bit unsigned (hardware ignores bit 11).
+                inst.simm = static_cast<int32_t>(w0 & 0x7FFu);
+            }
+            else
+            {
+                // GLOBAL / SCRATCH offsets are signed 12-bit in dw0[11:0].
+                inst.simm = static_cast<int32_t>(static_cast<int16_t>((w0 & 0xFFFu) << 4) >> 4);
+            }
+
+            const uint8_t ret_dw =
+                (is_atomic && info.has(op_flag::cmpswap))
+                    ? static_cast<uint8_t>(n / 2)
+                    : n;
+            if (inst.is_load || (is_atomic && glc))
+            {
+                inst.dst = Operand::makeVgpr(static_cast<uint8_t>((w1 >> 24) & 0xFFu), ret_dw);
+            }
+
+            uint8_t si = 0;
+            if (enc == Encoding::flat)
+            {
+                inst.src[si++] = Operand::makeVgpr(inst.vaddr, 2);
+            }
+            else if (enc == Encoding::global)
+            {
+                inst.src[si++] = Operand::makeVgpr(inst.vaddr, saddr_none ? 2 : 1);
+            }
+            else if (saddr_none)
+            {
+                inst.src[si++] = Operand::makeVgpr(inst.vaddr, 1);
+            }
+
+            if (!inst.is_load)
+            {
+                inst.src[si++] = Operand::makeVgpr(inst.vdata, n);
+            }
+
+            if (enc != Encoding::flat && !saddr_none && si < 3)
+            {
+                inst.src[si++] = Operand::decodeSdst(saddr_raw, enc == Encoding::global ? 2 : 1);
+            }
+            inst.src_count = si;
+        }
+
+        void decodeExp(Instruction& inst, uint32_t w0, uint32_t w1)
+        {
+            const uint8_t target = static_cast<uint8_t>((w0 >> 4) & 0x3Fu);
+            const bool compr = bit(w0, 10);
+            inst.simm = static_cast<int32_t>(target);
+            inst.is_store = true;
+            uint8_t si = 0;
+            for (uint8_t i = 0; i < 4 && si < 3; ++i)
+            {
+                if (bit(w0, i))
+                {
+                    const uint8_t slot = compr ? static_cast<uint8_t>(i / 2) : i;
+                    inst.src[si++] = Operand::makeVgpr(static_cast<uint8_t>((w1 >> (8u * slot)) & 0xFFu), 1);
+                }
+            }
+            inst.src_count = si;
+        }
+
         std::optional<Instruction> decodeOne(std::span<const uint32_t> code,
                                               size_t byte_offset,
                                               std::string* error)
@@ -920,689 +1620,53 @@ namespace ame::shader::gfx10
             switch (enc)
             {
             case Encoding::sop2:
-            {
-                const uint8_t ssrc0 = static_cast<uint8_t>(w0 & 0xFFu);
-                const uint8_t ssrc1 = static_cast<uint8_t>((w0 >> 8) & 0xFFu);
-                const uint8_t sdst_code = static_cast<uint8_t>((w0 >> 16) & 0x7Fu);
-                if (len == 2)
-                {
-                    inst.has_literal = true;
-                    inst.literal = w1;
-                }
-                const auto lit_opt = inst.has_literal ? std::optional<uint32_t>(w1) : std::nullopt;
-                inst.dst = Operand::decodeSdst(sdst_code, info.dst_dwords);
-                inst.sdst = inst.dst;
-                inst.src[0] = Operand::decodeSrc(ssrc0, lit_opt, info.src_dwords[0]);
-                inst.src[1] = Operand::decodeSrc(ssrc1, lit_opt, info.src_dwords[1]);
-                inst.src_count = 2;
+                decodeSop2(inst, w0, w1);
                 break;
-            }
             case Encoding::sopk:
-            {
-                const uint8_t sdst_code = static_cast<uint8_t>((w0 >> 16) & 0x7Fu);
-                inst.simm = static_cast<int32_t>(static_cast<int16_t>(w0 & 0xFFFFu));
-                if (inst.id == OpId::s_setreg_imm32_b32)
-                {
-                    inst.has_literal = true;
-                    inst.literal = w1;
-                    inst.src[0] = Operand::decodeSrc(255, w1, 1);
-                    inst.src_count = 1;
-                }
-                else if (inst.id == OpId::s_version)
-                {
-                    // No register operands.
-                }
-                else if (info.has(op_flag::sopk_src))
-                {
-                    inst.src[0] = Operand::decodeSdst(sdst_code, 1);
-                    inst.src_count = 1;
-                }
-                else
-                {
-                    inst.dst = Operand::decodeSdst(sdst_code, info.dst_dwords);
-                    inst.sdst = inst.dst;
-                }
+                decodeSopk(inst, w0, w1);
                 break;
-            }
             case Encoding::sop1:
-            {
-                const uint8_t dst_dw = info.dst_dwords;
-                const uint8_t s0_dw = info.src_dwords[0];
-                const uint8_t ssrc0 = static_cast<uint8_t>(w0 & 0xFFu);
-                const uint8_t sdst_code = static_cast<uint8_t>((w0 >> 16) & 0x7Fu);
-                if (len == 2)
-                {
-                    inst.has_literal = true;
-                    inst.literal = w1;
-                }
-                const auto lit_opt = inst.has_literal ? std::optional<uint32_t>(w1) : std::nullopt;
-                if (inst.id == OpId::s_getpc_b64)
-                {
-                    inst.dst = Operand::decodeSdst(sdst_code, dst_dw);
-                    inst.sdst = inst.dst;
-                }
-                else if (inst.id == OpId::s_setpc_b64 || inst.id == OpId::s_rfe_b64)
-                {
-                    inst.src[0] = Operand::decodeSrc(ssrc0, lit_opt, s0_dw);
-                    inst.src_count = 1;
-                }
-                else
-                {
-                    inst.dst = Operand::decodeSdst(sdst_code, dst_dw);
-                    inst.sdst = inst.dst;
-                    inst.src[0] = Operand::decodeSrc(ssrc0, lit_opt, s0_dw);
-                    inst.src_count = 1;
-                }
+                decodeSop1(inst, w0, w1);
                 break;
-            }
             case Encoding::sopc:
-            {
-                const uint8_t ssrc0 = static_cast<uint8_t>(w0 & 0xFFu);
-                const uint8_t ssrc1 = static_cast<uint8_t>((w0 >> 8) & 0xFFu);
-                if (len == 2)
-                {
-                    inst.has_literal = true;
-                    inst.literal = w1;
-                }
-                const auto lit_opt = inst.has_literal ? std::optional<uint32_t>(w1) : std::nullopt;
-                inst.src[0] = Operand::decodeSrc(ssrc0, lit_opt, info.src_dwords[0]);
-                inst.src[1] = Operand::decodeSrc(ssrc1, lit_opt, info.src_dwords[1]);
-                inst.src_count = 2;
+                decodeSopc(inst, w0, w1);
                 break;
-            }
             case Encoding::sopp:
-            {
-                inst.simm = static_cast<int32_t>(static_cast<int16_t>(w0 & 0xFFFFu));
+                decodeSopp(inst, w0);
                 break;
-            }
             case Encoding::smem:
-            {
-                const uint8_t sbase_reg = static_cast<uint8_t>((w0 & 0x3Fu) << 1);
-                const uint8_t sdata_code = static_cast<uint8_t>((w0 >> 6) & 0x7Fu);
-                const uint8_t soffset_code = static_cast<uint8_t>((w1 >> 25) & 0x7Fu);
-                int32_t off21 = static_cast<int32_t>(w1 & 0x1FFFFFu);
-                if ((off21 & 0x100000) != 0)
-                {
-                    off21 |= ~0x1FFFFF;
-                }
-                inst.simm = off21;
-                inst.saddr = sbase_reg;
-                inst.sbase = sbase_reg;
-                inst.sdata = sdata_code;
-                inst.soffset = soffset_code;
-                inst.glc = bit(w0, 16);
-                inst.is_load = info.has(op_flag::load);
-                inst.is_store = info.has(op_flag::store);
-                inst.is_atomic = info.has(op_flag::atomic);
-
-                const bool probe = info.has(op_flag::smem_probe);
-                const bool no_data = info.has(op_flag::smem_no_data);
-                const bool counter = info.has(op_flag::smem_counter);
-
-                if (probe)
-                {
-                    inst.data_dwords = 1;
-                    inst.dst = Operand::decodeSrc(255, sdata_code, 1);
-                }
-                else if (no_data)
-                {
-                    inst.data_dwords = 0;
-                }
-                else if (inst.id == OpId::s_memtime || inst.id == OpId::s_memrealtime)
-                {
-                    inst.data_dwords = 2;
-                    inst.dst = Operand::decodeSdst(sdata_code, 2);
-                    inst.sdst = inst.dst;
-                }
-                else
-                {
-                    inst.data_dwords = info.data_dwords;
-                    inst.dst = Operand::decodeSdst(sdata_code, inst.data_dwords);
-                    inst.sdst = inst.dst;
-                }
-
-                if (!counter && !no_data)
-                {
-                    const uint8_t base_dw = info.has(op_flag::smem_buffer) ? 4 : 2;
-                    inst.src[0] = Operand::decodeSdst(sbase_reg, base_dw);
-                    inst.src[1] = Operand::decodeSdst(soffset_code, 1);
-                    inst.src_count = 2;
-                }
+                decodeSmem(inst, w0, w1);
                 break;
-            }
             case Encoding::vop1:
             case Encoding::vop2:
             case Encoding::vopc:
-            {
-                if (info.has(op_flag::valu_nop))
-                {
-                    break;
-                }
-                const uint8_t dst_n = info.dst_dwords;
-                const auto& src_n = info.src_dwords;
-                const bool compare = (enc == Encoding::vopc);
-                const bool carry_in = info.has(op_flag::carry_in);
-
-                uint16_t src0_code = static_cast<uint16_t>(w0 & 0x1FFu);
-                const uint16_t vsrc1_code = static_cast<uint16_t>(256u + ((w0 >> 9) & 0xFFu));
-                uint16_t src1_code = vsrc1_code;
-                uint8_t abs_mask = 0;
-                uint8_t neg_mask = 0;
-                bool has_sdwa_cmp_dst = false;
-                Operand sdwa_cmp_dst{};
-
-                if (src0_code == 0xF9u)
-                {
-                    // SDWA
-                    inst.has_sdwa = true;
-                    inst.sdwa_src0_sel = static_cast<uint8_t>((w1 >> 16) & 7u);
-                    inst.sdwa_src1_sel = static_cast<uint8_t>((w1 >> 24) & 7u);
-                    inst.sdwa_src0_sext = bit(w1, 19);
-                    inst.sdwa_src1_sext = bit(w1, 27);
-                    inst.sdwa_src0_neg = bit(w1, 20);
-                    inst.sdwa_src0_abs = bit(w1, 21);
-                    inst.sdwa_src1_neg = bit(w1, 28);
-                    inst.sdwa_src1_abs = bit(w1, 29);
-
-                    src0_code = static_cast<uint16_t>((w1 & 0xFFu) | (bit(w1, 23) ? 0u : 256u));
-                    if (bit(w1, 31))
-                    {
-                        src1_code = static_cast<uint16_t>(vsrc1_code - 256u);
-                    }
-                    neg_mask = static_cast<uint8_t>((inst.sdwa_src0_neg ? 1u : 0u) | (inst.sdwa_src1_neg ? 2u : 0u));
-                    abs_mask = static_cast<uint8_t>((inst.sdwa_src0_abs ? 1u : 0u) | (inst.sdwa_src1_abs ? 2u : 0u));
-                    if (compare)
-                    {
-                        inst.sdwa_dst_sel = 6u;
-                        inst.sdwa_dst_unused = 0u;
-                        inst.sdwa_clamp = false;
-                        inst.sdwa_omod = 0u;
-                        if (bit(w1, 15))
-                        {
-                            has_sdwa_cmp_dst = true;
-                            sdwa_cmp_dst = Operand::decodeSdst(static_cast<uint8_t>((w1 >> 8) & 0x7Fu), 1);
-                        }
-                    }
-                    else
-                    {
-                        inst.sdwa_dst_sel = static_cast<uint8_t>((w1 >> 8) & 7u);
-                        inst.sdwa_dst_unused = static_cast<uint8_t>((w1 >> 11) & 3u);
-                        inst.sdwa_clamp = bit(w1, 13);
-                        inst.sdwa_omod = static_cast<uint8_t>((w1 >> 14) & 3u);
-                        inst.clamp = inst.sdwa_clamp;
-                        inst.omod = inst.sdwa_omod;
-                    }
-                }
-                else if (src0_code == 0xFAu)
-                {
-                    // DPP16
-                    inst.has_dpp16 = true;
-                    inst.dpp_ctrl = static_cast<uint16_t>((w1 >> 8) & 0x1FFu);
-                    inst.dpp_fi = bit(w1, 18);
-                    inst.dpp_bound_ctrl = bit(w1, 19);
-                    inst.dpp_bank_mask = static_cast<uint8_t>((w1 >> 24) & 0xFu);
-                    inst.dpp_row_mask = static_cast<uint8_t>((w1 >> 28) & 0xFu);
-                    src0_code = static_cast<uint16_t>(256u + (w1 & 0xFFu));
-                    neg_mask = static_cast<uint8_t>(((w1 >> 20) & 1u) | ((w1 >> 21) & 2u));
-                    abs_mask = static_cast<uint8_t>(((w1 >> 21) & 1u) | ((w1 >> 22) & 2u));
-                }
-                else if (src0_code == 0xE9u || src0_code == 0xEAu)
-                {
-                    // DPP8
-                    inst.has_dpp8 = true;
-                    inst.dpp_fi = (src0_code == 0xEAu);
-                    inst.dpp8_sel = w1 >> 8;
-                    src0_code = static_cast<uint16_t>(256u + (w1 & 0xFFu));
-                }
-                else if (len == 2)
-                {
-                    inst.has_literal = true;
-                    inst.literal = w1;
-                }
-
-                const auto lit_opt = inst.has_literal ? std::optional<uint32_t>(w1) : std::nullopt;
-                Operand op0 = Operand::decodeSrc(src0_code, lit_opt, src_n[0]);
-                Operand op1 = Operand::decodeSrc(src1_code, lit_opt, src_n[1]);
-                op0.abs = (abs_mask & 1u) != 0;
-                op0.neg = (neg_mask & 1u) != 0;
-                op1.abs = (abs_mask & 2u) != 0;
-                op1.neg = (neg_mask & 2u) != 0;
-
-                if (enc == Encoding::vopc)
-                {
-                    if (has_sdwa_cmp_dst)
-                    {
-                        inst.sdst = sdwa_cmp_dst;
-                    }
-                    else
-                    {
-                        const uint8_t mask = info.has(op_flag::cmpx) ? kExecLo : kVccLo;
-                        inst.sdst = Operand::decodeSdst(mask, 1);
-                    }
-                    inst.dst = inst.sdst;
-                    inst.src[0] = op0;
-                    inst.src[1] = op1;
-                    inst.src_count = 2;
-                }
-                else if (enc == Encoding::vop1)
-                {
-                    const uint8_t vdst = static_cast<uint8_t>((w0 >> 17) & 0xFFu);
-                    if (inst.id == OpId::v_readfirstlane_b32)
-                    {
-                        inst.dst = Operand::decodeSdst(static_cast<uint8_t>(vdst & 0x7Fu), 1);
-                        inst.sdst = inst.dst;
-                    }
-                    else
-                    {
-                        inst.dst = Operand::makeVgpr(vdst, dst_n);
-                    }
-                    inst.src[0] = op0;
-                    inst.src_count = 1;
-                }
-                else
-                {
-                    // VOP2
-                    const uint8_t vdst = static_cast<uint8_t>((w0 >> 17) & 0xFFu);
-                    inst.dst = Operand::makeVgpr(vdst, dst_n);
-                    if (info.has(op_flag::literal_k_src1))
-                    {
-                        inst.src[0] = op0;
-                        inst.src[1] = Operand::decodeSrc(255, w1, 1);
-                        inst.src[2] = op1;
-                        inst.src_count = 3;
-                    }
-                    else if (info.has(op_flag::literal_k_src2))
-                    {
-                        inst.src[0] = op0;
-                        inst.src[1] = op1;
-                        inst.src[2] = Operand::decodeSrc(255, w1, 1);
-                        inst.src_count = 3;
-                    }
-                    else
-                    {
-                        inst.src[0] = op0;
-                        inst.src[1] = op1;
-                        inst.src_count = 2;
-                        if (carry_in)
-                        {
-                            inst.src[2] = Operand::decodeSdst(kVccLo, 1);
-                            inst.src_count = 3;
-                        }
-                        if (info.has(op_flag::carry_out))
-                        {
-                            inst.sdst = Operand::decodeSdst(kVccLo, 1);
-                        }
-                    }
-                }
+                decodeVop(inst, w0, w1);
                 break;
-            }
             case Encoding::vop3:
             case Encoding::vop3p:
-            {
-                if (info.has(op_flag::valu_nop))
-                {
-                    break;
-                }
-                const uint8_t dst_n = info.dst_dwords;
-                const auto& src_n = info.src_dwords;
-                const bool compare = (enc == Encoding::vop3 && inst.opcode < 0x100);
-                const bool vop3b = (enc == Encoding::vop3) && info.has(op_flag::vop3b);
-                const bool carry_in = info.has(op_flag::carry_in);
-
-                if (len == 3)
-                {
-                    inst.has_literal = true;
-                    inst.literal = w2;
-                }
-                const auto lit_opt = inst.has_literal ? std::optional<uint32_t>(w2) : std::nullopt;
-
-                uint8_t count = 3;
-                if (enc == Encoding::vop3p)
-                {
-                    count = info.has(op_flag::pk_two_src) ? 2 : 3;
-                }
-                else if (inst.opcode < 0x100)
-                {
-                    count = 2;
-                }
-                else if (inst.opcode < 0x140)
-                {
-                    count = static_cast<uint8_t>(2 + (carry_in ? 1 : 0));
-                }
-                else if (inst.opcode >= 0x180 && inst.opcode < 0x200)
-                {
-                    count = 1;
-                }
-                else if (info.has(op_flag::two_src))
-                {
-                    count = 2;
-                }
-
-                inst.clamp = bit(w0, 15);
-                const uint8_t neg_mask = static_cast<uint8_t>((w1 >> 29) & 7u);
-                uint8_t abs_mask = 0;
-
-                if (enc == Encoding::vop3p)
-                {
-                    inst.vop3p_neg_hi = static_cast<uint8_t>((w0 >> 8) & 7u);
-                    inst.vop3p_opsel = static_cast<uint8_t>((w0 >> 11) & 7u);
-                    inst.vop3p_opsel_hi = static_cast<uint8_t>(((w1 >> 27) & 3u) | ((w0 >> 12) & 4u));
-                    inst.vop3p_neg_lo = neg_mask;
-                    if (info.has(op_flag::fma_mix))
-                    {
-                        abs_mask = static_cast<uint8_t>((w0 >> 8) & 7u);
-                    }
-                }
-                else
-                {
-                    inst.omod = static_cast<uint8_t>((w1 >> 27) & 3u);
-                    if (vop3b)
-                    {
-                        inst.sdst = Operand::decodeSdst(static_cast<uint8_t>((w0 >> 8) & 0x7Fu), 1);
-                    }
-                    else
-                    {
-                        abs_mask = static_cast<uint8_t>((w0 >> 8) & 7u);
-                        inst.vop3_opsel = static_cast<uint8_t>((w0 >> 11) & 0xFu);
-                    }
-                }
-
-                inst.src_count = count;
-                for (uint8_t i = 0; i < count; ++i)
-                {
-                    const uint16_t code_i = static_cast<uint16_t>((w1 >> (9u * i)) & 0x1FFu);
-                    if (i == 0 && info.has(op_flag::interp_attr))
-                    {
-                        inst.simm = static_cast<int32_t>(code_i);
-                        Operand attr_op{};
-                        attr_op.type = Operand::Kind::inline_int;
-                        attr_op.imm_u32 = code_i;
-                        attr_op.dwords = 1;
-                        inst.src[i] = attr_op;
-                    }
-                    else
-                    {
-                        const uint8_t dw = (i == 2 && carry_in) ? 1 : src_n[i];
-                        Operand op = Operand::decodeSrc(code_i, lit_opt, dw);
-                        op.abs = ((abs_mask >> i) & 1u) != 0;
-                        op.neg = ((neg_mask >> i) & 1u) != 0;
-                        inst.src[i] = op;
-                    }
-                }
-
-                const uint8_t vdst = static_cast<uint8_t>(w0 & 0xFFu);
-                if (compare)
-                {
-                    const uint8_t cmp_code = info.has(op_flag::cmpx) ? kExecLo : static_cast<uint8_t>(vdst & 0x7Fu);
-                    inst.dst = Operand::decodeSdst(cmp_code, 1);
-                    inst.sdst = inst.dst;
-                }
-                else if (inst.id == OpId::v_readlane_b32 || inst.id == OpId::v_readfirstlane_b32)
-                {
-                    inst.dst = Operand::decodeSdst(static_cast<uint8_t>(vdst & 0x7Fu), 1);
-                    inst.sdst = inst.dst;
-                }
-                else
-                {
-                    inst.dst = Operand::makeVgpr(vdst, dst_n);
-                }
+                decodeVop3(inst, w0, w1, w2);
                 break;
-            }
             case Encoding::vintrp:
-            {
-                const uint8_t vsrc = static_cast<uint8_t>(w0 & 0xFFu);
-                const uint8_t vdst = static_cast<uint8_t>((w0 >> 18) & 0xFFu);
-                const uint8_t attr_chan = static_cast<uint8_t>((w0 >> 8) & 3u);
-                const uint8_t attr_idx = static_cast<uint8_t>((w0 >> 10) & 0x3Fu);
-                inst.dst = Operand::makeVgpr(vdst, 1);
-                if (inst.id == OpId::v_interp_mov_f32)
-                {
-                    Operand p{};
-                    p.type = Operand::Kind::inline_int;
-                    p.imm_u32 = vsrc;
-                    p.dwords = 1;
-                    inst.src[0] = p;
-                }
-                else
-                {
-                    inst.src[0] = Operand::makeVgpr(vsrc, 1);
-                }
-                inst.src_count = 1;
-                inst.simm = static_cast<int32_t>((static_cast<uint32_t>(attr_idx) << 2) | attr_chan);
+                decodeVintrp(inst, w0);
                 break;
-            }
             case Encoding::ds:
-            {
-                const uint8_t ty = info.data_dwords;
-                const bool pair = info.has(op_flag::ds_pair);
-                const bool returns = info.has(op_flag::ds_returns);
-                const bool no_addr = info.has(op_flag::ds_no_addr);
-                const uint8_t data_cnt = info.ds_data_count;
-
-                inst.vaddr = static_cast<uint8_t>(w1 & 0xFFu);
-                inst.vdata = static_cast<uint8_t>((w1 >> 8) & 0xFFu);
-                inst.vdata1 = static_cast<uint8_t>((w1 >> 16) & 0xFFu);
-                inst.vdst = static_cast<uint8_t>((w1 >> 24) & 0xFFu);
-                inst.ds_offset0 = static_cast<uint8_t>(w0 & 0xFFu);
-                inst.ds_offset1 = static_cast<uint8_t>((w0 >> 8) & 0xFFu);
-                inst.ds_gds = bit(w0, 17);
-                inst.data_dwords = static_cast<uint8_t>(ty * (pair ? 2 : 1));
-                inst.is_load = info.has(op_flag::load);
-                inst.is_store = info.has(op_flag::store);
-
-                inst.simm = pair ? static_cast<int32_t>(inst.ds_offset0)
-                                 : static_cast<int32_t>((static_cast<uint32_t>(inst.ds_offset1) << 8) | inst.ds_offset0);
-
-                if (returns)
-                {
-                    inst.dst = Operand::makeVgpr(inst.vdst, inst.data_dwords);
-                }
-                uint8_t si = 0;
-                if (!no_addr)
-                {
-                    inst.src[si++] = Operand::makeVgpr(inst.vaddr, 1);
-                }
-                for (uint8_t i = 0; i < data_cnt && si < 3; ++i)
-                {
-                    inst.src[si++] = Operand::makeVgpr(static_cast<uint8_t>((w1 >> (8 + 8 * i)) & 0xFFu), ty);
-                }
-                inst.src_count = si;
+                decodeDs(inst, w0, w1);
                 break;
-            }
             case Encoding::mubuf:
             case Encoding::mtbuf:
-            {
-                const bool offen = bit(w0, 12);
-                const bool idxen = bit(w0, 13);
-                const bool glc = bit(w0, 14);
-                const bool lds = (enc == Encoding::mubuf) && bit(w0, 16);
-                const bool tfe = bit(w1, 23);
-                const bool is_inv = info.has(op_flag::cache_inv);
-
-                inst.mubuf_offset = static_cast<uint16_t>(w0 & 0xFFFu);
-                inst.mubuf_offen = offen;
-                inst.mubuf_idxen = idxen;
-                inst.mubuf_lds = lds;
-                inst.glc = glc;
-                if (enc == Encoding::mtbuf)
-                {
-                    inst.mtbuf_format = static_cast<uint8_t>((w0 >> 19) & 0x7Fu);
-                }
-                inst.simm = static_cast<int32_t>(inst.mubuf_offset);
-                inst.vaddr = static_cast<uint8_t>(w1 & 0xFFu);
-                inst.vdata = static_cast<uint8_t>((w1 >> 8) & 0xFFu);
-                const uint8_t srsrc = static_cast<uint8_t>(((w1 >> 16) & 0x1Fu) << 2);
-                const uint8_t soffset = static_cast<uint8_t>((w1 >> 24) & 0xFFu);
-                inst.saddr = srsrc;
-                inst.srsrc = srsrc;
-                inst.soffset = soffset;
-                inst.is_load = info.has(op_flag::load);
-                inst.is_store = info.has(op_flag::store);
-                const bool is_atomic = info.has(op_flag::atomic);
-                inst.is_atomic = is_atomic;
-
-                if (is_inv)
-                {
-                    inst.data_dwords = 0;
-                }
-                else
-                {
-                    inst.data_dwords = static_cast<uint8_t>(info.data_dwords + (tfe ? 1 : 0));
-                    if (inst.is_load || (is_atomic && glc))
-                    {
-                        inst.dst = Operand::makeVgpr(inst.vdata, inst.data_dwords);
-                    }
-                    inst.src[0] = Operand::makeVgpr(inst.vaddr, (offen && idxen) ? 2 : 1);
-                    inst.src[1] = Operand::decodeSdst(srsrc, 4);
-                    inst.src[2] = Operand::decodeSrc(soffset, std::nullopt, 1);
-                    inst.src_count = 3;
-                }
+                decodeMubuf(inst, w0, w1);
                 break;
-            }
             case Encoding::mimg:
-            {
-                const uint8_t dim = static_cast<uint8_t>((w0 >> 3) & 7u);
-                const uint8_t dmask = static_cast<uint8_t>((w0 >> 8) & 0xFu);
-                const bool unorm = bit(w0, 12);
-                const bool glc = bit(w0, 13);
-                const bool r128 = bit(w0, 15);
-                const bool tfe = bit(w0, 16);
-                const bool lwe = bit(w0, 17);
-                const bool a16 = bit(w1, 30);
-                const bool d16 = bit(w1, 31);
-
-                uint8_t data_n = info.has(op_flag::image_gather4)
-                                     ? 4
-                                     : static_cast<uint8_t>(std::max<int>(1, std::popcount(dmask)));
-                if (d16)
-                {
-                    data_n = static_cast<uint8_t>((data_n + 1) / 2);
-                }
-                data_n = static_cast<uint8_t>(data_n + ((tfe || lwe) ? 1 : 0));
-
-                const uint8_t addr_cnt = imageAddrDwords(info, dim, a16);
-                const uint8_t nsa_words = static_cast<uint8_t>((w0 >> 1) & 3u);
-                const bool nsa = nsa_words != 0u;
-                const uint8_t srsrc = static_cast<uint8_t>(((w1 >> 16) & 0x1Fu) << 2);
-                const uint8_t ssamp = static_cast<uint8_t>(((w1 >> 21) & 0x1Fu) << 2);
-
-                inst.vaddr = static_cast<uint8_t>(w1 & 0xFFu);
-                inst.vdata = static_cast<uint8_t>((w1 >> 8) & 0xFFu);
-                inst.saddr = srsrc;
-                inst.srsrc = srsrc;
-                inst.mimg_dmask = dmask;
-                inst.mimg_dim = dim;
-                inst.mimg_unrm = unorm;
-                inst.mimg_r128 = r128;
-                inst.mimg_a16 = a16;
-                inst.mimg_d16 = d16;
-                inst.mimg_nsa = nsa_words;
-                inst.mimg_ssamp = ssamp;
-                inst.mimg_addr_dwords = addr_cnt;
-                inst.glc = glc;
-                inst.data_dwords = data_n;
-                inst.is_store = info.has(op_flag::store);
-                const bool is_atomic = info.has(op_flag::atomic);
-                inst.is_atomic = is_atomic;
-                inst.is_load = !inst.is_store && !is_atomic;
-
-                if (inst.is_load || (is_atomic && glc))
-                {
-                    inst.dst = Operand::makeVgpr(inst.vdata, inst.data_dwords);
-                }
-                inst.src[0] = Operand::makeVgpr(inst.vaddr, nsa ? 1 : addr_cnt);
-                inst.src[1] = Operand::decodeSdst(srsrc, r128 ? 4 : 8);
-                inst.src_count = 2;
-                if (info.has(op_flag::image_sampler))
-                {
-                    inst.src[2] = Operand::decodeSdst(ssamp, 4);
-                    inst.src_count = 3;
-                }
+                decodeMimg(inst, w0, w1);
                 break;
-            }
             case Encoding::flat:
             case Encoding::global:
             case Encoding::scratch:
-            {
-                const uint8_t saddr_raw = static_cast<uint8_t>((w1 >> 16) & 0x7Fu);
-                const bool saddr_none = (enc == Encoding::flat) || isSaddrOff(saddr_raw);
-                const bool glc = bit(w0, 16);
-                const uint8_t n = info.data_dwords;
-
-                inst.vaddr = static_cast<uint8_t>(w1 & 0xFFu);
-                inst.vdata = static_cast<uint8_t>((w1 >> 8) & 0xFFu);
-                inst.saddr = (enc == Encoding::flat) ? kNull : saddr_raw;
-                inst.data_dwords = n;
-                inst.is_load = info.has(op_flag::load);
-                inst.is_store = info.has(op_flag::store);
-                const bool is_atomic = info.has(op_flag::atomic);
-                inst.is_atomic = is_atomic;
-                inst.glc = glc;
-
-                if (enc == Encoding::flat)
-                {
-                    // GFX10 FLAT offsets are 11-bit unsigned (hardware ignores bit 11).
-                    inst.simm = static_cast<int32_t>(w0 & 0x7FFu);
-                }
-                else
-                {
-                    // GLOBAL / SCRATCH offsets are signed 12-bit in dw0[11:0].
-                    inst.simm = static_cast<int32_t>(static_cast<int16_t>((w0 & 0xFFFu) << 4) >> 4);
-                }
-
-                const uint8_t ret_dw =
-                    (is_atomic && info.has(op_flag::cmpswap))
-                        ? static_cast<uint8_t>(n / 2)
-                        : n;
-                if (inst.is_load || (is_atomic && glc))
-                {
-                    inst.dst = Operand::makeVgpr(static_cast<uint8_t>((w1 >> 24) & 0xFFu), ret_dw);
-                }
-
-                uint8_t si = 0;
-                if (enc == Encoding::flat)
-                {
-                    inst.src[si++] = Operand::makeVgpr(inst.vaddr, 2);
-                }
-                else if (enc == Encoding::global)
-                {
-                    inst.src[si++] = Operand::makeVgpr(inst.vaddr, saddr_none ? 2 : 1);
-                }
-                else if (saddr_none)
-                {
-                    inst.src[si++] = Operand::makeVgpr(inst.vaddr, 1);
-                }
-
-                if (!inst.is_load)
-                {
-                    inst.src[si++] = Operand::makeVgpr(inst.vdata, n);
-                }
-
-                if (enc != Encoding::flat && !saddr_none && si < 3)
-                {
-                    inst.src[si++] = Operand::decodeSdst(saddr_raw, enc == Encoding::global ? 2 : 1);
-                }
-                inst.src_count = si;
+                decodeFlat(inst, w0, w1);
                 break;
-            }
             case Encoding::exp:
-            {
-                const uint8_t target = static_cast<uint8_t>((w0 >> 4) & 0x3Fu);
-                const bool compr = bit(w0, 10);
-                inst.simm = static_cast<int32_t>(target);
-                inst.is_store = true;
-                uint8_t si = 0;
-                for (uint8_t i = 0; i < 4 && si < 3; ++i)
-                {
-                    if (bit(w0, i))
-                    {
-                        const uint8_t slot = compr ? static_cast<uint8_t>(i / 2) : i;
-                        inst.src[si++] = Operand::makeVgpr(static_cast<uint8_t>((w1 >> (8u * slot)) & 0xFFu), 1);
-                    }
-                }
-                inst.src_count = si;
+                decodeExp(inst, w0, w1);
                 break;
-            }
             }
 
             return inst;

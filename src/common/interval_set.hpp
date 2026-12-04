@@ -136,6 +136,33 @@ namespace ame
             return it != map_.end() && it->first < end;
         }
 
+        // How much of [start, end) the set covers.
+        uint64_t coveredLength(uint64_t start, uint64_t end) const noexcept
+        {
+            uint64_t covered = 0;
+            if (end <= start)
+            {
+                return covered;
+            }
+            for (auto it = firstEndingAfter(map_, start); it != map_.end() && it->first < end; ++it)
+            {
+                covered += std::min(it->second, end) - std::max(it->first, start);
+            }
+            return covered;
+        }
+
+        // The end of the interval holding `addr`, or `addr` when none does.
+        uint64_t endOfIntervalAt(uint64_t addr) const noexcept
+        {
+            auto it = map_.upper_bound(addr);
+            if (it == map_.begin())
+            {
+                return addr;
+            }
+            --it;
+            return it->second > addr ? it->second : addr;
+        }
+
         // Appends the parts of the set inside [start, end), in order.
         void intersect(uint64_t start, uint64_t end, std::vector<Interval>& out) const
         {

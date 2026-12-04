@@ -129,81 +129,6 @@ namespace ame::shader::tir
             }
         }
 
-        struct Dominators
-        {
-            std::vector<uint32_t> rpo{};
-            std::vector<uint32_t> rpo_index{};
-            std::vector<uint32_t> idom{};
-            std::vector<std::vector<uint32_t>> children{};
-
-            explicit Dominators(const Function& fn)
-            {
-                const auto n = static_cast<uint32_t>(fn.blocks.size());
-                rpo_index.assign(n, kNone);
-                idom.assign(n, kNone);
-                children.assign(n, {});
-                if (n == 0u) return;
-                std::vector<uint8_t> seen(n, 0u);
-                std::vector<std::pair<uint32_t, uint32_t>> stack{{0u, 0u}};
-                seen[0] = 1u;
-                std::vector<uint32_t> post;
-                while (!stack.empty())
-                {
-                    auto& [u, i] = stack.back();
-                    if (i < 2u)
-                    {
-                        const uint32_t s = fn.blocks[u].succ[i++];
-                        if (s != kNone && seen[s] == 0u)
-                        {
-                            seen[s] = 1u;
-                            stack.emplace_back(s, 0u);
-                        }
-                        continue;
-                    }
-                    post.push_back(u);
-                    stack.pop_back();
-                }
-                rpo.assign(post.rbegin(), post.rend());
-                for (uint32_t i = 0; i < rpo.size(); ++i) rpo_index[rpo[i]] = i;
-                idom[0] = 0;
-                bool changed = true;
-                while (changed)
-                {
-                    changed = false;
-                    for (size_t k = 1; k < rpo.size(); ++k)
-                    {
-                        const uint32_t b = rpo[k];
-                        uint32_t nd = kNone;
-                        for (const uint32_t p : fn.blocks[b].preds)
-                        {
-                            if (rpo_index[p] == kNone || idom[p] == kNone) continue;
-                            nd = (nd == kNone) ? p : intersect(p, nd);
-                        }
-                        if (nd != idom[b])
-                        {
-                            idom[b] = nd;
-                            changed = true;
-                        }
-                    }
-                }
-                for (size_t k = 1; k < rpo.size(); ++k)
-                {
-                    const uint32_t b = rpo[k];
-                    if (idom[b] != kNone) children[idom[b]].push_back(b);
-                }
-            }
-
-            uint32_t intersect(uint32_t a, uint32_t b) const
-            {
-                while (a != b)
-                {
-                    while (rpo_index[a] > rpo_index[b]) a = idom[a];
-                    while (rpo_index[b] > rpo_index[a]) b = idom[b];
-                }
-                return a;
-            }
-        };
-
         class Simplifier
         {
         public:
@@ -326,6 +251,7 @@ namespace ame::shader::tir
                 case Op::spv:
                 case Op::glsl:
                 case Op::mul_legacy:
+                case Op::rdna_f32:
                     u = in.op != Op::spv || isPureSpvOp(in.a);
                     for (const uint32_t o : in.operands) u = u && isUniform(o, depth + 1);
                     break;
@@ -334,7 +260,10 @@ namespace ame::shader::tir
                     break;
                 case Op::buf_load:
                 case Op::guest_load:
-                    // A scalar load: the same address read by every lane (its predicate is the constant true).
+                case Op::typed_load:
+                    // A scalar load: the same address read by every lane (its predicate is the constant true). A
+                    // typed buffer read through a VGPR index that every lane holds (buffer_load_format_x of an
+                    // SGPR copy, read back with v_readfirstlane_b32) is one too.
                     u = true;
                     for (const uint32_t o : in.operands) u = u && isUniform(o, depth + 1);
                     break;
@@ -345,15 +274,16 @@ namespace ame::shader::tir
                 return u;
             }
 
-            uint32_t maskBitOf(uint32_t before, uint32_t word, uint32_t lane)
+            // A ballot gives a lane its own condition only from the word of the lane's half (mask_bit's a).
+            uint32_t maskBitOf(uint32_t before, uint32_t word, uint32_t lane, uint32_t half)
             {
                 if (const auto kw = k(word))
                 {
                     if (*kw == 0u) return fn_.constB1(false);
                     if (*kw == 0xFFFFFFFFu) return fn_.constB1(true);
                 }
-                if (fn_.at(word).op == Op::ballot) return fn_.at(word).operands[0];
-                return insertBefore(before, Op::mask_bit, kB1, {word, lane});
+                if (fn_.at(word).op == Op::ballot && fn_.at(word).a == half) return fn_.at(word).operands[0];
+                return insertBefore(before, Op::mask_bit, kB1, {word, lane}, half);
             }
 
             // This lane's bit of a mask word: a ballot's own condition, and bit logic becomes b1 logic.
@@ -362,13 +292,14 @@ namespace ame::shader::tir
                 const Inst& in = fn_.at(v);
                 const uint32_t w = in.operands[0];
                 const uint32_t lane = in.operands[1];
+                const uint32_t half = in.a;
                 if (const auto kw = k(w); kw && (*kw == 0u || *kw == 0xFFFFFFFFu))
                 {
                     replace(v, fn_.constB1(*kw != 0u));
                     return;
                 }
                 const Inst& wi = fn_.at(w);
-                if (wi.op == Op::ballot)
+                if (wi.op == Op::ballot && wi.a == half)
                 {
                     replace(v, wi.operands[0]);
                     return;
@@ -385,19 +316,19 @@ namespace ame::shader::tir
                     const uint32_t opc = wi.a == spv::OpBitwiseAnd ? spv::OpLogicalAnd
                                          : wi.a == spv::OpBitwiseOr ? spv::OpLogicalOr
                                                                     : spv::OpLogicalNotEqual;
-                    const uint32_t bx = maskBitOf(v, x, lane);
-                    const uint32_t by = maskBitOf(v, y, lane);
+                    const uint32_t bx = maskBitOf(v, x, lane, half);
+                    const uint32_t by = maskBitOf(v, y, lane, half);
                     replace(v, insertBefore(v, Op::spv, kB1, {bx, by}, opc));
                     return;
                 }
                 case spv::OpNot:
-                    replace(v, notOf(v, maskBitOf(v, wi.operands[0], lane)));
+                    replace(v, notOf(v, maskBitOf(v, wi.operands[0], lane, half)));
                     return;
                 case spv::OpSelect:
                 {
                     const uint32_t c = wi.operands[0];
-                    const uint32_t bt = maskBitOf(v, wi.operands[1], lane);
-                    const uint32_t bf = maskBitOf(v, wi.operands[2], lane);
+                    const uint32_t bt = maskBitOf(v, wi.operands[1], lane, half);
+                    const uint32_t bf = maskBitOf(v, wi.operands[2], lane, half);
                     replace(v, insertBefore(v, Op::spv, kB1, {c, bt, bf}, spv::OpSelect));
                     return;
                 }
@@ -506,7 +437,9 @@ namespace ame::shader::tir
                 auto& list = fn_.blocks[block].insts;
                 list.insert(list.begin(), phi);
                 size_t at = 0;
-                while (at < list.size() && fn_.at(list[at]).op == Op::phi) ++at;
+                // Phis this pass already replaced stay in the list as nops until the sweep; the select goes after
+                // all of them, since the backend's phi copies stop at the first non-phi.
+                while (at < list.size() && (fn_.at(list[at]).op == Op::phi || fn_.at(list[at]).op == Op::nop)) ++at;
                 const uint32_t sel = fn_.add(Op::spv, t, kNone, {phi, k1, k2}, spv::OpSelect);
                 fn_.at(sel).block = block;
                 list.insert(list.begin() + static_cast<std::ptrdiff_t>(at), sel);
@@ -1345,6 +1278,7 @@ namespace ame::shader::tir
             case Op::spv: return isPureSpvOp(in.a);
             case Op::glsl:
             case Op::mul_legacy:
+            case Op::rdna_f32:
             case Op::user_data:
             case Op::vertex_id:
             case Op::instance_id:
@@ -1369,10 +1303,9 @@ namespace ame::shader::tir
             case Op::shuffle:
             case Op::reduce:
                 return true; // keyed by block below: the invocations active in one block are the same
-            case Op::guest_load:
+            case Op::guest_load: return (in.b & kGuestCoherent) == 0u; // keyed by memory version below
             case Op::buf_load:
-            case Op::typed_load:
-                return true; // keyed by memory version below
+            case Op::typed_load: return (in.d & kCoherentRead) == 0u;
             default:
                 return false;
             }
@@ -1466,6 +1399,413 @@ namespace ame::shader::tir
         fn.compact();
         return any;
     }
+
+    namespace
+    {
+        // Operand 0 of these is the predicate: their access or effect, and any operand they read, is only where it
+        // holds (the backend branches around them).
+        bool guardedAccess(Op op) noexcept
+        {
+            switch (op)
+            {
+            case Op::buf_load:
+            case Op::lds_load:
+            case Op::guest_load:
+            case Op::bvh:
+            case Op::buf_store:
+            case Op::buf_atomic:
+            case Op::image:
+            case Op::output:
+            case Op::lds_store:
+            case Op::lds_atomic:
+            case Op::guest_store:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        // Operand i of `in` is (part of) the address of its memory access.
+        bool addressOperand(const Inst& in, uint32_t i) noexcept
+        {
+            const size_t n = in.operands.size();
+            switch (in.op)
+            {
+            case Op::buf_load: return i == 1u || i == 2u;
+            case Op::buf_store: return i == 1u || i == 3u;
+            case Op::buf_atomic: return i == 1u || i == 4u;
+            case Op::lds_load:
+            case Op::lds_store:
+            case Op::lds_atomic: return i == 1u;
+            case Op::guest_load:
+            case Op::guest_store: return i >= 1u && i <= 4u;
+            case Op::typed_load: return i >= 1u && i < n;
+            case Op::typed_store: return (i >= 1u && i <= 3u) || (n > 8u && i == 8u);
+            default: return false;
+            }
+        }
+
+        // Where a value is read: in no execution (never), in any, or only in executions where each of a few b1
+        // values holds, the instances of them current where the value is defined.
+        struct Demand
+        {
+            static constexpr size_t kMax = 6u;
+            bool never{true};
+            uint8_t n{0};
+            std::array<uint32_t, kMax> facts{};
+
+            static Demand always() noexcept { return Demand{false, 0u, {}}; }
+            bool isAlways() const noexcept { return !never && n == 0u; }
+            bool operator==(const Demand& o) const noexcept
+            {
+                return never == o.never && n == o.n && std::equal(facts.begin(), facts.begin() + n, o.facts.begin());
+            }
+            void add(uint32_t f) noexcept
+            {
+                if (n == kMax || std::find(facts.begin(), facts.begin() + n, f) != facts.begin() + n) return;
+                facts[n++] = f;
+            }
+        };
+
+        // A select whose result is read only where its condition holds is its true side there. Demand follows uses
+        // back from effects, branch conditions and wave operations, which read their operands wherever they run:
+        // where the conditions of the branches into their block hold. The false side of a select is not read where
+        // the condition holds, the true side only there, and an effect reads its operands where its predicate
+        // holds.
+        class SelectDemand
+        {
+        public:
+            explicit SelectDemand(Function& fn) : fn_(fn), dom_(fn)
+            {
+                pos_.assign(fn.insts.size(), 0u);
+                block_.assign(fn.insts.size(), kNone);
+                block_facts_.assign(fn.blocks.size(), {});
+                for (const uint32_t b : dom_.rpo)
+                {
+                    uint32_t i = 0;
+                    for (const uint32_t v : fn.blocks[b].insts)
+                    {
+                        pos_[v] = i++;
+                        block_[v] = b;
+                    }
+                    // The branch into a block with one predecessor decides its condition for every block the
+                    // block dominates (nearest first).
+                    if (b == 0u) continue;
+                    auto& facts = block_facts_[b];
+                    const auto& preds = fn.blocks[b].preds;
+                    if (preds.size() == 1u)
+                    {
+                        const Block& p = fn.blocks[preds[0]];
+                        if (p.succ[1] != kNone && p.succ[0] != p.succ[1] && !fn.isConstant(p.cond))
+                        {
+                            if (p.succ[0] == b) facts.push_back(p.cond);
+                            else if (const Inst& c = fn.at(p.cond); isSpv(c, spv::OpLogicalNot)) facts.push_back(c.operands[0]);
+                        }
+                    }
+                    for (const uint32_t f : block_facts_[dom_.idom[b]])
+                    {
+                        if (facts.size() == Demand::kMax) break;
+                        facts.push_back(f);
+                    }
+                }
+            }
+
+            bool run()
+            {
+                const size_t n = fn_.insts.size();
+                std::vector<std::vector<std::pair<uint32_t, uint32_t>>> uses(n);
+                std::unordered_map<uint32_t, std::vector<uint32_t>> cond_of;
+                std::vector<uint32_t> work;
+                bool selects = false;
+                for (const uint32_t b : dom_.rpo)
+                {
+                    const Block& blk = fn_.blocks[b];
+                    if (blk.succ[1] != kNone && blk.cond != 0u && block_[blk.cond] != kNone) cond_of[blk.cond].push_back(b);
+                    for (const uint32_t v : blk.insts)
+                    {
+                        const Inst& in = fn_.at(v);
+                        selects = selects || isSpv(in, spv::OpSelect);
+                        for (uint32_t i = 0; i < in.operands.size(); ++i)
+                        {
+                            if (block_[in.operands[i]] != kNone) uses[in.operands[i]].emplace_back(v, i);
+                        }
+                        work.push_back(v);
+                    }
+                }
+                if (!selects) return false;
+                demand_.assign(n, Demand{});
+                std::vector<uint8_t> queued(n, 1u);
+                // Each update weakens a demand; the bound only guards against a cycle of equivalent fact lists.
+                size_t budget = 64u * work.size() + 1024u;
+                while (!work.empty())
+                {
+                    if (budget-- == 0u) return false;
+                    const uint32_t x = work.back();
+                    work.pop_back();
+                    queued[x] = 0u;
+                    Demand d = demand_[x];
+                    if (const auto it = cond_of.find(x); it != cond_of.end())
+                    {
+                        for (const uint32_t b : it->second) d = join(d, transfer(Demand::always(), x, b));
+                    }
+                    for (const auto& [u, i] : uses[x])
+                    {
+                        if (d.isAlways()) break;
+                        d = join(d, contribution(x, u, i));
+                    }
+                    if (d == demand_[x]) continue;
+                    demand_[x] = d;
+                    for (const uint32_t o : fn_.at(x).operands)
+                    {
+                        if (block_[o] != kNone && queued[o] == 0u)
+                        {
+                            queued[o] = 1u;
+                            work.push_back(o);
+                        }
+                    }
+                }
+                const std::vector<uint8_t> address = fn_.keep_address_selects ? addressValues() : std::vector<uint8_t>{};
+                std::unordered_map<uint32_t, uint32_t> to;
+                for (const uint32_t b : dom_.rpo)
+                {
+                    for (const uint32_t v : fn_.blocks[b].insts)
+                    {
+                        const Inst& in = fn_.at(v);
+                        const Demand& d = demand_[v];
+                        if (isSpv(in, spv::OpSelect) && fn_.at(in.operands[0]).type == kB1 && !d.never &&
+                            (address.empty() || address[v] == 0u) && holds(d, in.operands[0]))
+                        {
+                            to.emplace(v, in.operands[1]);
+                        }
+                    }
+                }
+                if (to.empty()) return false;
+                auto resolve = [&](uint32_t v) {
+                    for (auto it = to.find(v); it != to.end(); it = to.find(v)) v = it->second;
+                    return v;
+                };
+                for (const uint32_t b : dom_.rpo)
+                {
+                    for (const uint32_t v : fn_.blocks[b].insts)
+                    {
+                        for (uint32_t& o : fn_.at(v).operands) o = resolve(o);
+                    }
+                    if (fn_.blocks[b].cond != 0u) fn_.blocks[b].cond = resolve(fn_.blocks[b].cond);
+                }
+                for (const auto& [v, _] : to)
+                {
+                    fn_.at(v).op = Op::nop;
+                    fn_.at(v).operands.clear();
+                }
+                fn_.compact();
+                return true;
+            }
+
+        private:
+            static constexpr int kDepth = 8;
+
+            // Values a memory access computes its address from (Function::keep_address_selects): its address
+            // operands and the pure instructions that compute them.
+            std::vector<uint8_t> addressValues() const
+            {
+                std::vector<uint8_t> address(fn_.insts.size(), 0u);
+                std::vector<uint32_t> work;
+                auto mark = [&](uint32_t v) {
+                    if (block_[v] == kNone || address[v] != 0u) return;
+                    address[v] = 1u;
+                    work.push_back(v);
+                };
+                for (const uint32_t b : dom_.rpo)
+                {
+                    for (const uint32_t v : fn_.blocks[b].insts)
+                    {
+                        const Inst& in = fn_.at(v);
+                        for (uint32_t i = 0; i < in.operands.size(); ++i)
+                        {
+                            if (addressOperand(in, i)) mark(in.operands[i]);
+                        }
+                    }
+                }
+                while (!work.empty())
+                {
+                    const Inst& in = fn_.at(work.back());
+                    work.pop_back();
+                    if (in.op == Op::phi || hasSideEffects(in)) continue;
+                    if (in.op == Op::spv && !isPureSpvOp(in.a)) continue;
+                    for (const uint32_t o : in.operands) mark(o);
+                }
+                return address;
+            }
+
+            // `a` holding means `b` holds.
+            bool implies(uint32_t a, uint32_t b, int depth = 0) const
+            {
+                if (a == b) return true;
+                if (const auto k = fn_.constBits(b); k && *k != 0u) return true;
+                if (const auto k = fn_.constBits(a); k && *k == 0u) return true;
+                if (depth > kDepth) return false;
+                const Inst& ia = fn_.at(a);
+                const Inst& ib = fn_.at(b);
+                if (isSpv(ib, spv::OpLogicalAnd))
+                {
+                    return implies(a, ib.operands[0], depth + 1) && implies(a, ib.operands[1], depth + 1);
+                }
+                if (isSpv(ia, spv::OpLogicalAnd))
+                {
+                    return implies(ia.operands[0], b, depth + 1) || implies(ia.operands[1], b, depth + 1);
+                }
+                if (isSpv(ia, spv::OpLogicalOr))
+                {
+                    return implies(ia.operands[0], b, depth + 1) && implies(ia.operands[1], b, depth + 1);
+                }
+                if (isSpv(ib, spv::OpLogicalOr))
+                {
+                    return implies(a, ib.operands[0], depth + 1) || implies(a, ib.operands[1], depth + 1);
+                }
+                return false;
+            }
+
+            // Wherever `d` reads, `c` holds.
+            bool holds(const Demand& d, uint32_t c, int depth = 0) const
+            {
+                if (d.never) return true;
+                if (const Inst& ic = fn_.at(c); depth < kDepth && isSpv(ic, spv::OpLogicalAnd))
+                {
+                    return holds(d, ic.operands[0], depth + 1) && holds(d, ic.operands[1], depth + 1);
+                }
+                for (uint8_t k = 0; k < d.n; ++k)
+                {
+                    if (implies(d.facts[k], c)) return true;
+                }
+                return false;
+            }
+
+            // The facts both demands have.
+            Demand join(const Demand& a, const Demand& b) const
+            {
+                if (a.never || a == b) return b;
+                if (b.never) return a;
+                Demand r = Demand::always();
+                for (uint8_t k = 0; k < a.n; ++k)
+                {
+                    if (holds(b, a.facts[k])) r.add(a.facts[k]);
+                }
+                for (uint8_t k = 0; k < b.n; ++k)
+                {
+                    if (holds(a, b.facts[k])) r.add(b.facts[k]);
+                }
+                return r;
+            }
+
+            // The instance of condition `c` current at `x` is the one current at every use of `x` when its
+            // definition dominates x's: a path from x through c to a use that does not pass x again would reach
+            // the use without passing x.
+            bool dominatesDef(uint32_t c, uint32_t x) const
+            {
+                const uint32_t bc = block_[c];
+                if (bc == kNone) return false;
+                const uint32_t bx = block_[x];
+                if (bc != bx) return dom_.dominates(bc, bx);
+                return pos_[c] < pos_[x] || (fn_.at(c).op == Op::phi && fn_.at(x).op == Op::phi);
+            }
+
+            // Fact `c` of a use, as facts of `x`: itself, or the parts of an `and` defined before x (EXEC narrowed
+            // by a later compare holds only where the EXEC x was written under holds).
+            void addFact(Demand& d, uint32_t c, uint32_t x, int depth = 0) const
+            {
+                if (const auto k = fn_.constBits(c))
+                {
+                    if (*k == 0u) d = Demand{};
+                    return;
+                }
+                if (dominatesDef(c, x))
+                {
+                    d.add(c);
+                    return;
+                }
+                if (const Inst& in = fn_.at(c); depth < kDepth && isSpv(in, spv::OpLogicalAnd))
+                {
+                    addFact(d, in.operands[0], x, depth + 1);
+                    if (!d.never) addFact(d, in.operands[1], x, depth + 1);
+                }
+            }
+
+            // Demand `d` of a use in block `at` (with `extra` holding there too, if nonzero), as a demand of `x`.
+            Demand transfer(const Demand& d, uint32_t x, uint32_t at, uint32_t extra = 0u) const
+            {
+                if (d.never) return d;
+                Demand r = Demand::always();
+                if (extra != 0u) addFact(r, extra, x);
+                for (uint8_t k = 0; k < d.n && !r.never; ++k) addFact(r, d.facts[k], x);
+                for (const uint32_t f : block_facts_[at])
+                {
+                    if (r.never) break;
+                    addFact(r, f, x);
+                }
+                return r;
+            }
+
+            Demand contribution(uint32_t x, uint32_t u, uint32_t i) const
+            {
+                const Inst& in = fn_.at(u);
+                const Demand& d = demand_[u];
+                if (d.never && !hasSideEffects(in)) return d;
+                const uint32_t at = block_[u];
+                switch (in.op)
+                {
+                case Op::phi:
+                {
+                    // Read at the end of the predecessor. A b1 phi of the phi's block holds the instance its block
+                    // entry makes, not the one current where the predecessor branches.
+                    Demand r = d;
+                    r.n = 0;
+                    for (uint8_t k = 0; k < d.n; ++k)
+                    {
+                        if (block_[d.facts[k]] != at) r.add(d.facts[k]);
+                    }
+                    return transfer(r, x, fn_.blocks[at].preds[i]);
+                }
+                case Op::glsl:
+                case Op::mul_legacy:
+                case Op::rdna_f32:
+                case Op::retype:
+                case Op::composite:
+                case Op::mask_bit:
+                    return transfer(d, x, at);
+                case Op::spv:
+                    if (in.a == spv::OpSelect && i != 0u && fn_.at(in.operands[0]).type == kB1)
+                    {
+                        // The false side is read only where the condition does not hold.
+                        if (i == 2u) return holds(d, in.operands[0]) ? Demand{} : transfer(d, x, at);
+                        return transfer(d, x, at, in.operands[0]);
+                    }
+                    if (isPureSpvOp(in.a)) return transfer(d, x, at);
+                    break;
+                case Op::image:
+                    // Implicit derivatives read the coordinates of the other invocations of the quad (which run
+                    // the block as well).
+                    if (fn_.images[in.a].implicit_lod || fn_.derivatives) return transfer(Demand::always(), x, at);
+                    break;
+                default:
+                    break;
+                }
+                // A memory access is made wherever it runs and its predicate holds, whether its result is read or
+                // not: an address is read there (a select may keep it in bounds where the result is not used).
+                if (guardedAccess(in.op) && i != 0u) return transfer(Demand::always(), x, at, in.operands[0]);
+                // Wave operations read the operand of every invocation running them, which reached the block too.
+                return transfer(Demand::always(), x, at);
+            }
+
+            Function& fn_;
+            const Dominators dom_;
+            std::vector<uint32_t> pos_{};
+            std::vector<uint32_t> block_{};
+            std::vector<std::vector<uint32_t>> block_facts_{};
+            std::vector<Demand> demand_{};
+        };
+    } // namespace
+
+    bool foldUnreadSelectSides(Function& fn) { return SelectDemand(fn).run(); }
 
     bool eliminateDeadCode(Function& fn)
     {
@@ -1580,6 +1920,7 @@ namespace ame::shader::tir
             if (changed) simplify(fn);
             if (!changed) break;
         }
+        if (foldUnreadSelectSides(fn)) simplify(fn);
         valueNumber(fn);
         simplify(fn);
         eliminateDeadCode(fn);

@@ -1,5 +1,6 @@
 #include "xbox/d3d12/aftermath.hpp"
 
+#include "common/config.hpp"
 #include "common/log.hpp"
 #include "platform/host_library.hpp"
 
@@ -107,8 +108,8 @@ namespace ame::xbox::d3d12
     bool aftermathEnable()
     {
         State& s = aftermath();
-        const char* lib_path = std::getenv("AME_AFTERMATH");
-        if (!lib_path || !*lib_path || s.enabled.load())
+        const char* lib_path = ame::config().debug.aftermath.c_str();
+        if (!*lib_path || s.enabled.load())
         {
             return s.enabled.load();
         }
@@ -130,8 +131,7 @@ namespace ame::xbox::d3d12
             AME_LOG_WARN("d3d12_xs", "Aftermath: %s has no GFSDK_Aftermath_EnableGpuCrashDumps", lib_path);
             return false;
         }
-        const char* dir = std::getenv("AME_AFTERMATH_DIR");
-        s.dir = dir && *dir ? std::filesystem::path(dir) : std::filesystem::path("scratch") / "aftermath";
+        s.dir = ame::config().debug.aftermath_dir;
         std::error_code ec;
         std::filesystem::create_directories(s.dir, ec);
         // Debug information only for the shaders a dump names: the title creates tens of thousands.
@@ -175,18 +175,13 @@ namespace ame::xbox::d3d12
         }
         // AME_AFTERMATH_SAVE=<program hash>[,...]: also keep those modules, as <Aftermath hash>.spv, for the dump
         // decoder to map a faulting PC back to the SPIR-V.
-        if (const char* save = std::getenv("AME_AFTERMATH_SAVE"); save != nullptr && save[0] != '\0')
+        if (ame::config().debug.aftermath_save.contains(program_hash))
         {
-            char hex[17];
-            std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(program_hash));
-            if (std::strstr(save, hex) != nullptr)
+            const std::string path = (s.dir / (std::to_string(hash) + ".spv")).string();
+            if (std::FILE* f = std::fopen(path.c_str(), "wb"))
             {
-                const std::string path = (s.dir / (std::to_string(hash) + ".spv")).string();
-                if (std::FILE* f = std::fopen(path.c_str(), "wb"))
-                {
-                    std::fwrite(spirv.data(), sizeof(uint32_t), spirv.size(), f);
-                    std::fclose(f);
-                }
+                std::fwrite(spirv.data(), sizeof(uint32_t), spirv.size(), f);
+                std::fclose(f);
             }
         }
         std::lock_guard lock(s.shaders_mutex);

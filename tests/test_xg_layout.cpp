@@ -6,6 +6,7 @@
 //
 // Usage: test_xg_layout <sysroot/Windows/System32/ntdll.dll>. Skips without sysroot or native execution.
 
+#include "check.hpp"
 #include "nt/ldr.hpp"
 #include "nt/runtime.hpp"
 #include "platform/native_exec.hpp"
@@ -25,18 +26,6 @@ namespace
 {
     namespace d3d = ame::xbox::d3d12;
     namespace xg = ame::xbox::d3d12::xg;
-
-    int g_failures = 0;
-
-#define CHECK(cond)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(cond))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);                                     \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (0)
 
     template <class Ret, class... Args>
     Ret callWin64(uint64_t fn_va, Args... args) noexcept

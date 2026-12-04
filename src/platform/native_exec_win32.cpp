@@ -63,6 +63,29 @@ namespace ame::platform
         return false;
     }
 
+    void describeHostAddress(uint64_t pc, char* out, size_t size) noexcept
+    {
+        HMODULE module = nullptr;
+        char path[MAX_PATH]{};
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCSTR>(pc), &module) ||
+            GetModuleFileNameA(module, path, MAX_PATH) == 0)
+        {
+            _snprintf_s(out, size, _TRUNCATE, "0x%llX (no module)", static_cast<unsigned long long>(pc));
+            return;
+        }
+        const char* name = path;
+        for (const char* c = path; *c != 0; ++c)
+        {
+            if (*c == '\\' || *c == '/')
+            {
+                name = c + 1;
+            }
+        }
+        _snprintf_s(out, size, _TRUNCATE, "%s+0x%llX", name,
+                    static_cast<unsigned long long>(pc - reinterpret_cast<uint64_t>(module)));
+    }
+
     bool getCurrentThreadStackBounds(uint64_t& stack_base, uint64_t& stack_limit) noexcept
     {
         ULONG_PTR low = 0;

@@ -57,6 +57,20 @@ namespace ame::shader
 
     constexpr bool isIntKind(NumKind k) noexcept { return k == NumKind::uint || k == NumKind::sint; }
 
+    // f32 VALU operations whose NaN, infinity or range rules SPIR-V leaves undefined or differ from RDNA2's (with
+    // IEEE_MODE and DX10_CLAMP set). TIR keeps them as Op::rdna_f32 until the backend.
+    enum class RdnaF32 : uint8_t
+    {
+        min,         // v_min_f32 (a, b)
+        max,         // v_max_f32 (a, b)
+        med3,        // v_med3_f32 (a, b, c)
+        fract,       // v_fract_f32 (a)
+        cvt_flr_i32, // v_cvt_flr_i32_f32 (a) -> u32
+        cvt_rpi_i32, // v_cvt_rpi_i32_f32 (a) -> u32
+        mul_legacy,  // v_mul_legacy_f32 (a, b)
+        fma_legacy,  // v_fma_legacy_f32, v_fmac_legacy_f32 (a, b, c)
+    };
+
     class SpirvModule
     {
     protected:
@@ -129,6 +143,8 @@ namespace ame::shader
 
         uint32_t coherentSsboStruct(bool read_only);
 
+        void decorateDescriptor(uint32_t var, uint32_t binding, ResourceKind kind, bool is_array);
+
         void emitDescriptorVariables();
 
         uint32_t emitUnop(uint16_t op, uint32_t ty, uint32_t a);
@@ -156,8 +172,11 @@ namespace ame::shader
             uint32_t var{0};
             uint32_t array_index{0}; // 0 = not a descriptor array
             bool non_uniform{false};
-            bool uses_heap_typed_table{false};
+            bool uses_heap_typed_table{false}; // the entries below are in the heap typed table
             uint32_t table_entry{0}; // typed buffer table entry of a runtime-stride binding (0 = none)
+            // Typed buffer table entry whose word 3 every address adds (ResourceBinding::offset_entry; 0 = none).
+            uint32_t offset_entry{0};
+            uint32_t binding{UINT32_MAX}; // the plan's binding (bufferView); UINT32_MAX when not known
         };
 
         uint32_t bindlessIndirVar(bool is_sampler) const;
@@ -167,6 +186,10 @@ namespace ame::shader
         void requireNonUniformCap(ResourceKind k);
 
         uint32_t bufPtr(const BufRef& b, uint32_t dword_idx);
+
+        // A storage-buffer variable aliasing `binding` as `T data[]` (a runtime array of such blocks for a bindless
+        // array), one per element type; 0 when the binding is no storage buffer.
+        uint32_t bufferView(uint32_t binding, uint32_t elem_ty, uint32_t elem_bytes);
 
         uint32_t u64Type();
 
@@ -185,6 +208,12 @@ namespace ame::shader
         uint32_t addressTableWord(uint32_t table_var, uint32_t idx);
 
         uint32_t emitTranslateGuestAddress(uint32_t va, uint32_t bytes);
+
+        uint32_t emitTranslateGuestDword(uint32_t va);
+
+        uint32_t emitAddressLookup(uint32_t binding, const char* name, bool count_misses, bool cached, size_t* control_word);
+
+        uint32_t emitAccelerationStructureAddress(uint32_t va);
 
         uint32_t makeVector(uint32_t scalar_ty, const std::vector<uint32_t>& comps);
 
@@ -205,9 +234,13 @@ namespace ame::shader
         uint32_t emitIsFloatFormat(uint32_t fmt);
 
         uint32_t beginHelperFunction(const char* name, uint32_t ret, uint32_t params, std::vector<uint32_t>& args,
-                                       std::vector<uint32_t>& saved_body);
+                                       std::vector<uint32_t>& saved_body, uint32_t param_ty = 0u);
 
-        void endHelperFunction(std::vector<uint32_t>& saved_body);
+        // `always_inline`: the function is left to the driver to inline even where the large helpers are not.
+        void endHelperFunction(std::vector<uint32_t>& saved_body, bool always_inline = false);
+
+        // One RdnaF32 operation: min / max inline, the rest as a call to a small function per operation.
+        uint32_t emitRdnaF32(RdnaF32 op, std::initializer_list<uint32_t> args);
 
         template <class Each>
         void emitFormatSwitch(uint32_t selector, Each&& each);
@@ -222,9 +255,61 @@ namespace ame::shader
         // Read-modify-write of `bytes` (1 or 2) bytes at `byte_addr` in the dword `ptr` points to, as two atomics.
         void emitSubdwordStore(uint32_t ptr, uint32_t scope, uint32_t byte_addr, uint32_t val, uint32_t bytes);
 
-        // The ray intersection unit (image_bvh_intersect_ray): bvh_intersect(uvec4 T#, u64 node, f32 extent, vec3
-        // origin, vec3 dir, vec3 inv_dir) -> uvec4, emitted once per module, and its arithmetic.
+        // The low `bytes` (1 or 2) bytes of `val` at byte address `addr` (of type `addr_ty`, u32 or u64) as native
+        // 8- and 16-bit stores (TargetFeatures::narrow_stores); `ptr(elem_ty, elem_addr)` makes the pointer to the
+        // element of `elem_ty` at `elem_addr`. A short at an odd address is stored as its two bytes, as the
+        // hardware's unaligned mode writes it.
+        void emitNarrowStore(uint32_t addr_ty, uint32_t addr, uint32_t val, uint32_t bytes,
+                             const std::function<uint32_t(uint32_t, uint32_t)>& ptr);
+
+        // The low `bytes` (1 or 2) bytes of `val` at `byte_addr` in buffer `b`, whose dword is `dword_idx`: native
+        // stores through a view of the binding where the target has them, otherwise emitSubdwordStore.
+        void emitBufferSubdwordStore(const BufRef& b, uint32_t byte_addr, uint32_t dword_idx, uint32_t val,
+                                     uint32_t bytes);
+
+        // The ray intersection unit (image_bvh_intersect_ray) in software, spirv_softbvh.cpp: bvh_intersect(uvec4 T#,
+        // u64 node, f32 extent, vec3 origin, vec3 dir, vec3 inv_dir) -> uvec4, emitted once per module.
+        struct BvhDescriptor
+        {
+            uint32_t base{0}; // u64 byte address
+            uint32_t grow_ulps{0};
+            uint32_t sort{0};
+            uint32_t size{0}; // u64 node count - 1
+            uint32_t return_ij{0};
+        };
+        struct BvhNode
+        {
+            uint32_t kind{0};
+            uint32_t addr{0}; // u64 guest address of the node's first 64 bytes
+            uint32_t is_tri{0};
+            uint32_t box32{0};
+            uint32_t in_range{0};
+        };
+        // The ray in the triangle test's frame, whose z is the largest direction axis.
+        struct BvhFrame
+        {
+            uint32_t y_largest{0};
+            uint32_t z_largest{0};
+            std::array<uint32_t, 3> org{};
+            std::array<uint32_t, 3> dir{};
+        };
+        struct BvhTriangleEdges
+        {
+            std::array<uint32_t, 3> edge{};
+            std::array<uint32_t, 3> weighted{}; // edge * dir.z: the barycentric numerators
+            uint32_t num{0};
+            uint32_t den{0};
+        };
+        using BvhVec3 = std::array<uint32_t, 3>;
+        using BvhWords = std::array<uint32_t, 32>;
+        using BvhResult = std::array<uint32_t, 4>;
         uint32_t emitBvhFunction();
+        BvhDescriptor bvhDecodeDescriptor(const std::array<uint32_t, 4>& t);
+        BvhNode bvhDecodeNode(uint32_t node, const BvhDescriptor& desc);
+        uint32_t bvhRayValid(uint32_t extent, const BvhVec3& org, const BvhVec3& dir, const BvhVec3& inv);
+        BvhResult bvhMissResult(uint32_t is_tri, uint32_t return_ij);
+        void bvhFetchHalf(uint32_t va, uint32_t ptr_ty, const BvhWords& word_vars, uint32_t first);
+        void bvhStoreResult(const BvhResult& vars, const BvhResult& vals);
         uint32_t bvhNc(uint32_t id);
         uint32_t bvhCmp(uint16_t op, uint32_t a, uint32_t b);
         uint32_t bvhBits(uint32_t f);
@@ -240,12 +325,23 @@ namespace ame::shader
         uint32_t bvhAnd(uint32_t a, uint32_t b);
         uint32_t bvhOr(uint32_t a, uint32_t b);
         uint32_t bvhNot(uint32_t a);
-        std::array<uint32_t, 4> bvhBox(const std::array<uint32_t, 32>& w, uint32_t box32, uint32_t valid, uint32_t extent,
-                                       const std::array<uint32_t, 3>& org, const std::array<uint32_t, 3>& inv,
-                                       uint32_t grow_ulps, uint32_t sort);
-        std::array<uint32_t, 4> bvhTriangle(const std::array<uint32_t, 32>& w, uint32_t kind, uint32_t valid,
-                                            const std::array<uint32_t, 3>& org_in, const std::array<uint32_t, 3>& dir_in,
-                                            uint32_t return_ij);
+        std::pair<uint32_t, uint32_t> bvhSlab(uint32_t lo, uint32_t hi, uint32_t org, uint32_t inv);
+        std::pair<uint32_t, uint32_t> bvhBoxChild(const BvhWords& w, uint32_t c, uint32_t box32, uint32_t valid,
+                                                  uint32_t ext_grown, const BvhVec3& org, const BvhVec3& inv,
+                                                  uint32_t grow_ulps);
+        void bvhSortChildren(BvhResult& child, std::array<uint32_t, 4>& dist, uint32_t sort);
+        BvhResult bvhBox(const BvhWords& w, uint32_t box32, uint32_t valid, uint32_t extent, const BvhVec3& org,
+                         const BvhVec3& inv, uint32_t grow_ulps, uint32_t sort);
+        std::array<BvhVec3, 3> bvhTriangleVertices(const BvhWords& w, uint32_t kind);
+        BvhFrame bvhRayFrame(const BvhVec3& org_in, const BvhVec3& dir_in);
+        BvhVec3 bvhRotate(const BvhFrame& frame, const BvhVec3& v);
+        std::array<BvhVec3, 3> bvhTriangleProject(const std::array<BvhVec3, 3>& p, const BvhFrame& frame);
+        BvhTriangleEdges bvhTriangleEdges(const std::array<BvhVec3, 3>& proj, uint32_t dir_z);
+        uint32_t bvhTriangleMissed(const std::array<BvhVec3, 3>& proj, const BvhTriangleEdges& e);
+        BvhResult bvhTriangleResult(const BvhWords& w, uint32_t kind, uint32_t valid, uint32_t return_ij,
+                                    uint32_t missed, const BvhTriangleEdges& e);
+        BvhResult bvhTriangle(const BvhWords& w, uint32_t kind, uint32_t valid, const BvhVec3& org_in,
+                              const BvhVec3& dir_in, uint32_t return_ij);
         uint32_t emitSext48(uint32_t va);
         // Low and high f16 of a packed pair, as f32.
         std::pair<uint32_t, uint32_t> emitUnpackHalf2x16(uint32_t packed_u32);
@@ -370,6 +466,7 @@ namespace ame::shader
             ResourceKind kind{ResourceKind::unknown};
             bool is_array{false};
             SampledType stype{SampledType::f32};
+            bool atomic64{false}; // R64ui atomic image (ResourceBinding::atomic64)
             ImageShape shape{};
             uint32_t storage{0};
             uint32_t elem_type{0};
@@ -393,6 +490,10 @@ namespace ame::shader
         uint32_t ty_f32_{0};
         uint32_t ty_vec2_f32_{0};
         uint32_t ty_f16_{0};
+        uint32_t ty_u8_{0};  // narrow stores only (storage-only 8- and 16-bit types)
+        uint32_t ty_u16_{0};
+        // Storage-buffer variables aliasing a binding with another element type (bufferView).
+        std::map<std::pair<uint32_t, uint32_t>, uint32_t> buffer_views_{};
         uint32_t ty_v2f16_{0};
         uint32_t ty_vec4_f32_{0};
         uint32_t ty_uvec2_{0};
@@ -436,6 +537,11 @@ namespace ame::shader
         uint32_t translate_fn_{0};
         size_t translate_control_word_{0};
         uint32_t translate_calls_{0};
+        uint32_t dword_fn_{0};
+        uint32_t as_lookup_fn_{0};
+        uint32_t lookup_fn_ty_{0}; // (u64, u64) -> u64 of the address table lookups
+        std::array<uint32_t, 8> rdna_f32_fns_{}; // by RdnaF32
+        size_t dword_control_word_{0};
         uint32_t typed_decode_fn_{0};
         std::unordered_map<uint64_t, uint32_t> typed_load_fns_{}; // (buffer variable, table variable) -> function
         std::unordered_map<uint64_t, uint32_t> helper_fn_types_{}; // (return type, u32 parameters) -> function type

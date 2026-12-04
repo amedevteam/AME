@@ -4,6 +4,8 @@
 #include "xbox/xgameruntime_areas.hpp"
 #include "xbox/hle_modules.hpp"
 
+#include "common/config.hpp"
+
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -56,17 +58,15 @@ namespace ame::xbox
 
         uint32_t AME_WINABI display_try_enable_hdr_mode(SelfT, uint32_t preference, HdrLuminance* info)
         {
-            static const HdrMode mode = parseHdrMode(std::getenv("AME_HDR"));
-            static const std::optional<HdrLuminance> luminance = [] {
-                const char* v = std::getenv("AME_HDR_LUMINANCE");
-                std::optional<HdrLuminance> l = v ? parseHdrLuminance(v) : std::nullopt;
-                if (v && !l)
-                {
-                    AME_LOG_WARN("xdisplay", "AME_HDR_LUMINANCE=%s is not min,max[,max_full_frame] in nits; ignored",
-                                 v);
-                }
-                return l;
-            }();
+            const HdrMode mode = ame::config().present.hdr;
+            const std::string& luminance_text = ame::config().present.hdr_luminance;
+            const std::optional<HdrLuminance> luminance =
+                luminance_text.empty() ? std::nullopt : parseHdrLuminance(luminance_text);
+            if (!luminance_text.empty() && !luminance)
+            {
+                AME_LOG_WARN("xdisplay", "AME_HDR_LUMINANCE=%s is not min,max[,max_full_frame] in nits; ignored",
+                             luminance_text.c_str());
+            }
             if (preference > kPreferRefreshRate)
             {
                 return kHdrModeUnknown;
@@ -125,20 +125,6 @@ namespace ame::xbox
                           static_cast<long long>(--openDeferrals()));
         }
     } // namespace
-
-    HdrMode parseHdrMode(const char* value) noexcept
-    {
-        const std::string_view v = value ? value : "";
-        if (v == "auto")
-        {
-            return HdrMode::automatic;
-        }
-        if (v == "1" || v == "on")
-        {
-            return HdrMode::on;
-        }
-        return HdrMode::off;
-    }
 
     std::optional<HdrLuminance> parseHdrLuminance(std::string_view value) noexcept
     {

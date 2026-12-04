@@ -1,5 +1,6 @@
 #include "shader/spirv_ssa.hpp"
 
+#include "common/config.hpp"
 #include "common/hash.hpp"
 
 #include <spirv-tools/libspirv.h>
@@ -255,6 +256,7 @@ namespace ame::shader
                     i = end + 1u;
                 }
                 removeTrivialPhis();
+                mergeCongruentPhis();
                 markLive();
                 emit(out);
                 if (stats != nullptr)
@@ -841,6 +843,130 @@ namespace ame::shader
                 }
             }
 
+            // Phis of one block whose operands agree on every edge, values or phis of one class, are one value
+            // (two registers carrying a copy around a loop). Classes start optimistic, by block and type, and split
+            // until stable; a split re-examines only the classes of the phis using the moved ones. RADV keeps each
+            // copy live in its own register: in the RT shadow traces that was most of the VGPR spilling.
+            void mergeCongruentPhis()
+            {
+                // Initial classes: block, type and predecessor list.
+                std::vector<uint32_t> order;
+                for (uint32_t i = 0; i < phis_.size(); ++i)
+                {
+                    if (!phis_[i].removed) order.push_back(i);
+                }
+                const auto initial_less = [&](uint32_t x, uint32_t y) {
+                    const Phi& a = phis_[x];
+                    const Phi& b = phis_[y];
+                    if (a.block != b.block) return a.block < b.block;
+                    if (vars_[a.var].type != vars_[b.var].type) return vars_[a.var].type < vars_[b.var].type;
+                    if (a.num_ops != b.num_ops) return a.num_ops < b.num_ops;
+                    return std::lexicographical_compare(phi_preds_.begin() + a.ops, phi_preds_.begin() + a.ops + a.num_ops,
+                                                        phi_preds_.begin() + b.ops, phi_preds_.begin() + b.ops + b.num_ops);
+                };
+                std::stable_sort(order.begin(), order.end(), initial_less);
+                std::vector<uint32_t> cls(phis_.size(), kNone);
+                std::vector<std::vector<uint32_t>> members;
+                for (size_t k = 0; k < order.size();)
+                {
+                    size_t e = k + 1u;
+                    while (e < order.size() && !initial_less(order[k], order[e])) ++e;
+                    // Only phis sharing a block and type with another can merge; the rest stand for themselves.
+                    if (e - k >= 2u)
+                    {
+                        const auto c = static_cast<uint32_t>(members.size());
+                        members.emplace_back(order.begin() + static_cast<std::ptrdiff_t>(k),
+                                             order.begin() + static_cast<std::ptrdiff_t>(e));
+                        for (size_t m = k; m < e; ++m) cls[order[m]] = c;
+                    }
+                    k = e;
+                }
+                if (members.empty()) return;
+
+                // An operand as the refinement sees it: a candidate phi by its class, anything else by its id.
+                constexpr uint32_t kPhiClass = 0x80000000u;
+                const auto operand = [&](uint32_t i, uint32_t o) {
+                    const uint32_t r = resolve(phi_ops_[phis_[i].ops + o]);
+                    const uint32_t q = phi_of_id_[r];
+                    return q != kNone && cls[q] != kNone ? kPhiClass | cls[q] : r;
+                };
+                std::vector<std::pair<uint32_t, uint32_t>> uses; // (used candidate, user candidate)
+                for (const auto& ms : members)
+                {
+                    for (const uint32_t i : ms)
+                    {
+                        for (uint32_t o = 0; o < phis_[i].num_ops; ++o)
+                        {
+                            const uint32_t q = phi_of_id_[resolve(phi_ops_[phis_[i].ops + o])];
+                            if (q != kNone && cls[q] != kNone && q != i) uses.emplace_back(q, i);
+                        }
+                    }
+                }
+                const Csr users = buildCsr(static_cast<uint32_t>(phis_.size()), uses);
+                std::vector<uint32_t> work(members.size());
+                std::vector<uint8_t> queued(members.size(), 1u);
+                for (uint32_t c = 0; c < work.size(); ++c) work[c] = c;
+                const auto ops_less = [&](uint32_t x, uint32_t y) {
+                    for (uint32_t o = 0; o < phis_[x].num_ops; ++o)
+                    {
+                        const uint32_t a = operand(x, o);
+                        const uint32_t b = operand(y, o);
+                        if (a != b) return a < b;
+                    }
+                    return false;
+                };
+                while (!work.empty())
+                {
+                    const uint32_t c = work.back();
+                    work.pop_back();
+                    queued[c] = 0u;
+                    std::vector<uint32_t>& ms = members[c];
+                    if (ms.size() < 2u) continue;
+                    std::stable_sort(ms.begin(), ms.end(), ops_less);
+                    size_t first_end = 1u;
+                    while (first_end < ms.size() && !ops_less(ms[0], ms[first_end])) ++first_end;
+                    if (first_end == ms.size()) continue;
+                    // Split: the first group keeps the class, every other group takes a new one.
+                    std::vector<uint32_t> moved(ms.begin() + static_cast<std::ptrdiff_t>(first_end), ms.end());
+                    ms.resize(first_end);
+                    for (size_t k = 0; k < moved.size();)
+                    {
+                        size_t e = k + 1u;
+                        while (e < moved.size() && !ops_less(moved[k], moved[e])) ++e;
+                        const auto nc = static_cast<uint32_t>(members.size());
+                        members.emplace_back(moved.begin() + static_cast<std::ptrdiff_t>(k),
+                                             moved.begin() + static_cast<std::ptrdiff_t>(e));
+                        queued.push_back(0u);
+                        for (size_t m = k; m < e; ++m) cls[moved[m]] = nc;
+                        k = e;
+                    }
+                    // Users of either side now see different operands.
+                    const auto requeue = [&](uint32_t i) {
+                        for (uint32_t u = 0; u < users.size(i); ++u)
+                        {
+                            const uint32_t uc = cls[users.at(i)[u]];
+                            if (queued[uc] == 0u)
+                            {
+                                queued[uc] = 1u;
+                                work.push_back(uc);
+                            }
+                        }
+                    };
+                    for (const uint32_t i : members[c]) requeue(i);
+                    for (const uint32_t i : moved) requeue(i);
+                }
+                for (const auto& ms : members)
+                {
+                    for (size_t k = 1; k < ms.size(); ++k)
+                    {
+                        Phi& p = phis_[ms[k]];
+                        p.removed = true;
+                        repl_[p.id] = phis_[ms[0]].id;
+                        ++shared_;
+                    }
+                }
+            }
+
             PureKind purity(const Instruction& ins) const
             {
                 PureKind k = classify(ins.opcode);
@@ -1262,10 +1388,6 @@ namespace ame::shader
 
     bool ssaPromotionEnabled()
     {
-        static const bool enabled = [] {
-            const char* v = std::getenv("AME_SHADER_SSA");
-            return v == nullptr || std::string_view(v) != "0";
-        }();
-        return enabled;
+        return ame::config().shader.ssa;
     }
 } // namespace ame::shader

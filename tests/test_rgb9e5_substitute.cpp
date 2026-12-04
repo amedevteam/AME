@@ -3,6 +3,7 @@
 // back to RGB9E5 on the way out, and that a substitute viewed in another format becomes native RGB9E5. Runs on the
 // default GPU and on AMD (AME_VK_DEVICE=AMD); skips (77) without a usable Vulkan device.
 
+#include "common/config.hpp"
 #include "xbox/d3d12/vk_backend.hpp"
 #include "xbox/d3d12/vk_images.hpp"
 
@@ -191,13 +192,11 @@ namespace
 
 int main()
 {
-    setenv("AME_FORCE_RGB9E5_SUBSTITUTE", "1", 1);
+    ame::ConfigOverride settings;
+    settings->vk.force_rgb9e5_substitute = true;
     std::string err;
     VkConfig config{};
-    if (const char* device = std::getenv("AME_VK_DEVICE"))
-    {
-        config.preferred_device = device;
-    }
+    config.preferred_device = ame::config().vk.device;
     auto vk = VkBackend::create(config, &err);
     if (!vk)
     {
